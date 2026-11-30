@@ -93,6 +93,8 @@ module.exports = async function handler(req, res) {
   const artistDisplay = ogDescription !== 'Listen on GoyMusic desktop app or YouTube Music' && ogDescription !== 'GoyMusic'
     ? `<div class="track-artists">${ogDescription}</div>` : '';
   const bgDisplay     = ogImage ? `<div class="bg" style="background-image:url(&quot;${escapeHtml(ogImage)}&quot;)"></div>` : '';
+  const isAndroid     = /Android/i.test((req.headers && req.headers['user-agent']) || '');
+  const downloadHref  = isAndroid ? '/download/android' : '/download';
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -216,7 +218,7 @@ module.exports = async function handler(req, res) {
     <div class="buttons" id="buttons">
       <a class="btn btn-primary" href="${escapeHtml(protocolUrl)}">Open in GoyMusic</a>
       <a class="btn btn-secondary" href="${escapeHtml(fallbackUrl)}" target="_blank" rel="noopener">${fallbackLabel}</a>
-      <a class="btn btn-download" id="downloadBtn" href="/download" target="_blank" rel="noopener" style="display:none">Download GoyMusic</a>
+      <a class="btn btn-download" id="downloadBtn" href="${downloadHref}" target="_blank" rel="noopener" style="display:none">Download GoyMusic</a>
     </div>
     <div class="sub" id="sub"></div>
   </main>

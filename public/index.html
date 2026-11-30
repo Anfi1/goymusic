@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GoyMusic — плеер поверх YouTube Music и SoundCloud</title>
   <meta name="theme-color" content="#09090f" />
-  <meta name="description" content="GoyMusic. Десктоп-клиент для Windows: YouTube Music и SoundCloud в одной очереди, честный эквалайзер, синхронные тексты. Без браузера, без рекламы." />
+  <meta name="description" content="GoyMusic. Плеер для Windows и Android: YouTube Music и SoundCloud в одной очереди, честный эквалайзер, синхронные тексты. Без браузера, без рекламы." />
   <meta property="og:site_name" content="GoyMusic" />
-  <meta property="og:title" content="GoyMusic — музыка для настоящих гоев" />
-  <meta property="og:description" content="YouTube Music и SoundCloud в одном десктоп-клиенте для Windows." />
+  <meta property="og:title" content="GoyMusic - музыка для настоящих гоев" />
+  <meta property="og:description" content="YouTube Music и SoundCloud в одном плеере для Windows и Android." />
   <meta property="og:type" content="website" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -102,6 +102,8 @@
     .btn svg { width: 17px; height: 17px; }
     .btn-primary { background: var(--accent); color: #0b1220; }
     .btn-primary:hover { opacity: 0.9; }
+    .btn-secondary { background: rgba(137, 180, 250, 0.12); color: var(--ink); border-color: rgba(137, 180, 250, 0.28); }
+    .btn-secondary:hover { background: rgba(137, 180, 250, 0.2); border-color: var(--accent); }
     .btn-ghost { background: var(--panel); color: var(--ink); border-color: var(--border); }
     .btn-ghost:hover { border-color: var(--accent); }
     .cta-note { font-size: 0.8rem; color: var(--dim); text-align: center; }
@@ -184,7 +186,7 @@
   <main class="shell">
     <section class="hero">
       <h1>Музыка для настоящих гоев.</h1>
-      <p class="sub">YouTube Music и SoundCloud в одном десктоп-плеере: гибридная очередь, «Моя волна», честный 6-полосный эквалайзер и синхронные тексты. Без браузера, без рекламы.</p>
+      <p class="sub">YouTube Music и SoundCloud в одном плеере для Windows и Android: гибридная очередь, «Моя волна», честный 6-полосный эквалайзер и синхронные тексты. Без браузера, без рекламы.</p>
 
       <div class="cta-row">
         <a class="btn btn-primary" href="/download">
@@ -193,9 +195,15 @@
           </svg>
           Скачать для Windows
         </a>
+        <a class="btn btn-secondary" href="/download/android">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" clip-rule="evenodd" d="M17.6 9.48l1.84-3.18c.16-.31.04-.69-.26-.85-.29-.15-.65-.06-.83.22l-1.88 3.24a11.46 11.46 0 00-8.94 0L5.65 5.67c-.19-.29-.55-.38-.84-.22-.3.16-.42.54-.26.85l1.84 3.18C4.83 10.67 3.74 12.66 3.5 15h17c-.24-2.34-1.33-4.33-2.9-5.52zM9 12.75a.75.75 0 110-1.5.75.75 0 010 1.5zm6 0a.75.75 0 110-1.5.75.75 0 010 1.5z"/>
+          </svg>
+          Скачать для Android
+        </a>
         <a class="btn btn-ghost" href="https://github.com/Anfi1/goymusic/releases" target="_blank" rel="noopener">Все релизы</a>
       </div>
-      <p class="cta-note">ссылка всегда ведёт на последний релиз с GitHub</p>
+      <p class="cta-note">ссылки всегда ведут на актуальные релизы с GitHub</p>
     </section>
 
     <div class="shot-wrap">
@@ -229,7 +237,7 @@
   </main>
 
   <footer class="shell">
-    <span>Десктоп-плеер для Windows.</span>
+    <span>Плеер для Windows и Android.</span>
     <a href="https://github.com/Anfi1/goymusic" target="_blank" rel="noopener">github.com/Anfi1/goymusic</a>
   </footer>
 </body>
