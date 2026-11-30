@@ -87,8 +87,6 @@
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   scroll-snap-align: end;
   scroll-snap-stop: always;
-  contain: layout style paint;
-  will-change: transform;
 }
 
 .queueBar {
@@ -621,7 +619,6 @@
 .morph[data-morph='controls'] > * {
   translate: calc(var(--fdx, 0px) * var(--m)) calc(var(--fdy, 0px) * var(--m));
   scale: calc(1 + (var(--fs, 1) - 1) * var(--m));
-  will-change: translate, scale;
 }
 
 .morph[data-morph='text'] > * {

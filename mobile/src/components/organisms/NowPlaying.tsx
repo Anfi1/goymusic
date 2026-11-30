@@ -80,26 +80,6 @@ function Backdrop({ src }: { src: string }) {
 const MORPH_MS = 340
 
 interface MorphFit { s: number; dx: number; dy: number }
-interface CachedMeasure {
-  box: { top: number; right: number; bottom: number; left: number }
-  items: Array<{ kind: string; s: number; dx: number; dy: number }>
-}
-interface CachedPartWrite {
-  fs: number
-  fdx: number
-  fdy: number
-  marquee?: {
-    mw: number
-    cs: number
-    ce: number
-    chevronOffset: number | null
-  }
-}
-interface CachedLayoutItem {
-  kind: string
-  fit: MorphFit
-  parts: CachedPartWrite[]
-}
 
 /** Морф мини-плеер <-> плеер: k = 1 плеер свернут в мини-плеер, 0 открыт на весь экран. Экран обрезается от прямоугольника
  *  мини-плеера до полного, обложка, название и play летят из мини-плеера на свои места, остальное проявляется.
@@ -114,9 +94,6 @@ const morph = {
   page: null as HTMLElement | null,
   /** отступы прямоугольника мини-плеера от краев экрана */
   box: { top: 0, right: 0, bottom: 0, left: 0 },
-  key: '',
-  measureCache: new Map<string, CachedMeasure>(),
-  layoutCache: new Map<string, CachedLayoutItem[]>(),
 }
 
 function setK(k: number) {
@@ -143,20 +120,7 @@ function computePlaceMorph(r: DOMRect, kind: string, src: DOMRect, to: DOMRect, 
 function measureMorph() {
   const page = morph.page
   if (!page) return
-  const key = morph.key
   const els = [...page.querySelectorAll<HTMLElement>('[data-morph]')]
-  const cached = key ? morph.measureCache.get(key) : undefined
-  if (cached) {
-    morph.box = cached.box
-    for (const el of els) {
-      const item = cached.items.find(x => x.kind === el.dataset.morph)
-      if (!item) continue
-      el.style.setProperty('--ms', String(item.s))
-      el.style.setProperty('--mdx', `${item.dx}px`)
-      el.style.setProperty('--mdy', `${item.dy}px`)
-    }
-    return
-  }
 
   // Pass 0 (Write reset): сначала все в покой, потом меряем за один проход
   for (const el of els) {
@@ -183,15 +147,12 @@ function measureMorph() {
 
   // Pass 2 (Write only): рассчитываем и пишем стили
   morph.box = box
-  const items: CachedMeasure['items'] = []
   for (const { el, kind, elRect, srcRect, toRect } of reads) {
     const fit = computePlaceMorph(elRect, kind, srcRect, toRect, false)
-    items.push({ kind, ...fit })
     el.style.setProperty('--ms', String(fit.s))
     el.style.setProperty('--mdx', `${fit.dx}px`)
     el.style.setProperty('--mdy', `${fit.dy}px`)
   }
-  if (key) morph.measureCache.set(key, { box, items })
 }
 
 /** Морф доезжает до target с того места, где он сейчас: после жеста, по тапу, по «назад» */
@@ -339,52 +300,24 @@ function QueueBar({ track, onOpen }: { track: Track; onOpen: () => void }) {
   )
 }
 
-function applyLayout(page: HTMLElement, items: CachedLayoutItem[]) {
-  for (const item of items) {
-    const el = page.querySelector<HTMLElement>(`[data-morph="${item.kind}"]`)
-    if (!el) continue
-    el.style.setProperty('--s', String(item.fit.s))
-    el.style.setProperty('--dx', `${item.fit.dx}px`)
-    el.style.setProperty('--dy', `${item.fit.dy}px`)
-    if (item.kind === 'cover') continue
-    ;[...el.children].forEach((part, i) => {
-      const p = item.parts[i]
-      if (!(part instanceof HTMLElement) || !p) return
-      part.style.setProperty('--fs', String(p.fs))
-      part.style.setProperty('--fdx', `${p.fdx}px`)
-      part.style.setProperty('--fdy', `${p.fdy}px`)
-      if (p.marquee) {
-        const marquee = part.closest<HTMLElement>('[data-marquee]') ?? part.querySelector<HTMLElement>('[data-marquee]')
-        if (marquee) {
-          marquee.style.setProperty('--mw', `${p.marquee.mw}px`)
-          marquee.style.setProperty('--cs', `${p.marquee.cs}px`)
-          marquee.style.setProperty('--ce', `${p.marquee.ce}px`)
-        }
-        if (p.marquee.chevronOffset !== null) {
-          part.style.setProperty('--chevron-offset', `${p.marquee.chevronOffset}px`)
-        } else {
-          part.style.removeProperty('--chevron-offset')
-        }
-      }
-    })
-  }
-  page.setAttribute('data-morph-ready', '')
-}
-
 /** Раскладка морфа в полоску очереди: каждый [data-morph] ложится в [data-to] полоски.
- *  Меряем в покое (p = 0, трансформы нулевые) со строгим разделением Read -> Write, дальше кадры двигает только --p */
+ *  Меряем в покое (p = 0, k = 0, трансформы нулевые) со строгим разделением Read -> Write, дальше кадры двигает только --p */
 function layoutMorph(page: HTMLElement) {
-  const key = morph.key
-  const cached = key ? morph.layoutCache.get(key) : undefined
-  if (cached) {
-    applyLayout(page, cached)
-    return
+  // Если открытие плеера (k: 1 -> 0) еще не дошло до 0, доводим до покоя до замера,
+  // иначе getBoundingClientRect() снимет координаты сдвинутые в мини-плеер и элементы улетят мимо полоски
+  if (morph.k > 0) {
+    cancelAnimationFrame(morph.raf)
+    morph.raf = 0
+    morph.target = 0
+    morph.from = null
+    setK(0)
   }
 
   const morphEls = [...page.querySelectorAll<HTMLElement>('[data-morph]')]
 
-  // Pass 0 (Write reset): снимаем data-morph-ready и прежние --mw/--chevron-offset до замера,
-  // чтобы [data-marquee] не потерял flex-сжатие до чтения своей ширины в покое (data-moving остается)
+  // Pass 0 (Write reset): снимаем data-morph-ready, --p и прежние --mw/--chevron-offset до замера,
+  // чтобы все элементы мерялись в покое и [data-marquee] не потерял flex-сжатие (data-moving остается)
+  page.style.setProperty('--p', '0')
   page.removeAttribute('data-morph-ready')
   for (const el of morphEls) {
     if (el.dataset.morph === 'text') {
@@ -451,7 +384,6 @@ function layoutMorph(page: HTMLElement) {
   }
 
   // Pass 2 (Write only): вычисляем трансформы и доводку частей (fitParts) и записываем в стили
-  const computed: CachedLayoutItem[] = []
   for (const item of reads) {
     const fit = computePlaceMorph(item.r, item.kind, item.src, item.to, item.kind === 'controls')
     const { s, dx, dy } = fit
@@ -460,7 +392,6 @@ function layoutMorph(page: HTMLElement) {
     item.el.style.setProperty('--dx', `${dx}px`)
     item.el.style.setProperty('--dy', `${dy}px`)
 
-    const cachedParts: CachedPartWrite[] = []
     for (const pr of item.parts) {
       const { part, p, q, g, targetFontSize, glyphsFontSize, marquee, pad, rw } = pr
       const k = (text ? targetFontSize / glyphsFontSize : q.width / p.width) / s
@@ -477,7 +408,6 @@ function layoutMorph(page: HTMLElement) {
       part.style.setProperty('--fdx', `${fdx}px`)
       part.style.setProperty('--fdy', `${fdy}px`)
 
-      let marqueeData: CachedPartWrite['marquee']
       if (marquee) {
         // статичная ширина max(rw, fw) и обрезка clip-path: покрывает как fw < rw, так и fw > rw без reflow
         const fw = q.width / (s * k) + pad
@@ -490,17 +420,14 @@ function layoutMorph(page: HTMLElement) {
         marquee.style.setProperty('--ce', `${ce}px`)
         if (chevronOffset !== null) {
           part.style.setProperty('--chevron-offset', `${chevronOffset}px`)
+        } else {
+          part.style.removeProperty('--chevron-offset')
         }
-        marqueeData = { mw, cs, ce, chevronOffset }
       }
-      cachedParts.push({ fs: k, fdx, fdy, marquee: marqueeData })
     }
-
-    computed.push({ kind: item.kind, fit, parts: cachedParts })
   }
 
   page.setAttribute('data-morph-ready', '')
-  if (key) morph.layoutCache.set(key, computed)
 }
 
 interface Props {
@@ -583,28 +510,6 @@ export function NowPlaying({ open, onClose, backRef }: Props) {
   const ym = track ? isYandexId(track.videoId) : false
   // комментариев у Яндекса нет: панель, оставшаяся с прошлого трека, уступает обложке
   const view = ym && panel === 'comments' ? 'cover' : panel
-  const morphKey = track ? `${track.videoId}|${view}|${Boolean(albumId || track.album)}|${innerWidth}x${innerHeight}` : ''
-
-  const lastTrackRef = useRef('')
-  useLayoutEffect(() => {
-    const vid = track?.videoId ?? ''
-    if (lastTrackRef.current !== vid) {
-      lastTrackRef.current = vid
-      morph.measureCache.clear()
-      morph.layoutCache.clear()
-    }
-    morph.key = morphKey
-  }, [morphKey, track?.videoId])
-
-  useEffect(() => {
-    const onResize = () => {
-      morph.measureCache.clear()
-      morph.layoutCache.clear()
-      page.current?.querySelectorAll<HTMLElement>('[data-morph="text"] [data-marquee]').forEach(m => m.style.removeProperty('--mw'))
-    }
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
 
   // плеер открывается и сворачивается в мини-плеер всегда с обложки: прокрутку сбрасываем до отрисовки и сразу,
   // а не кадром позже, потому что морф меряется от обложки (иначе после старта он мог открыться и на очереди)
