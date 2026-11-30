@@ -1,0 +1,88 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-md);
+}
+
+.root > button {
+  align-self: center;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+}
+
+.hint {
+  color: var(--text-sub);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.error {
+  color: var(--danger);
+  font-size: 14px;
+  text-align: center;
+}
+
+.spin {
+  animation: global(spin) 0.9s linear infinite;
+}
+
+.code {
+  font-size: 32px;
+  font-weight: 700;
+  letter-spacing: 0.25em;
+  text-align: center;
+  text-transform: uppercase;
+  user-select: text;
+  padding: var(--space-md) 0;
+}
+
+.link {
+  color: var(--text-sub);
+  font-size: 14px;
+  min-height: 40px;
+  padding: 0 var(--space-md);
+}
+
+.or {
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.token {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 4px 0 12px;
+  border-radius: var(--radius-md);
+  background: var(--hover);
+  color: var(--text-sub);
+}
+
+.token input {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: none;
+  outline: none;
+  font-size: 15px;
+  color: var(--text-main);
+}
+
+.tokenButton {
+  flex-shrink: 0;
+  padding: 8px 14px;
+  border-radius: 18px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.tokenButton:disabled {
+  opacity: 0.4;
+}

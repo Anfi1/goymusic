@@ -1,0 +1,36 @@
+.title {
+  font-size: 26px;
+  font-weight: 700;
+  padding: 4px var(--space-md) var(--space-sm);
+}
+
+.hint {
+  padding: var(--space-md);
+  color: var(--text-dim);
+  font-size: 14px;
+}
+
+.day {
+  padding: var(--space-md) var(--space-md) 4px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-sub);
+}
+
+.summary {
+  padding: 0 var(--space-md) var(--space-sm);
+  font-size: 13px;
+  color: var(--text-sub);
+}
+
+.rowButton {
+  display: flex;
+  padding: 10px;
+  margin-right: -10px;
+  border-radius: 50%;
+  color: var(--text-sub);
+}
+
+.rowButton:active {
+  background: var(--hover);
+}

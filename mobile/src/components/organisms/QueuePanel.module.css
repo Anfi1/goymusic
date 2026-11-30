@@ -1,0 +1,60 @@
+.list {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: calc(var(--safe-bottom) + 24px);
+}
+
+.played {
+  opacity: 0.5;
+}
+
+.item {
+  position: relative;
+  background: transparent;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
+}
+
+.animated {
+  transition: transform 0.15s ease;
+}
+
+.dragging {
+  z-index: 2;
+  transition: none;
+  content-visibility: visible;
+  background: var(--bg-mantle);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  border-radius: var(--radius-sm);
+}
+
+.handle {
+  display: flex;
+  padding: 12px 10px;
+  margin-right: -10px;
+  color: var(--text-dim);
+  /* жест с ручки не должен прокручивать список */
+  touch-action: none;
+}
+
+.radio {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 16px 0;
+  color: var(--text-sub);
+  font-size: 14px;
+}
+
+/* внешний вид сегментов тот же, что у переключателя источника в шапке */
+.chips {
+  composes: source from './AppHeader.module.css';
+  --accent: var(--source-accent);
+  --accent-soft: var(--source-accent-soft);
+}
+
+.chipOn {
+  composes: sourceOn from './AppHeader.module.css';
+}

@@ -1,0 +1,46 @@
+/* ширину задаёт className снаружи, высота по ней; обложки лежат поверх слоями */
+.root {
+  position: relative;
+  aspect-ratio: 1;
+  touch-action: pan-y;
+  /* постоянный слой: масштаб паузы и затемнение загрузки иначе на время перехода поднимали обёртку в слой и роняли
+     обратно, и на перерисовке обложка пропадала на кадр */
+  will-change: transform, opacity;
+}
+
+/* окно ленты шириной в экран с обложкой по центру: соседей за краем не видно, и прокрутку вбок они не растягивают.
+   clip, а не hidden: по вертикали тень не режется */
+.clip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  /* окно масштабируется вместе с обложкой (пауза: scale меньше 1), и без поправки на --cover-scale оно было бы уже
+     экрана: край окна срезал тень обложки, по бокам выходили серые полосы. Переход в такт с transform обёртки */
+  left: calc(50% - 50vw / var(--cover-scale, 1));
+  right: calc(50% - 50vw / var(--cover-scale, 1));
+  overflow-x: clip;
+  transition: left 0.4s cubic-bezier(0.16, 1, 0.3, 1), right 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.strip {
+  position: absolute;
+  inset: 0;
+  transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+
+/* за пальцем без задержки */
+.instant {
+  transition: none;
+}
+
+/* соседи за краем экрана: полэкрана + полобложки + GAP из SwipeCover.tsx.
+   translate, а не transform: transform остаётся классам состояния (обложка на паузе) */
+.slide {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  height: 100%;
+  aspect-ratio: 1;
+  translate: calc(var(--i) * (50vw + 50% + 72px) - 50%);
+}

@@ -1,0 +1,29 @@
+.box {
+  position: relative;
+  display: block;
+  flex-shrink: 0;
+}
+
+.icon {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  opacity: 0;
+  transform: scale(0.5) rotate(-90deg);
+  transition: opacity 0.2s ease, transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.on {
+  opacity: 1;
+  transform: none;
+}
+
+/* треугольник визуально тяготеет влево, сдвигаем к оптическому центру */
+.play {
+  translate: 8% 0;
+}
+
+/* крутится только видимый спиннер */
+.on .spin {
+  animation: global(spin) 0.9s linear infinite;
+}

@@ -1,0 +1,52 @@
+.app {
+  position: relative;
+  height: 100%;
+  background: var(--app-bg);
+  display: flex;
+  flex-direction: column;
+  padding-top: var(--safe-top);
+}
+
+.content {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+.page {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* свой контекст наложения: z-index липкой шапки нижней страницы иначе выходил наружу и рисовался поверх
+     страницы, которую смахивают вниз */
+  isolation: isolate;
+  /* место под мини-плеер, который висит поверх контента */
+  padding-bottom: calc(var(--mini-height) + 16px);
+}
+
+.page[hidden] {
+  display: none;
+}
+
+/* вложенная страница въезжает справа; смахнутая вниз сжимается к верхнему краю, без свечения перепрокрутки */
+.pushed {
+  animation: pageIn 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: 50% 0;
+  overscroll-behavior-y: none;
+}
+
+@keyframes pageIn {
+  from { transform: translateX(24%); opacity: 0; }
+  to { transform: translateX(0); opacity: 1; }
+}
+
+.bottom {
+  position: relative;
+  z-index: 50;
+  margin-top: calc(-1 * (var(--mini-height) + 6px));
+}
+
+.sheetBody {
+  padding: var(--space-sm) var(--space-md) var(--space-lg);
+}

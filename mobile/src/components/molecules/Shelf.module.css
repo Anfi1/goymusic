@@ -1,0 +1,446 @@
+.shelf {
+  margin-bottom: var(--space-lg);
+}
+
+.heading {
+  font-size: 20px;
+  font-weight: 700;
+  padding: 0 var(--space-md);
+  margin-bottom: var(--space-sm);
+}
+
+.strapline {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-sub);
+  padding: 0 var(--space-md);
+  margin-bottom: 2px;
+}
+
+.headingLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+}
+
+.headingLink svg {
+  flex-shrink: 0;
+  color: var(--text-sub);
+}
+
+.headingLink:active {
+  opacity: 0.7;
+}
+
+.scroller {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 0 8px;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+}
+
+.scroller::-webkit-scrollbar {
+  display: none;
+}
+
+.card {
+  width: 148px;
+  flex-shrink: 0;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  scroll-snap-align: start;
+  scroll-margin-left: 8px;
+}
+
+.card:active {
+  background: var(--hover);
+}
+
+.cover {
+  width: 100%;
+  margin-bottom: 8px;
+  border-radius: var(--radius-sm);
+}
+
+.center {
+  text-align: center;
+}
+
+.title {
+  display: flex;
+  align-items: flex-end;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.center .title {
+  justify-content: center;
+}
+
+.title span,
+.tileTitle span {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* стрелка «открывается страницей» в конце последней строки подписи */
+.chevron {
+  flex-shrink: 0;
+  margin-bottom: 1px;
+  opacity: 0.75;
+}
+
+.subtitle {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* страницы на всю ширину: сетка 3×3 и колонки по 4 трека листаются вбок.
+   Без scroll-padding: иначе снап последней колонки не совпадает с концом прокрутки и свайп за неё застревает */
+.paged {
+  gap: 0;
+  padding: 0;
+}
+
+.pager {
+  gap: 0;
+  padding: 0;
+  scroll-snap-type: x mandatory;
+}
+
+/* страница на всю ширину с полями: соседняя не выглядывает, между страницами зазор */
+.gridPage {
+  flex: 0 0 100%;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  /* неполная последняя страница: строки не растягиваются на высоту полной, плитки того же размера */
+  align-content: start;
+  gap: 8px;
+  padding: 0 var(--space-md);
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+
+.dots {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  padding-top: 12px;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--text-dim);
+  transition: width 0.25s ease, background-color 0.25s ease;
+}
+
+.dotOn {
+  width: 18px;
+  background: var(--text-main);
+}
+
+.tile {
+  position: relative;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  transition: transform 0.15s ease;
+}
+
+.tile:active {
+  transform: scale(0.96);
+}
+
+.tileCover {
+  width: 100%;
+  border-radius: var(--radius-sm);
+}
+
+/* у плитки прогресс полоской снизу: заливка по обложке на картинке не видна */
+.tileFill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 4px;
+  z-index: 2;
+  isolation: isolate;
+  pointer-events: none;
+}
+
+.tile .tileFill > div {
+  background: var(--accent);
+}
+
+/* играющая плитка: обложка притушена, крупный эквалайзер или play по центру, подпись поверх */
+.tile .tileBars {
+  align-items: center;
+  gap: 5px;
+  padding-bottom: 0;
+  border-radius: inherit;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.tile .tileBars > span {
+  width: 5px;
+  height: 40px;
+  border-radius: 2.5px;
+}
+
+.tile .tileBars > svg {
+  width: 40px;
+  height: 40px;
+  margin: 0;
+}
+
+.tileRound {
+  border-radius: 50%;
+}
+
+.tileTitle {
+  display: flex;
+  align-items: flex-end;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 18px 6px 5px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: #fff;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.85));
+}
+
+.tileTitle .chevron {
+  width: 12px;
+  height: 12px;
+}
+
+.tileRound .tileTitle {
+  justify-content: center;
+  text-align: center;
+  padding-bottom: 10px;
+}
+
+.pin {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  display: flex;
+  padding: 4px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  color: var(--accent);
+}
+
+.rowColumn {
+  /* ширина колонки фиксирована: без min-width длинное название растягивает её по своему тексту */
+  flex: 0 0 calc(100% - 36px);
+  min-width: 0;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+
+.rowColumn:last-child {
+  flex-basis: 100%;
+}
+
+.discover {
+  position: relative;
+  width: 188px;
+  color: #fff;
+}
+
+.discoverCover {
+  width: 100%;
+  border-radius: var(--radius-sm);
+}
+
+.discoverTitle,
+.discoverSub {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  padding: 10px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.25;
+}
+
+.discoverTitle {
+  top: 8px;
+  padding-bottom: 28px;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  font-size: 16px;
+  font-weight: 700;
+  background: linear-gradient(rgba(0, 0, 0, 0.75), transparent);
+}
+
+.discoverSub {
+  bottom: 8px;
+  padding-top: 28px;
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.85);
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.8));
+}
+
+.libScroller {
+  gap: 10px;
+  padding: 0 var(--space-md);
+  scroll-padding: 0 var(--space-md);
+}
+
+.libCard {
+  flex: 0 0 calc(100% - 40px);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+  background: var(--hover);
+  overflow: hidden;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+
+.libHead {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 14px 6px;
+}
+
+.libHead:active {
+  background: var(--hover);
+}
+
+.libCover {
+  width: 96px;
+  border-radius: var(--radius-sm);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+}
+
+.libText {
+  flex: 1;
+  min-width: 0;
+}
+
+.libText .title {
+  font-size: 17px;
+  font-weight: 700;
+  margin-bottom: 2px;
+}
+
+/* строки треков фиксированной высоты: заглушки до загрузки занимают то же место, карточка не прыгает */
+.libTracks {
+  flex: 1;
+  min-height: calc(64px * 3);
+}
+
+/* мигание заглушек: одно на все скелеты ленты */
+.shimmer {
+  background: linear-gradient(90deg, var(--hover) 30%, rgba(255, 255, 255, 0.1) 50%, var(--hover) 70%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s linear infinite;
+}
+
+.libSkeleton {
+  composes: shimmer;
+  height: 48px;
+  margin: 8px var(--space-md) 16px;
+  border-radius: 6px;
+}
+
+@keyframes shimmer {
+  to { background-position: -200% 0; }
+}
+
+.libEmpty {
+  padding: var(--space-lg) var(--space-md);
+  font-size: 13px;
+  color: var(--text-sub);
+}
+
+.libActions {
+  display: flex;
+  gap: 10px;
+  padding: 6px 14px 14px;
+}
+
+.libPlay {
+  composes: primary from '../organisms/CollectionView.module.css';
+}
+
+.libRadio {
+  composes: secondary from '../organisms/CollectionView.module.css';
+}
+
+.libPlay:disabled,
+.libRadio:disabled {
+  opacity: 0.5;
+}
+
+/* скелет полки: раскладка из тех же классов, что у настоящей, здесь только сами плашки */
+.skelSquare {
+  composes: shimmer;
+  aspect-ratio: 1;
+  border-radius: var(--radius-sm);
+}
+
+.skelCover {
+  composes: shimmer;
+  width: 48px;
+  height: 48px;
+  flex-shrink: 0;
+  border-radius: 6px;
+}
+
+.skelLine {
+  composes: shimmer;
+  height: 12px;
+  border-radius: 4px;
+}
+
+/* плашки по высоте строк текста: 15px заголовок и 13px подпись строки трека */
+.skelTitle {
+  composes: skelLine;
+  width: 60%;
+  height: 14px;
+  margin: 2px 0 8px;
+}
+
+.skelSub {
+  composes: skelLine;
+  width: 35%;
+}
+
+.skelHeading {
+  composes: shimmer;
+  display: block;
+  width: 160px;
+  height: 22px;
+  border-radius: 6px;
+}
+
+.skelMore {
+  opacity: 0.35;
+}

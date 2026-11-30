@@ -1,0 +1,135 @@
+.header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  flex-shrink: 0;
+}
+
+.headerText {
+  flex: 1;
+  min-width: 0;
+}
+
+.title,
+.subtitle,
+.label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.subtitle {
+  font-size: 12px;
+  color: var(--text-sub);
+  margin-top: 2px;
+}
+
+.body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  height: 44px;
+  padding: 0 10px;
+  border-radius: 10px;
+  font-size: 15px;
+  text-align: left;
+  transition: background-color 0.1s ease, transform 0.1s ease;
+}
+
+.item:active {
+  background: rgba(255, 255, 255, 0.09);
+  transform: scale(0.98);
+}
+
+.item:disabled {
+  opacity: 0.55;
+}
+
+.icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  flex-shrink: 0;
+  color: var(--text-sub);
+}
+
+.icon svg {
+  width: var(--icon-size, 20px);
+  height: var(--icon-size, 20px);
+}
+
+/* контурные иконки lucide по умолчанию; сплошной глиф получается заливкой текущим цветом */
+.iconFill svg {
+  fill: currentColor;
+}
+
+.label {
+  flex: 1;
+  min-width: 0;
+}
+
+.danger,
+.danger .icon {
+  color: var(--danger);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  margin-right: -6px;
+  flex-shrink: 0;
+}
+
+/* шторка (кнопки ⋮): те же пункты, но крупнее и с воздухом по краям */
+.inSheet .header {
+  gap: 14px;
+  padding: 0 16px 14px 20px;
+}
+
+.inSheet .title {
+  font-size: 16px;
+}
+
+.inSheet .subtitle {
+  font-size: 13px;
+  margin-top: 3px;
+}
+
+.inSheet .body {
+  overflow: visible;
+  padding: 6px 8px 0;
+}
+
+.inSheet .item {
+  height: 50px;
+  padding: 0 12px;
+  gap: 18px;
+  border-radius: 12px;
+}
+
+.inSheet .icon svg {
+  width: var(--icon-size, 22px);
+  height: var(--icon-size, 22px);
+}
+
+.divider {
+  height: 1px;
+  margin: 4px 8px;
+  background: rgba(255, 255, 255, 0.07);
+}

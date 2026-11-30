@@ -1,0 +1,137 @@
+/* цвета текущего трека (utils/trackColors.ts), @property даёт им плавно перетекать */
+@property --bg1 { syntax: '<color>'; inherits: true; initial-value: #232323; }
+@property --bg2 { syntax: '<color>'; inherits: true; initial-value: #1a1a1a; }
+
+/* Нейтральная тёмная палитра, правила и причины в DESIGN.md */
+:root {
+  --bg-base: #0a0a0a;
+  --bg-mantle: #121212;
+  --bg-crust: #000000;
+
+  --text-main: #ffffff;
+  --text-sub: rgba(255, 255, 255, 0.66);
+  --text-dim: rgba(255, 255, 255, 0.4);
+
+  /* акцент источника отдельно: плеер перекрашивает --accent в белый, а переключатели источника остаются в цвете режима */
+  --source-accent: #ffffff;
+  --source-accent-soft: rgba(255, 255, 255, 0.1);
+  --accent: var(--source-accent);
+  --accent-soft: var(--source-accent-soft);
+  /* текст и значки на заливке акцентом: у жёлтого Яндекса нужен тёмный */
+  --on-accent: var(--bg-base);
+  --danger: #f38ba8;
+
+  --glass-surface-player: rgba(10, 10, 10, 0.7);
+  --glass-popover-bg: rgba(10, 10, 10, 0.85);
+  --border-subtle: rgba(255, 255, 255, 0.05);
+  --hover: rgba(255, 255, 255, 0.06);
+
+  --radius-lg: 16px;
+  --radius-md: 12px;
+  --radius-sm: 8px;
+  --space-lg: 24px;
+  --space-md: 16px;
+  --space-sm: 8px;
+
+  --font-main: 'Inter Variable', 'Inter', system-ui, -apple-system, sans-serif;
+
+  --safe-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+  --safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+  --tabbar-height: 50px;
+  --mini-height: 64px;
+
+  /* фон от трека, как размытая обложка на десктопе: два цветовых пятна сверху, уходят в базовый */
+  --app-bg:
+    radial-gradient(140% 55% at 0% 0%, color-mix(in srgb, var(--bg1) 85%, transparent), transparent 72%),
+    radial-gradient(120% 50% at 100% 8%, color-mix(in srgb, var(--bg2) 80%, transparent), transparent 70%),
+    var(--bg-base);
+  transition: --bg1 1.2s ease, --bg2 1.2s ease;
+
+  color-scheme: dark;
+}
+
+/* режим Яндекса (document.documentElement.dataset.source, см. useSourceTheme) */
+:root[data-source='yandex'] {
+  --source-accent: #ffee00;
+  --source-accent-soft: rgba(255, 238, 0, 0.12);
+  --on-accent: #110503;
+}
+
+/* шапки рисуют тот же фон, что и приложение, в тех же координатах экрана: сливаются с ним
+   и при этом закрывают прокручиваемый под ними контент */
+.top-bar-bg {
+  background: var(--app-bg);
+  background-size: 100vw 100vh;
+  background-position: 0 calc(-1 * var(--safe-top));
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html, body, #root {
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--font-main);
+  background: var(--bg-base);
+  color: var(--text-main);
+  user-select: none;
+  overscroll-behavior: none;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+input {
+  font: inherit;
+  color: inherit;
+}
+
+img {
+  display: block;
+}
+
+/* lucide рисует скруглённые концы и стыки атрибутами svg, CSS их перебивает: строже, без «мягкости».
+   square, а не butt: точки-штрихи вида h.01 (Info, AlertCircle) с butt пропадают */
+svg.lucide {
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes slideUp {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+
+/* статус ещё грузится: лайк трека приходит вместе со ссылкой */
+@keyframes pending {
+  50% { opacity: 0.15; }
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

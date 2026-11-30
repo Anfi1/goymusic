@@ -1,0 +1,251 @@
+.range {
+  width: 100%;
+  height: 20px;
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  /* заливка доходит до центра ползунка: он ходит от 7px до 100% - 7px, а не по всей ширине */
+  --at: calc(7px + (100% - 14px) * var(--f));
+  background: linear-gradient(to right, var(--text-main) var(--at), rgba(255, 255, 255, 0.15) var(--at));
+}
+
+.range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 50%;
+  background: var(--text-main);
+}
+
+.times {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+/* компактная (над очередью): линия тонкая, но палец ловит 32px; вертикаль с неё не уводит прокрутку плеера */
+.compact {
+  position: relative;
+}
+
+.compact .range {
+  display: block;
+  height: 32px;
+  touch-action: none;
+}
+
+.compact .range::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 1.5px;
+  --at: calc(8px + (100% - 16px) * var(--f));
+  background: linear-gradient(to right, var(--accent) var(--at), rgba(255, 255, 255, 0.15) var(--at));
+}
+
+/* кружок в кружке: сплошная точка внутри полупрозрачного кольца */
+.compact .range::-webkit-slider-thumb {
+  width: 16px;
+  height: 16px;
+  margin-top: -6.5px;
+  background: radial-gradient(circle, var(--accent) 0 4px, color-mix(in srgb, var(--accent) 30%, transparent) 4.5px);
+  transition: transform 0.15s ease;
+}
+
+.held .range::-webkit-slider-thumb {
+  transform: scale(1.4);
+}
+
+/* центр ползунка range ходит от thumb/2 до 100% - thumb/2; у краёв подсказка упирается и не обрезается */
+.tip {
+  position: absolute;
+  bottom: calc(50% + 14px);
+  left: clamp(24px, calc(8px + (100% - 16px) * var(--f)), calc(100% - 24px));
+  transform: translateX(-50%);
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--text-main);
+  color: var(--bg-base);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+
+.bar {
+  position: relative;
+}
+
+/* отрезок A-B поверх дорожки: те же поля 7px, что у центра ползунка (14px) */
+.loop {
+  position: absolute;
+  top: 50%;
+  left: calc(7px + (100% - 14px) * var(--la));
+  width: calc((100% - 14px) * (var(--lb) - var(--la)));
+  height: 8px;
+  margin-top: -4px;
+  z-index: 1;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+  pointer-events: none;
+}
+
+/* край отрезка: палец ловит 40px, видна узкая планка; вертикаль с него не уводит прокрутку плеера */
+.edge {
+  position: absolute;
+  top: 50%;
+  left: calc(7px + (100% - 14px) * var(--e));
+  width: 40px;
+  height: 40px;
+  margin: -20px 0 0 -20px;
+  z-index: 2;
+  touch-action: none;
+}
+
+.edge::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 4px;
+  height: 16px;
+  margin: -8px 0 0 -2px;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: transform 0.15s ease;
+}
+
+.edgeHeld::after {
+  transform: scaleY(1.4);
+}
+
+.edgeTip {
+  bottom: calc(50% + 16px);
+  left: clamp(24px, calc(7px + (100% - 14px) * var(--e)), calc(100% - 24px));
+  z-index: 3;
+}
+
+.chip {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  margin: -6px 0;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.chipText {
+  height: 100%;
+  padding: 0 4px 0 10px;
+}
+
+/* крестик мелкий, но зона нажатия добита до 40px невидимой подложкой */
+.chipClear {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 10px 0 4px;
+}
+
+.chipClear::before {
+  content: '';
+  position: absolute;
+  inset: -6px -4px;
+}
+
+.sheetTitle {
+  padding: 4px var(--space-lg) 8px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.field {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px var(--space-lg);
+}
+
+.fieldLabel {
+  width: 64px;
+  font-size: 15px;
+  color: var(--text-sub);
+}
+
+.field input {
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: var(--hover);
+  outline: none;
+  font-size: 17px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-main);
+}
+
+.field input:focus {
+  border-color: var(--accent);
+}
+
+.field input.invalid {
+  border-color: var(--danger);
+}
+
+.now {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 44px;
+  padding: 0 14px;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.sheetButtons {
+  display: flex;
+  gap: 12px;
+  padding: 14px var(--space-lg) 4px;
+}
+
+.sheetButtons button {
+  flex: 1;
+  height: 44px;
+  border-radius: 999px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.remove {
+  background: var(--hover);
+  color: var(--danger);
+}
+
+.apply {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.apply:disabled {
+  opacity: 0.4;
+}

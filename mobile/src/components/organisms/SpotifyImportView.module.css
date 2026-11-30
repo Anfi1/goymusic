@@ -1,0 +1,118 @@
+.form {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-md);
+  padding: var(--space-sm) var(--space-md);
+}
+
+.form > button {
+  align-self: center;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+}
+
+.hint {
+  color: var(--text-sub);
+  font-size: 14px;
+  line-height: 1.45;
+  padding: 0 var(--space-md);
+}
+
+.form .hint {
+  padding: 0;
+}
+
+.error {
+  color: var(--danger);
+  font-size: 14px;
+  text-align: center;
+  margin-top: var(--space-sm);
+}
+
+.spin {
+  animation: global(spin) 0.9s linear infinite;
+}
+
+.cover {
+  width: min(160px, 45vw);
+}
+
+.bar {
+  width: min(280px, 80%);
+  height: 4px;
+  margin-top: 12px;
+  border-radius: 2px;
+  background: var(--hover);
+  overflow: hidden;
+}
+
+.bar > div {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}
+
+.chips {
+  margin: 0 0 var(--space-sm);
+}
+
+.toggle {
+  display: flex;
+  padding: 10px;
+  margin-right: -10px;
+  border-radius: 50%;
+  color: var(--text-dim);
+}
+
+.toggle.on {
+  color: var(--accent);
+}
+
+/* сомнительное совпадение: включено, но стоит проверить */
+.toggle.on.doubt {
+  color: #f9e2af;
+}
+
+.toggle:active {
+  background: var(--hover);
+}
+
+.sheetHead {
+  padding: 0 var(--space-md) var(--space-sm);
+}
+
+.sheetTitle {
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.sheetSub {
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--text-sub);
+}
+
+.picked {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.steps {
+  margin: var(--space-sm) 0 0;
+  padding-left: 20px;
+}
+
+.section {
+  font-size: 16px;
+  margin-top: var(--space-md);
+}
+
+.link {
+  color: var(--text-sub);
+  font-size: 14px;
+  min-height: 40px;
+  padding: 0 var(--space-md);
+}

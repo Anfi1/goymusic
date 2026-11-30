@@ -1,0 +1,93 @@
+.chips {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 0 var(--space-md) 8px;
+}
+
+.chip {
+  flex-shrink: 0;
+  min-height: 40px;
+  padding: 0 16px;
+  border-radius: 999px;
+  background: var(--hover);
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-sub);
+}
+
+.chipActive {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.sub {
+  margin-top: 4px;
+}
+
+.chartRow {
+  display: flex;
+  align-items: center;
+}
+
+.count {
+  flex-shrink: 0;
+  width: 44px;
+  padding-left: var(--space-md);
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-sub);
+}
+
+.chartRow > :last-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-lg);
+  padding: var(--space-sm) var(--space-md) var(--space-md);
+}
+
+/* кольцо: середина вырезана маской, чтобы сквозь неё был виден фон страницы */
+.donut {
+  flex-shrink: 0;
+  width: 112px;
+  height: 112px;
+  border-radius: 50%;
+  -webkit-mask: radial-gradient(farthest-side, transparent 62%, #000 63%);
+  mask: radial-gradient(farthest-side, transparent 62%, #000 63%);
+}
+
+.total {
+  font-size: 26px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.totalSub {
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--text-sub);
+}
+
+.dot {
+  display: inline-block;
+  vertical-align: middle;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+}
+
+.time {
+  flex-shrink: 0;
+  padding-right: var(--space-md);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-sub);
+}

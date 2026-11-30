@@ -1,0 +1,291 @@
+diff --git a/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionCallback.java b/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionCallback.java
+index 402bc6f..7a1b137 100644
+--- a/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionCallback.java
++++ b/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionCallback.java
+@@ -1,5 +1,6 @@
+ package com.capgo.mediasession;
+ 
++import android.os.Bundle;
+ import android.support.v4.media.session.MediaSessionCompat;
+ import com.getcapacitor.JSObject;
+ 
+@@ -48,6 +49,11 @@ public class MediaSessionCallback extends MediaSessionCompat.Callback {
+         plugin.actionCallback("nexttrack");
+     }
+ 
++    @Override
++    public void onCustomAction(String action, Bundle extras) {
++        plugin.actionCallback(action);
++    }
++
+     @Override
+     public void onStop() {
+         plugin.actionCallback("stop");
+diff --git a/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionPlugin.java b/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionPlugin.java
+index bdae0ad..9147162 100644
+--- a/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionPlugin.java
++++ b/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionPlugin.java
+@@ -1,15 +1,19 @@
+ package com.capgo.mediasession;
+ 
++import android.content.BroadcastReceiver;
+ import android.content.ComponentName;
+ import android.content.Context;
+ import android.content.Intent;
++import android.content.IntentFilter;
+ import android.content.ServiceConnection;
+ import android.graphics.Bitmap;
+ import android.graphics.BitmapFactory;
++import android.media.AudioManager;
+ import android.os.IBinder;
+ import android.support.v4.media.session.PlaybackStateCompat;
+ import android.util.Base64;
+ import android.util.Log;
++import android.view.View;
+ import androidx.core.content.ContextCompat;
+ import com.getcapacitor.JSArray;
+ import com.getcapacitor.JSObject;
+@@ -44,6 +48,8 @@ public class MediaSessionPlugin extends Plugin {
+     private double duration = 0.0;
+     private double position = 0.0;
+     private double playbackRate = 1.0;
++    private Boolean liked = null;
++    private String repeat = null;
+ 
+     private final Map<String, PluginCall> actionHandlers = new HashMap<>();
+ 
+@@ -59,6 +65,8 @@ public class MediaSessionPlugin extends Plugin {
+             }
+             Intent launchIntent = new Intent(getActivity(), getActivity().getClass());
+             service.connectAndInitialize(MediaSessionPlugin.this, launchIntent);
++            service.setLiked(liked);
++            service.setRepeat(repeat);
+             updateServiceMetadata();
+             updateServicePlaybackState();
+             updateServicePositionState();
+@@ -71,10 +79,26 @@ public class MediaSessionPlugin extends Plugin {
+         }
+     };
+ 
++    // GoyMusic: отключились наушники. Без этого звук уходит в динамик или глохнет без события pause в странице,
++    // и кнопка остаётся на «играет». Идём тем же путём, что кнопка паузы шторки
++    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
++        @Override
++        public void onReceive(Context context, Intent intent) {
++            actionCallback("pause");
++        }
++    };
++
+     @Override
+     public void load() {
+         super.load();
+ 
++        ContextCompat.registerReceiver(
++            getContext().getApplicationContext(),
++            noisyReceiver,
++            new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
++            ContextCompat.RECEIVER_NOT_EXPORTED
++        );
++
+         String foregroundServiceConfig = getConfig().getString("foregroundService", "");
+         if ("always".equals(foregroundServiceConfig)) {
+             startServiceOnlyDuringPlayback = false;
+@@ -94,6 +118,16 @@ public class MediaSessionPlugin extends Plugin {
+         }
+     }
+ 
++    @Override
++    protected void handleOnDestroy() {
++        try {
++            getContext().getApplicationContext().unregisterReceiver(noisyReceiver);
++        } catch (IllegalArgumentException ex) {
++            Log.w(TAG, "Noisy receiver already unregistered", ex);
++        }
++        super.handleOnDestroy();
++    }
++
+     private void startMediaService() {
+         Context context = getContext();
+         if (context == null || getActivity() == null) {
+@@ -244,6 +278,26 @@ public class MediaSessionPlugin extends Plugin {
+         call.resolve();
+     }
+ 
++    @PluginMethod
++    public void setLiked(PluginCall call) {
++        liked = call.getData().isNull("liked") ? null : call.getBoolean("liked");
++        if (service != null) {
++            service.setLiked(liked);
++            service.update();
++        }
++        call.resolve();
++    }
++
++    @PluginMethod
++    public void setRepeat(PluginCall call) {
++        repeat = call.getData().isNull("repeat") ? null : call.getString("repeat");
++        if (service != null) {
++            service.setRepeat(repeat);
++            service.update();
++        }
++        call.resolve();
++    }
++
+     @PluginMethod(returnType = PluginMethod.RETURN_CALLBACK)
+     public void setActionHandler(PluginCall call) {
+         call.setKeepAlive(true);
+@@ -270,6 +324,7 @@ public class MediaSessionPlugin extends Plugin {
+     public void actionCallback(String action, JSObject data) {
+         PluginCall handler = actionHandlers.get(action);
+         if (handler != null && !PluginCall.CALLBACK_ID_DANGLING.equals(handler.getCallbackId())) {
++            wakeWebView();
+             data.put("action", action);
+             handler.resolve(data);
+         } else {
+@@ -277,6 +332,19 @@ public class MediaSessionPlugin extends Plugin {
+         }
+     }
+ 
++    // GoyMusic: через 5 минут в фоне без звука WebView замораживает страницу (Page Lifecycle "frozen"),
++    // и ответ плагина лежит в очереди, пока приложение не откроют. Показ окна размораживает её сразу,
++    // потом возвращаем настоящую видимость, чтобы страница в фоне не считала себя видимой.
++    // Возврат с задержкой: WebView применяет видимость отложенной задачей и два вызова подряд схлопнул бы в «без изменений»
++    private void wakeWebView() {
++        View webView = getBridge().getWebView();
++        if (webView.getWindowVisibility() == View.VISIBLE) {
++            return;
++        }
++        webView.dispatchWindowVisibilityChanged(View.VISIBLE);
++        webView.postDelayed(() -> webView.dispatchWindowVisibilityChanged(webView.getWindowVisibility()), 1000);
++    }
++
+     @PluginMethod
+     public void getPluginVersion(final PluginCall call) {
+         try {
+diff --git a/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionService.java b/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionService.java
+index e2c1f05..89dc9d0 100644
+--- a/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionService.java
++++ b/node_modules/@capgo/capacitor-media-session/android/src/main/java/com/capgo/mediasession/MediaSessionService.java
+@@ -62,6 +62,12 @@ public class MediaSessionService extends Service {
+     private long position = 0;
+     private float playbackSpeed = 1.0F;
+ 
++    // GoyMusic: кнопка лайка в медиа-карточке (null = скрыта)
++    private Boolean liked = null;
++    // GoyMusic: кнопка повтора в медиа-карточке: off / all / one (null = скрыта)
++    private String repeat = null;
++    private long currentActions = PlaybackStateCompat.ACTION_PLAY;
++
+     private boolean possibleActionsUpdate = true;
+     private boolean playbackStateUpdate = false;
+     private boolean mediaMetadataUpdate = false;
+@@ -267,6 +273,16 @@ public class MediaSessionService extends Service {
+         }
+     }
+ 
++    public void setLiked(Boolean newLiked) {
++        liked = newLiked;
++        playbackStateUpdate = true;
++    }
++
++    public void setRepeat(String newRepeat) {
++        repeat = newRepeat;
++        playbackStateUpdate = true;
++    }
++
+     public void setPosition(long newPosition) {
+         if (position != newPosition) {
+             position = newPosition;
+@@ -317,9 +333,7 @@ public class MediaSessionService extends Service {
+                 }
+             }
+ 
+-            if (playbackStateBuilder != null) {
+-                playbackStateBuilder.setActions(activePlaybackStateActions);
+-            }
++            currentActions = activePlaybackStateActions;
+             if (notificationStyle != null) {
+                 if (compactNotificationActionIndicesIndex > 0) {
+                     notificationStyle.setShowActionsInCompactView(
+@@ -335,9 +349,31 @@ public class MediaSessionService extends Service {
+             notificationUpdate = true;
+         }
+ 
+-        if (playbackStateUpdate && playbackStateBuilder != null) {
+-            playbackStateBuilder.setState(playbackState, position, playbackSpeed);
+-            mediaSession.setPlaybackState(playbackStateBuilder.build());
++        if (playbackStateUpdate && mediaSession != null) {
++            // новый билдер каждый раз: у PlaybackStateCompat.Builder нельзя убрать custom action
++            PlaybackStateCompat.Builder builder = new PlaybackStateCompat.Builder()
++                .setActions(currentActions)
++                .setState(playbackState, position, playbackSpeed);
++            if (liked != null) {
++                builder.addCustomAction(
++                    new PlaybackStateCompat.CustomAction.Builder(
++                        "like",
++                        liked ? "Unlike" : "Like",
++                        liked ? R.drawable.ic_gm_heart_filled : R.drawable.ic_gm_heart
++                    ).build()
++                );
++            }
++            if (repeat != null) {
++                builder.addCustomAction(
++                    new PlaybackStateCompat.CustomAction.Builder(
++                        "repeat",
++                        "Repeat: " + repeat,
++                        "one".equals(repeat) ? R.drawable.ic_gm_repeat_one
++                            : "all".equals(repeat) ? R.drawable.ic_gm_repeat_on : R.drawable.ic_gm_repeat
++                    ).build()
++                );
++            }
++            mediaSession.setPlaybackState(builder.build());
+             playbackStateUpdate = false;
+         }
+ 
+diff --git a/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_heart.xml b/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_heart.xml
+new file mode 100644
+index 0000000..bbaaa45
+--- /dev/null
++++ b/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_heart.xml
+@@ -0,0 +1,3 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="@android:color/white" android:pathData="M16.5,3c-1.74,0 -3.41,0.81 -4.5,2.09C10.91,3.81 9.24,3 7.5,3 4.42,3 2,5.42 2,8.5c0,3.78 3.4,6.86 8.55,11.54L12,21.35l1.45,-1.32C18.6,15.36 22,12.28 22,8.5 22,5.42 19.58,3 16.5,3zM12.1,18.55l-0.1,0.1 -0.1,-0.1C7.14,14.24 4,11.39 4,8.5 4,6.5 5.5,5 7.5,5c1.54,0 3.04,0.99 3.57,2.36h1.87C13.46,5.99 14.96,5 16.5,5c2,0 3.5,1.5 3.5,3.5 0,2.89 -3.14,5.74 -7.9,10.05z"/>
++</vector>
+diff --git a/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_heart_filled.xml b/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_heart_filled.xml
+new file mode 100644
+index 0000000..bbac667
+--- /dev/null
++++ b/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_heart_filled.xml
+@@ -0,0 +1,3 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="@android:color/white" android:pathData="M12,21.35l-1.45,-1.32C5.4,15.36 2,12.28 2,8.5 2,5.42 4.42,3 7.5,3c1.74,0 3.41,0.81 4.5,2.09C13.09,3.81 14.76,3 16.5,3 19.58,3 22,5.42 22,8.5c0,3.78 -3.4,6.86 -8.55,11.54L12,21.35z"/>
++</vector>
+diff --git a/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_repeat.xml b/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_repeat.xml
+new file mode 100644
+index 0000000..0f29a06
+--- /dev/null
++++ b/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_repeat.xml
+@@ -0,0 +1,4 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <!-- повтор выключен: тот же значок, приглушённый -->
++    <path android:fillColor="@android:color/white" android:fillAlpha="0.4" android:pathData="M7,7h10v3l4,-4 -4,-4v3H5v6h2V7zM17,17H7v-3l-4,4 4,4v-3h12v-6h-2v4z"/>
++</vector>
+diff --git a/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_repeat_on.xml b/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_repeat_on.xml
+new file mode 100644
+index 0000000..8d89e91
+--- /dev/null
++++ b/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_repeat_on.xml
+@@ -0,0 +1,3 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="@android:color/white" android:pathData="M7,7h10v3l4,-4 -4,-4v3H5v6h2V7zM17,17H7v-3l-4,4 4,4v-3h12v-6h-2v4z"/>
++</vector>
+diff --git a/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_repeat_one.xml b/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_repeat_one.xml
+new file mode 100644
+index 0000000..be195cb
+--- /dev/null
++++ b/node_modules/@capgo/capacitor-media-session/android/src/main/res/drawable/ic_gm_repeat_one.xml
+@@ -0,0 +1,4 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="@android:color/white" android:pathData="M7,7h10v3l4,-4 -4,-4v3H5v6h2V7zM17,17H7v-3l-4,4 4,4v-3h12v-6h-2v4z"/>
++    <path android:fillColor="@android:color/white" android:pathData="M13,15V9h-1l-2,1v1h1.5v4H13z"/>
++</vector>

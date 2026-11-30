@@ -1,0 +1,97 @@
+.section {
+  margin-bottom: var(--space-lg);
+}
+
+.heading {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 20px;
+  font-weight: 700;
+  padding: 0 var(--space-md);
+  margin-bottom: var(--space-sm);
+  text-align: left;
+}
+
+.heading svg {
+  color: var(--text-sub);
+}
+
+/* сетка всех элементов подборки; карточки Shelf растягиваются по ячейке */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  padding: 0 8px;
+}
+
+.grid > * {
+  width: auto;
+}
+
+.moodGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+  padding: 0 var(--space-md);
+}
+
+/* как в YT Music: четыре ряда кнопок листаются вбок */
+.moodScroller {
+  display: grid;
+  grid-template-rows: repeat(4, auto);
+  grid-auto-flow: column;
+  grid-auto-columns: 150px;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 0 var(--space-md);
+  scrollbar-width: none;
+}
+
+.moodScroller::-webkit-scrollbar {
+  display: none;
+}
+
+.mood {
+  height: 44px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border-left: 4px solid var(--accent);
+  background: var(--hover);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mood:active {
+  transform: scale(0.97);
+}
+
+.chips {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 4px var(--space-md) var(--space-md);
+  scrollbar-width: none;
+}
+
+.chips::-webkit-scrollbar {
+  display: none;
+}
+
+.chips .mood {
+  flex-shrink: 0;
+  border-left: none;
+  border-radius: 999px;
+  padding: 0 18px;
+  height: 38px;
+}
+
+.listActions {
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+  padding: var(--space-sm) var(--space-md) var(--space-md);
+}

@@ -1,0 +1,203 @@
+.stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 290px;
+  margin: 8px 0 4px;
+}
+
+/* --k: множитель длительности анимаций, пока волна играет, сфера вращается и дышит быстрее */
+.orb {
+  --k: 1;
+  position: relative;
+  width: 210px;
+  height: 210px;
+  border-radius: 50%;
+  isolation: isolate;
+  transition: transform 0.2s ease;
+}
+
+.orb:active {
+  transform: scale(0.96);
+}
+
+.orbLive {
+  --k: 0.25;
+  animation: pulse 1.8s ease-in-out infinite;
+}
+
+.glow {
+  position: absolute;
+  inset: -46px;
+  z-index: -1;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 214, 0, 0.5), rgba(255, 140, 0, 0.18) 55%, transparent 72%);
+  filter: blur(22px);
+  opacity: 0.35;
+  animation: breathe calc(5s * var(--k)) ease-in-out infinite;
+}
+
+.orbLive .glow {
+  inset: -70px;
+  opacity: 1;
+  filter: blur(26px) saturate(1.4);
+}
+
+.core {
+  filter: brightness(0.88) saturate(0.85);
+}
+
+.orbLive .core {
+  filter: brightness(1.2);
+}
+
+.blobs {
+  position: absolute;
+  inset: 0;
+  filter: blur(9px);
+  animation: spin calc(20s * var(--k)) linear infinite;
+}
+
+.blobs i {
+  position: absolute;
+  inset: 0;
+  animation: morph calc(9s * var(--k)) ease-in-out infinite;
+}
+
+.blobs i:nth-child(1) {
+  background: radial-gradient(circle at 30% 30%, #ffee00 0%, #ffb800 55%, transparent 75%);
+}
+
+.blobs i:nth-child(2) {
+  background: radial-gradient(circle at 72% 40%, #ff8a00 0%, #ff5a00 50%, transparent 74%);
+  animation-delay: calc(-3s * var(--k));
+  animation-direction: reverse;
+}
+
+.blobs i:nth-child(3) {
+  background: radial-gradient(circle at 45% 78%, #fff27a 0%, #ffa800 50%, transparent 74%);
+  animation-delay: calc(-6s * var(--k));
+}
+
+.core {
+  position: absolute;
+  inset: 16px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 34% 28%, rgba(255, 255, 255, 0.55), transparent 42%),
+    conic-gradient(from 0deg, #ffee00, #ffb100, #ff7a00, #ffc400, #ffee00);
+  box-shadow: inset 0 -14px 34px rgba(190, 70, 0, 0.45);
+  animation: spin calc(14s * var(--k)) linear infinite reverse;
+}
+
+.icon {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-accent);
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pulse {
+  50% { transform: scale(1.05); }
+}
+
+@keyframes breathe {
+  50% { transform: scale(1.12); }
+}
+
+@keyframes morph {
+  0%, 100% { border-radius: 50% 50% 50% 50% / 50% 50% 50% 50%; transform: scale(0.96); }
+  33% { border-radius: 58% 42% 46% 54% / 45% 56% 44% 55%; transform: scale(1.04); }
+  66% { border-radius: 44% 56% 58% 42% / 56% 44% 56% 44%; transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orb, .glow, .blobs, .blobs i, .core { animation: none; }
+}
+
+.group {
+  width: 100%;
+}
+
+.groupName {
+  padding: 14px var(--space-md) 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+/* карточка на главной */
+.card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: calc(100% - 2 * var(--space-md));
+  margin: 4px var(--space-md) 8px;
+  padding: 12px 16px 12px 12px;
+  border-radius: 18px;
+  text-align: left;
+  background: linear-gradient(110deg, rgba(255, 214, 0, 0.22), rgba(255, 120, 0, 0.1));
+  box-shadow: inset 0 0 0 1px rgba(255, 214, 0, 0.3);
+}
+
+.card:active {
+  transform: scale(0.99);
+}
+
+.cardOrb {
+  --k: 1;
+  position: relative;
+  flex-shrink: 0;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: conic-gradient(from 0deg, #ffee00, #ffb100, #ff7a00, #ffc400, #ffee00);
+  animation: spin calc(10s * var(--k)) linear infinite;
+}
+
+.cardOrb i {
+  position: absolute;
+  inset: 6px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 34% 28%, rgba(255, 255, 255, 0.6), transparent 60%);
+}
+
+.cardText {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.cardText b {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.cardText small {
+  font-size: 13px;
+  color: var(--text-sub);
+}
+
+.cardPlay {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cardOrb { animation: none; }
+}

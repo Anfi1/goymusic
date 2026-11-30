@@ -1,0 +1,52 @@
+.header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 56px;
+  padding: 0 8px 0 var(--space-md);
+}
+
+.header:has(> .icon:first-child) {
+  padding-left: 4px;
+}
+
+.title {
+  flex: 1;
+  min-width: 0;
+  font-size: 24px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.small {
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.icon {
+  display: flex;
+  padding: 10px;
+  border-radius: 50%;
+  color: var(--text-main);
+}
+
+.icon:active {
+  background: var(--hover);
+}
+
+.bare {
+  gap: 8px;
+  pointer-events: none;
+}
+
+/* кнопки висят над контентом: своя подложка, чтобы читались на любой обложке */
+.bare button {
+  pointer-events: auto;
+  background: rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(12px);
+}

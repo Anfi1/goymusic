@@ -1,0 +1,50 @@
+/* поля уходят в отступ родителя: затухание краёв ложится туда, текст остаётся выровнен */
+.marquee {
+  --fade: 12px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  margin-inline: calc(-1 * var(--fade));
+  padding-inline: var(--fade);
+}
+
+.on {
+  text-overflow: clip;
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent);
+}
+
+.track {
+  display: inline-flex;
+  animation: marquee linear infinite;
+}
+
+/* первые 15% круга: пауза на начале строки */
+@keyframes marquee {
+  0%, 15% { transform: translateX(0); }
+  100% { transform: translateX(var(--shift)); }
+}
+
+/* спрятанный экран (закрытый плеер) не крутит строку, при показе круг начинается заново */
+:global([aria-hidden='true']) .track {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .track {
+    animation: none;
+  }
+}
+
+/* пока экран в движении (плеер сжимается в полоску), строка стоит без reflow: оставляем inline-flex, прячем дубль через visibility */
+:global([data-moving]) .track {
+  animation: none;
+  transform: translate3d(0, 0, 0);
+}
+
+:global([data-moving]) .track > span + span {
+  visibility: hidden;
+}
+
+:global([data-moving]) .on {
+  mask-image: none;
+}

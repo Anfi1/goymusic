@@ -1,0 +1,178 @@
+.row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px var(--space-md);
+  min-height: 64px;
+  transition: background-color 0.1s ease;
+}
+
+.row:active {
+  background: var(--hover);
+}
+
+.active {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 3px;
+  background: var(--accent);
+  border-radius: 0 2px 2px 0;
+}
+
+.active .title {
+  color: var(--accent);
+}
+
+.text {
+  flex: 1;
+  min-width: 0;
+}
+
+.title,
+.subtitle {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.title {
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.subtitle {
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--text-sub);
+}
+
+.more {
+  display: flex;
+  padding: 10px;
+  margin-right: -10px;
+  color: var(--text-sub);
+  border-radius: 50%;
+}
+
+.more:active {
+  background: var(--hover);
+}
+
+/* индикатор лайка перед подписью: только показывает, лайк ставится из меню трека */
+.liked {
+  display: inline-flex;
+  vertical-align: -1px;
+  margin-right: 5px;
+  color: var(--accent);
+}
+
+.iconBox {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* молния популярности: цвета как на ПК; красный, но не розовый, как сердце плеера */
+.zap {
+  display: inline-flex;
+  vertical-align: -1px;
+  margin-right: 5px;
+  color: var(--accent);
+}
+
+.hot {
+  color: #f9e2af;
+}
+
+.top {
+  color: #ff5f57;
+}
+
+/* играющая строка: фон заполняется слева по прогрессу, под текстом */
+.row {
+  isolation: isolate;
+}
+
+.fill {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  transform-origin: left;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  transition: transform 0.25s linear;
+  pointer-events: none;
+}
+
+.coverBox {
+  position: relative;
+  flex-shrink: 0;
+}
+
+/* эквалайзер поверх обложки: на паузе полоски замирают */
+.bars {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 3px;
+  padding-bottom: 14px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.bars span {
+  width: 3px;
+  height: 18px;
+  border-radius: 1.5px;
+  background: var(--accent);
+  transform-origin: bottom;
+  animation: eq 2.4s ease-in-out infinite;
+}
+
+.bars span:nth-child(2) {
+  animation-delay: -0.8s;
+}
+
+.bars span:nth-child(3) {
+  animation-delay: -1.6s;
+}
+
+
+@keyframes eq {
+  0%, 100% { transform: scaleY(0.3); }
+  50% { transform: scaleY(1); }
+}
+
+/* недоступный в регионе трек: как у YouTube, серым, но играть можно */
+.dim .coverBox,
+.dim .text {
+  opacity: 0.45;
+}
+
+/* на паузе вместо полосок значок play по центру обложки */
+.pausedIcon {
+  align-self: center;
+  margin-bottom: -14px;
+  color: var(--accent);
+}
+
+.source {
+  display: inline-block;
+  vertical-align: -2px;
+  margin-right: 5px;
+}

@@ -1,0 +1,26 @@
+.wrap {
+  position: relative;
+}
+
+/* под шапкой (у неё z-index 10): в покое спрятан за ней и выезжает вниз вслед за пальцем */
+.indicator {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  z-index: 5;
+  display: flex;
+  padding: 9px;
+  border-radius: 50%;
+  background: var(--bg-mantle);
+  color: var(--accent);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+
+.settle {
+  transition: transform 0.28s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.28s ease;
+}
+
+.spin {
+  animation: global(spin) 0.9s linear infinite;
+}

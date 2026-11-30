@@ -1,0 +1,87 @@
+/* цвет приходит после открытия (картинку надо прочитать): @property даёт ему проявиться плавно */
+@property --tint { syntax: '<color>'; inherits: false; initial-value: transparent; }
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: flex-end;
+  /* отступы только по бокам: снизу шторка прилегает к краю, будто выезжает из-за экрана */
+  --sheet-inset: 10px;
+  padding: 0 var(--sheet-inset);
+  animation: fadeIn 0.22s ease-out;
+}
+
+.overlay.out {
+  pointer-events: none;
+  animation: fadeOut 0.2s ease-in forwards;
+}
+
+.sheet {
+  width: 100%;
+  max-height: 85%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  /* лёгкий отсвет обложки в левом верхнем углу (--tint ставит BottomSheet, без обложки его нет) */
+  background: radial-gradient(440px 300px at 0 0, color-mix(in srgb, var(--tint) 55%, transparent), transparent 72%), var(--bg-mantle);
+  border-radius: 26px 26px 0 0;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: none;
+  box-shadow: 0 -8px 40px rgba(0, 0, 0, 0.5);
+  padding: 0 0 calc(12px + var(--safe-bottom));
+  transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), --tint 0.4s ease;
+  animation: sheetIn 0.34s cubic-bezier(0.16, 1, 0.3, 1);
+  /* свой слой композитора навсегда: по концу sheetIn WebView снимал слой и на один кадр показывал экран без шторки и затемнения */
+  will-change: transform;
+}
+
+.sheet.out {
+  animation: sheetOut 0.22s cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.handle {
+  width: 36px;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.22);
+  margin: 10px auto 10px;
+}
+
+.action {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  width: 100%;
+  padding: 14px var(--space-lg);
+  font-size: 15px;
+  text-align: left;
+}
+
+.action:active {
+  background: var(--hover);
+}
+
+.action svg {
+  color: var(--text-sub);
+  flex-shrink: 0;
+}
+
+/* локальные копии: css-модули переименовывают имена анимаций */
+@keyframes sheetIn {
+  from { transform: translateY(100%); }
+}
+
+@keyframes sheetOut {
+  to { transform: translateY(100%); }
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; }
+}
+
+@keyframes fadeOut {
+  to { opacity: 0; }
+}

@@ -1,0 +1,108 @@
+.mini {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: var(--mini-height);
+  margin: 0 8px 6px;
+  padding: 0 8px 0 10px;
+  border-radius: var(--radius-md);
+  /* едва заметный отсвет цвета трека слева, дальше прежний тёмный */
+  background: linear-gradient(90deg, color-mix(in srgb, var(--bg1) 38%, #161616), #161616 75%);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  touch-action: pan-x;
+  transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: miniIn 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes miniIn {
+  from { transform: translateY(24px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+/* загрузка потока: обложка пульсирует, в кнопке play вместо глифа крутится спиннер */
+.loading .cover {
+  animation: breathe 1.4s ease-in-out infinite;
+}
+
+
+@keyframes breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+
+.progress {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 2px;
+  background: var(--accent);
+  transform-origin: left center;
+  transition: transform 0.25s linear;
+  will-change: transform;
+}
+
+.text {
+  flex: 1;
+  min-width: 0;
+}
+
+.title,
+.artist {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.artist {
+  font-size: 12px;
+  color: var(--text-sub);
+  margin-top: 2px;
+}
+
+.error {
+  color: var(--danger);
+}
+
+/* остаток sleep-таймера перед артистом: статус, поэтому акцентом, а не кнопкой */
+.sleep {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-right: 8px;
+  color: var(--accent);
+  vertical-align: bottom;
+}
+
+.btn {
+  display: flex;
+  padding: 10px;
+  border-radius: 50%;
+}
+
+.btn:active {
+  background: var(--hover);
+}
+
+/* play — единственная кнопка миниплеера с залитым кругом, как в большом плеере; кольца загрузки нет,
+   вместо него внутри круга спиннер */
+.playBtn {
+  background: var(--text-main);
+  color: var(--bg-base);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  transition: transform 0.15s ease;
+}
+
+.playBtn:active {
+  background: var(--text-main);
+  transform: scale(0.9);
+}
+

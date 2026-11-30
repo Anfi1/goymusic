@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.vite/
+*.log
+
+# Android build
+android/app/build/
+android/.gradle/
+android/build/
+android/local.properties
+android/capacitor-build.gradle
+
+# Capacitor
+android/app/src/main/assets/capacitor.config.json

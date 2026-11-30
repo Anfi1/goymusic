@@ -1,0 +1,663 @@
+.screen {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  /* низ без отступа: фон очереди уходит под системную навигацию, поля ставят сами страницы */
+  padding-top: var(--safe-top);
+  background: var(--bg-base);
+  /* белые акценты и текст как в YouTube Music; остальное приложение синее. color заново: body уже вычислил
+     его из прежнего --text-main, и наследники без своего color остались бы лавандовыми */
+  --accent: #fff;
+  --accent-soft: rgba(255, 255, 255, 0.12);
+  --text-main: #fff;
+  /* вторичный текст и неактивные иконки серые, а не сине-серые Catppuccin; светлота прежняя (#a6adc8 ≈ #ababab) */
+  --text-sub: rgba(255, 255, 255, 0.66);
+  --text-dim: rgba(255, 255, 255, 0.35);
+  color: var(--text-main);
+  /* высота полоски над очередью */
+  --qbar: 172px;
+  overflow: hidden;
+  /* всегда смонтирован: открытие и закрытие идут одним морфом из мини-плеера (morph в NowPlaying.tsx), в том числе
+     с кнопки «назад»; видимость, обрезку и прозрачность во время морфа ставит он */
+  visibility: hidden;
+  /* сворачивающийся плеер не ловит нажатия: тап сразу после сворачивания идёт в мини-плеер или список */
+  pointer-events: none;
+}
+
+.open {
+  pointer-events: auto;
+}
+
+/* плеер и очередь: одна прокрутка с двумя точками снапа, начало и конец */
+.scroller {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scroll-snap-type: y mandatory;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.scroller::-webkit-scrollbar {
+  display: none;
+}
+
+/* снап на sticky-странице считался бы от её прилипшего положения, поэтому точка начала отдельная */
+.snapTop {
+  position: absolute;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+
+.page {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+/* плеер стоит на месте, пока очередь наезжает снизу; --p (0..1) задаёт прокрутка, от него идёт морф в полоску */
+.playerPage {
+  position: sticky;
+  top: 0;
+  padding-bottom: calc(var(--safe-bottom) + 8px);
+  --p: 0;
+  /* морф в мини-плеер: 0 плеер открыт, 1 свёрнут */
+  --k: 0;
+  --m: min(1, calc(var(--p) / 0.7));
+  --out: min(1, calc(var(--p) * 4));
+  /* полоска проявляется, когда всё долетело: обложка ложится пиксель в пиксель и меняется мгновенно,
+     текст и кнопки своих двойников проявляются поверх летящих, а те гаснут под ними чуть позже (без провала) */
+  --card: clamp(0, calc((var(--p) - 0.5) / 0.3), 1);
+  --barCover: clamp(0, calc((var(--p) - 0.7) / 0.05), 1);
+  --barIn: clamp(0, calc((var(--p) - 0.7) / 0.12), 1);
+}
+
+/* очередь кончается ровно на полоске: конец прокрутки и есть её снап */
+.queuePage {
+  position: relative;
+  z-index: 1;
+  height: calc(100% - var(--qbar));
+  background: rgba(10, 10, 10, 0.55);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  scroll-snap-align: end;
+  scroll-snap-stop: always;
+  contain: layout style paint;
+  will-change: transform;
+}
+
+.queueBar {
+  position: absolute;
+  z-index: 2;
+  top: 8px;
+  left: var(--space-md);
+  right: var(--space-md);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  background: transparent;
+  isolation: isolate;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.queueBar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: rgba(255, 255, 255, 0.06);
+  opacity: var(--card);
+  pointer-events: none;
+  z-index: -1;
+  will-change: opacity;
+}
+
+.queueBar [data-to='cover'] {
+  opacity: var(--barCover);
+}
+
+.queueBar [data-to='text'],
+.queueBar [data-to='controls'] {
+  opacity: var(--barIn);
+}
+
+.inQueue .queueBar {
+  pointer-events: auto;
+}
+
+.inQueue .top {
+  pointer-events: none;
+}
+
+.queueBarRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-radius: var(--radius-sm);
+}
+
+.queueBarRow:active {
+  background: var(--hover);
+}
+
+.queueBarText {
+  flex: 1;
+  min-width: 0;
+}
+
+.queueBarTitle,
+.queueBarArtist {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* начертание как у названия и артиста плеера: в морфе летящие строки сходятся с этими буква в букву */
+.queueBarTitle {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.queueBarArtist {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-sub);
+  margin-top: 2px;
+}
+
+/* полоса 32px ради пальца: съедает зазор над собой и нижнее поле полоски */
+.queueBarSeek {
+  margin: -4px 0 -8px;
+  opacity: var(--barIn);
+}
+
+.queueBarLike {
+  opacity: var(--barIn);
+}
+
+.queueLabel {
+  padding: 14px var(--space-md) 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-sub);
+}
+
+/* размытая обложка как фон, пререндер на 64x64 canvas без тяжелого blur на каждый кадр */
+.backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  will-change: transform;
+}
+
+.backdropIn {
+  animation: global(fadeIn) 0.6s ease-out;
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  /* жест сворачивания нельзя отдавать снап-прокрутке .scroller: без pan-x вертикаль уезжает в scroll-snap
+     и тот же палец, вернувшись вниз, открывает очередь вместо закрытия. Работает и на .mini, и на ручке очереди */
+  touch-action: pan-x;
+}
+
+.topSpacer {
+  flex: 1;
+}
+
+.icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  color: var(--text-main);
+  transition: transform 0.15s ease, background-color 0.2s ease;
+}
+
+.icon:active {
+  background: var(--hover);
+  transform: scale(0.9);
+}
+
+/* гасим иконку, а не кнопку: opacity на кнопке (0,2,0) перебивала затухание .fade, и неактивное сердце
+   большого плеера доезжало до полоски над очередью видимым */
+.icon:disabled > svg {
+  opacity: 0.4;
+}
+
+/* сердце без статуса мигает, а не выглядит пустым: иначе «лайка нет» */
+.icon[aria-pressed]:disabled > svg {
+  animation: global(pending) 1.2s ease-in-out infinite;
+}
+
+.toggle {
+  color: var(--text-sub);
+  transition: color 0.2s ease, background-color 0.2s ease;
+}
+
+.panelOn {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* подсказка «потяни вверх»: очередь ниже, кнопка тоже скроллит к ней */
+.upNext {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  max-width: calc(100% - 2 * var(--space-lg));
+  /* опущена за счёт .lower: управление над ней остаётся на месте */
+  margin: calc(4px + 2vh) auto 0;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-main);
+  transition: background-color 0.2s ease;
+}
+
+.upNext:active {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.upNextLabel {
+  flex-shrink: 0;
+  color: var(--text-dim);
+}
+
+.upNextTitle {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.upNextIcon {
+  flex-shrink: 0;
+  color: var(--text-sub);
+}
+
+/* .side.on: .side объявлен ниже и одной специфичностью перебивал цвет, активные shuffle/repeat были серыми */
+.side.on {
+  position: relative;
+  color: var(--accent);
+}
+
+/* точка под активным shuffle/repeat: состояние видно не только по цвету */
+.on::after {
+  content: '';
+  position: absolute;
+  bottom: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.liked {
+  color: var(--danger);
+}
+
+.main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px var(--space-lg);
+}
+
+/* pan-x только с обложкой: в текстах и комментариях вертикаль листает .panel, и touch-action предка
+   глушил бы его, даже если .panel объявит pan-y */
+.main.dragPane {
+  touch-action: pan-x;
+}
+
+.coverWrap {
+  width: min(100%, 46vh);
+  animation: coverIn 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: transform 0.4s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.3s ease;
+}
+
+.bigCover {
+  width: 100%;
+  border-radius: var(--radius-md);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+}
+
+/* на паузе обложка чуть отъезжает назад, как в YT Music. Пока грузится следующий трек, плеер тоже не играет,
+   но это не пауза: иначе при каждой смене трека обложка дёргалась туда и обратно */
+.coverPaused {
+  transform: scale(0.92);
+  --cover-scale: 0.92;
+}
+
+/* пока грузится поток, обложка притушена: прозрачность всей обёртки (свой слой, без перерисовки обложек), и только
+   если загрузка затянулась, иначе быстрая смена трека мигала бы. Без анимации filter, которая перерисовывала фон */
+.coverLoading {
+  opacity: 0.65;
+  transition-delay: 0s, 0.5s;
+}
+
+@keyframes coverIn {
+  from { opacity: 0; transform: scale(0.9); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+.panel {
+  align-self: stretch;
+  flex: 1;
+  overflow-y: auto;
+  margin: 0 calc(-1 * var(--space-lg));
+  mask-image: linear-gradient(transparent, #000 24px, #000 calc(100% - 24px), transparent);
+}
+
+/* на высоких экранах лишнее место уходит вниз: управление поднимается ближе к большому пальцу */
+.lower {
+  padding-bottom: 3vh;
+}
+
+.info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px var(--space-lg) 4px;
+}
+
+.infoText {
+  flex: 1;
+  min-width: 0;
+}
+
+.title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  animation: global(fadeIn) 0.35s ease-out;
+}
+
+/* название ведёт в альбом и читается как текст: кнопка неотличима от заголовка, видно только нажатие */
+.titleBtn {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  color: inherit;
+  transition: color 0.15s ease;
+}
+
+.titleBtn > :first-child {
+  min-width: 0;
+}
+
+.titleChevron {
+  flex-shrink: 0;
+  color: var(--text-sub);
+}
+
+.titleBtn:active,
+.titleBtn:disabled {
+  color: var(--text-sub);
+}
+
+.artist {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text-sub);
+  margin-top: 3px;
+}
+
+.link:active {
+  color: var(--text-main);
+}
+
+.error {
+  padding: 0 var(--space-lg);
+  font-size: 13px;
+  color: var(--danger);
+}
+
+.progress {
+  position: relative;
+  padding: 8px var(--space-lg) 0;
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px var(--space-md);
+}
+
+.side {
+  width: 48px;
+  height: 48px;
+  color: var(--text-sub);
+}
+
+.skip {
+  width: 56px;
+  height: 56px;
+}
+
+.play {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  background: var(--text-main);
+  color: var(--bg-base);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  transition: transform 0.15s ease;
+}
+
+.play:active {
+  transform: scale(0.92);
+}
+
+.compact {
+  padding: 0;
+}
+
+.compact .skip,
+.compact .play {
+  width: 48px;
+  height: 48px;
+}
+
+.compact .play {
+  box-shadow: none;
+}
+
+/* быстрые действия: пилюли в ряд, лишние уезжают в горизонтальную прокрутку */
+.actions {
+  display: flex;
+  gap: 8px;
+  padding: 10px var(--space-lg) 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.actions::-webkit-scrollbar {
+  display: none;
+}
+
+.action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+  transition: background-color 0.2s ease, transform 0.15s ease;
+}
+
+.action:active {
+  background: rgba(255, 255, 255, 0.14);
+  transform: scale(0.95);
+}
+
+.action:disabled {
+  color: var(--text-sub);
+}
+
+.action svg {
+  flex-shrink: 0;
+}
+
+/* остаток sleep-таймера: та же пилюля, что у быстрых действий, но это статус, а не кнопка */
+.sleep {
+  color: var(--text-sub);
+  cursor: default;
+}
+
+.spin {
+  animation: global(spin) 0.9s linear infinite;
+}
+
+.sheetTitle {
+  padding: 4px var(--space-lg) 8px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+/* тексты */
+
+.lyrics {
+  padding: 30% var(--space-lg);
+  animation: global(fadeIn) 0.25s ease-out;
+}
+
+.line {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  padding: 7px 0;
+  color: rgba(255, 255, 255, 0.3);
+  transition: color 0.3s ease;
+}
+
+.linePast {
+  color: rgba(255, 255, 255, 0.47);
+}
+
+.lineActive {
+  color: var(--text-main);
+}
+
+.plain {
+  white-space: pre-wrap;
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 1.6;
+  user-select: text;
+}
+
+.source {
+  margin-top: var(--space-lg);
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.instrumental {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-md);
+  color: var(--text-sub);
+  font-size: 17px;
+  font-weight: 500;
+}
+
+/* морф в полоску (--m) и в мини-плеер (--k): только transform и opacity, смещение и масштаб раз за жест считают
+   layoutMorph и measureMorph. Оба сразу не идут: в мини-плеер плеер сворачивается только с обложки */
+.morph {
+  transform-origin: 0 0;
+  transform:
+    translate(
+      calc(var(--dx, 0px) * var(--m) + var(--mdx, 0px) * var(--k)),
+      calc(var(--dy, 0px) * var(--m) + var(--mdy, 0px) * var(--k))
+    )
+    scale(calc(1 + (var(--s, 1) - 1) * var(--m) + (var(--ms, 1) - 1) * var(--k)));
+  opacity: calc(1 - var(--barCover));
+  will-change: transform, opacity;
+}
+
+/* текст и кнопки долетают целиком (--m = 1 при p = 0.7) и уже на месте уходят под проявившуюся полоску:
+   части доведены до своих двойников (fitParts), поэтому подмена не видна */
+.morph[data-morph='text'],
+.morph[data-morph='controls'] {
+  opacity: calc(1 - clamp(0, calc((var(--p) - 0.8) / 0.1), 1));
+}
+
+.morph[data-morph='text'] > *,
+.morph[data-morph='controls'] > * {
+  translate: calc(var(--fdx, 0px) * var(--m)) calc(var(--fdy, 0px) * var(--m));
+  scale: calc(1 + (var(--fs, 1) - 1) * var(--m));
+  will-change: translate, scale;
+}
+
+.morph[data-morph='text'] > * {
+  transform-origin: 0 50%;
+}
+
+/* статичная ширина max(rw, fw) и обрезка clip-path на композиторе без пересчета layout на каждом кадре */
+[data-moving][data-morph-ready] .morph [data-marquee] {
+  flex: none;
+  width: var(--mw);
+  clip-path: inset(0 calc(var(--cs, 0px) + (var(--ce, 0px) - var(--cs, 0px)) * var(--m)) 0 0);
+}
+
+/* в полоске шеврона нет; при fw > rw удерживаем его на стартовой позиции без покадрового сдвига */
+[data-moving][data-morph-ready] .morph .titleChevron {
+  margin-left: var(--chevron-offset, 0px);
+}
+
+.morph .titleChevron {
+  opacity: calc(1 - var(--m));
+}
+
+/* в мини-плеер летит только play, а с ним prev и next: у мини-плеера нет shuffle и повтора */
+.morph .side {
+  opacity: calc(1 - min(1, var(--k) * 2));
+}
+
+/* остальное гаснет и сжимается вверх вместе с соседями, чтобы не наезжать на них, пока снизу поднимается очередь;
+   при сворачивании в мини-плеер гаснет в первой трети хода и чуть оседает вниз */
+.fade {
+  transform: translateY(calc(var(--m) * -60vh + var(--k) * 8vh));
+  opacity: calc((1 - var(--out)) * (1 - min(1, var(--k) * 3)));
+  transition: none;
+  will-change: transform, opacity;
+}
+
+.top.fade {
+  transform: none;
+}
