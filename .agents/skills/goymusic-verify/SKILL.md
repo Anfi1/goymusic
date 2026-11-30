@@ -2,8 +2,8 @@
 name: goymusic-verify
 description: >-
   Run the full GoyMusic verification suite (Vitest, TypeScript and Vite production build,
-  bundled Python unit tests, offline loudness/lyrics selfchecks, and packaged backend/Android
-  contract checks) on Windows PowerShell before committing or releasing.
+  bundled Python unit tests, offline loudness/lyrics selfchecks, packaged backend checks,
+  and Capacitor Android mobile build/tests) on Windows PowerShell before committing or releasing.
 ---
 
 # GoyMusic Verification Runbook
@@ -41,7 +41,29 @@ if ($LASTEXITCODE -eq 0) {
 .\python\bin\python.exe python\test_lyrics.py --selfcheck
 ```
 
-## 4. Проверка состояния Git перед коммитом/пушем
+## 4. Мобильное приложение (`mobile/`) при правках Android/UI
+
+```powershell
+Push-Location mobile
+node --test src/api/updater.test.ts
+if ($LASTEXITCODE -eq 0) { npx tsc --noEmit }
+if ($LASTEXITCODE -eq 0) { npm run build }
+if ($LASTEXITCODE -eq 0) { npx cap sync android }
+Pop-Location
+```
+
+- При правках нативного Android-кода или Gradle дополнительно собрать debug APK (без signing env):
+  ```powershell
+  $env:ANDROID_HOME = "C:\Users\Semir\AppData\Local\Android\Sdk"
+  $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-21.0.12.101-hotspot"
+  Push-Location mobile\android
+  .\gradlew.bat assembleDebug
+  Pop-Location
+  ```
+- После `npx cap sync android` откатить CRLF-шум, если затронуты только окончания строк:
+  `git checkout -- mobile/android/app/capacitor.build.gradle mobile/android/capacitor.settings.gradle`
+
+## 5. Проверка состояния Git перед коммитом/пушем
 
 - Для поиска по коду в `.worktrees/*` использовать `git grep` (не `rg`).
 - Перед ребейзом или пушем выполнить `git fetch origin`: `deps-watch.yml` может добавить бот-коммит `chore: bump version to ...` в `origin/main`.

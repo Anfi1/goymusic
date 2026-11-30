@@ -104,5 +104,8 @@ React (src/) ──window.bridge.pyCall──▶ preload ──ipc 'py:call'─�
 ## Релизы
 
 Push в `main` запускает workflow `Build & Release`: версия = max(последний Release + 1 патч, `version` из `package.json`), на выходе NSIS-установщик в GitHub Releases. Текущая — **7.0.12**.
+Десктопный `release.yml` игнорирует изменения только в `mobile/**`, `.github/workflows/release-android.yml`, `public/**`, `api/**`, `vercel.json`.
+
+**Android-релизы (`mobile/`):** собираются **только вручную** (`workflow_dispatch` в `.github/workflows/release-android.yml`), публикуются под тегом `android-vX.Y.Z` со статусом `--prerelease` (никогда не `--latest`, иначе сломаются `electron-updater`, `deps-watch.yml` и Windows `/download`). В CI использовать Node >= 22 (требование Capacitor 8 CLI) и предустановленный `${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager` (не `android-actions/setup-android@v3`), а строки `notes`/`version` триммить средствами bash без `xargs`. Сайт (`public/index.html`, `api/download-android.js`) деплоится автоматически через Git-интеграцию Vercel при пуше в `main` и ищет `.apk` через `per_page=100` (+ 2-я страница) по максимальному semver.
 
 Раз в 6 часов `Deps watch` (`.github/workflows/deps-watch.yml`) сверяет PyPI: если yt-dlp-ejs или pytubefix вышли позже последнего релиза, запускает `Build & Release`. Так починка расшифровки ссылок после смены плеера YouTube доезжает без коммита; ставится по-прежнему кнопкой обновления.
