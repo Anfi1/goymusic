@@ -54,7 +54,8 @@ jobs:
                   | last // ""')
           LATEST_RELEASE=${LATEST_RELEASE%$'\r'}
 
-          INPUT_VER=$(printf '%s' "$INPUT_VERSION" | xargs)
+          INPUT_VER="${INPUT_VERSION#"${INPUT_VERSION%%[![:space:]]*}"}"
+          INPUT_VER="${INPUT_VER%"${INPUT_VER##*[![:space:]]}"}"
           if [ -n "$INPUT_VER" ]; then
             if ! [[ "$INPUT_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "::error::Invalid version input '$INPUT_VER'. Expected semver X.Y.Z."
@@ -168,10 +169,11 @@ jobs:
           RELEASE_NOTES: ${{ github.event.inputs.notes }}
         run: |
           set -euo pipefail
-          NOTES_TRIMMED=$(printf '%s' "$RELEASE_NOTES" | xargs || true)
+          NOTES_TRIMMED="${RELEASE_NOTES#"${RELEASE_NOTES%%[![:space:]]*}"}"
+          NOTES_TRIMMED="${NOTES_TRIMMED%"${NOTES_TRIMMED##*[![:space:]]}"}"
           if [ -n "$NOTES_TRIMMED" ]; then
             gh release create "android-v${VERSION}" "GoyMusic-Android-${VERSION}.apk" \
-              --prerelease --target "${{ github.sha }}" --title "Android v${VERSION}" --notes "$RELEASE_NOTES"
+              --prerelease --target "${{ github.sha }}" --title "Android v${VERSION}" --notes "$NOTES_TRIMMED"
           else
             gh release create "android-v${VERSION}" "GoyMusic-Android-${VERSION}.apk" \
               --prerelease --target "${{ github.sha }}" --title "Android v${VERSION}" --generate-notes

@@ -110,6 +110,79 @@ describe('api/download-android', () => {
     expect(res3.statusCode).toBe(302);
     expect(res3.headers.location).toBe(apkUrl);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toContain('per_page=100');
+  });
+
+  it('picks the highest semver android-v* release regardless of array order', async () => {
+    const handler = require('../../api/download-android.js');
+    handler._resetCache();
+
+    const highestApkUrl = 'https://github.com/Anfi1/goymusic/releases/download/android-v0.10.0/GoyMusic-Android-0.10.0.apk';
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [
+        {
+          tag_name: 'android-v0.2.0',
+          draft: false,
+          prerelease: true,
+          assets: [{ name: 'GoyMusic-Android-0.2.0.apk', browser_download_url: 'https://example.com/0.2.0.apk' }],
+        },
+        {
+          tag_name: 'android-v0.10.0',
+          draft: false,
+          prerelease: true,
+          assets: [{ name: 'GoyMusic-Android-0.10.0.apk', browser_download_url: highestApkUrl }],
+        },
+        {
+          tag_name: 'android-v0.9.5',
+          draft: false,
+          prerelease: true,
+          assets: [{ name: 'GoyMusic-Android-0.9.5.apk', browser_download_url: 'https://example.com/0.9.5.apk' }],
+        },
+      ],
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = createMockRes();
+    await handler({}, res);
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toBe(highestApkUrl);
+  });
+
+  it('falls back to page 2 when page 1 has 100 releases without android-v* .apk', async () => {
+    const handler = require('../../api/download-android.js');
+    handler._resetCache();
+
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      tag_name: `v7.1.${100 - i}`,
+      draft: false,
+      prerelease: false,
+      assets: [{ name: `GoyMusic-Setup-7.1.${100 - i}.exe`, browser_download_url: `https://example.com/win-${i}.exe` }],
+    }));
+    const page2ApkUrl = 'https://github.com/Anfi1/goymusic/releases/download/android-v0.1.0/GoyMusic-Android-0.1.0.apk';
+    const page2 = [
+      {
+        tag_name: 'android-v0.1.0',
+        draft: false,
+        prerelease: true,
+        assets: [{ name: 'GoyMusic-Android-0.1.0.apk', browser_download_url: page2ApkUrl }],
+      },
+    ];
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => page1 })
+      .mockResolvedValueOnce({ ok: true, json: async () => page2 });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = createMockRes();
+    await handler({}, res);
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toBe(page2ApkUrl);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toContain('per_page=100');
+    expect(fetchMock.mock.calls[1][0]).toContain('per_page=100');
+    expect(fetchMock.mock.calls[1][0]).toContain('page=2');
   });
 
   it('redirects to releases page when no android-v* release with .apk exists', async () => {
