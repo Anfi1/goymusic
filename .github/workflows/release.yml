@@ -3,6 +3,12 @@ name: Build & Release
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'mobile/**'
+      - '.github/workflows/release-android.yml'
+      - 'public/**'
+      - 'api/**'
+      - 'vercel.json'
   workflow_dispatch:
 
 concurrency:
@@ -125,8 +131,6 @@ jobs:
           if ($LASTEXITCODE) { throw "Packaged library regression" }
           & "$py/bin/python.exe" "$py/test_backend_contract.py"
           if ($LASTEXITCODE) { throw "Cancellation or concurrent request regression" }
-          & "$py/bin/python.exe" .github/workflows/check-mobile-host.py
-          if ($LASTEXITCODE) { throw "Android host callback contract failed" }
           $info = (Get-Item "$dir/GoyMusic.exe").VersionInfo
           if ("$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart)" -ne $env:EXPECTED) { throw "Unexpected candidate version" }
           & ./.github/workflows/check-windows-lifecycle.ps1 -InstallDir $dir

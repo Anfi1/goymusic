@@ -28,9 +28,6 @@ Push-Location python
 .\bin\python.exe -m unittest test_backend_contract test_liked_songs test_home_sections test_youtube_channel -v
 Pop-Location
 if ($LASTEXITCODE -eq 0) {
-  .\python\bin\python.exe .github\workflows\check-mobile-host.py
-}
-if ($LASTEXITCODE -eq 0) {
   .\python\bin\python.exe .github\workflows\check-backend.py .\python\bin\python.exe .\python\api.py
 }
 ```

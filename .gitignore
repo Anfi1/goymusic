@@ -24,21 +24,21 @@ ptf_pot.json
 # Скачанные версии треков для прослушивания (python/download_versions.py)
 versions/
 
-# Android-сборка (mobile/): сгенерированный нативный проект и артефакты Gradle.
-# Исходники mobile/src и конфиги -- в репозитории, всё остальное восстанавливается
-# из `npx cap add android` + `gradlew assembleDebug`.
+# Android-сборка (mobile/): Capacitor и артефакты Gradle
+mobile/node_modules/
 mobile/dist/
 mobile/.gradle/
-# Нативный проект нужен в репозитории: в нём Chaquopy-конфиг и мост к api.py,
-# из чистого `npx cap add android` он не восстановится. Игнорируем только артефакты.
 mobile/android/build/
 mobile/android/app/build/
 mobile/android/.gradle/
+mobile/android/.kotlin/
 mobile/android/local.properties
 mobile/android/app/src/main/assets/public/
 mobile/android/app/src/main/assets/capacitor.config.json
 mobile/android/capacitor-cordova-android-plugins/
+mobile/android/release.keystore
 
-
-# Готовый APK мобильной сборки
+# Готовые APK и ключи подписи
 *.apk
+*.jks
+*.keystore
