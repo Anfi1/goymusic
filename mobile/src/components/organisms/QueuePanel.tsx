@@ -95,6 +95,7 @@ export const QueuePanel = memo(function QueuePanel() {
                     if (drag) moveInQueue(drag.from, target)
                     setDrag(null)
                   }}
+                  onTouchCancel={() => setDrag(null)}
                 >
                   <Equal size={20} />
                 </span>

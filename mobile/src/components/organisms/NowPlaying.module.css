@@ -363,6 +363,7 @@
   align-self: stretch;
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
   margin: 0 calc(-1 * var(--space-lg));
   mask-image: linear-gradient(transparent, #000 24px, #000 calc(100% - 24px), transparent);
 }

@@ -21,6 +21,10 @@ export function PullToRefresh({ busy, onRefresh, children }: { busy: boolean; on
       armed.current = false
       setPull(0)
     },
+    onCancel: () => {
+      armed.current = false
+      setPull(0)
+    },
   })
   const offset = pull || (busy ? 60 : 0)
   return (
@@ -29,7 +33,7 @@ export function PullToRefresh({ busy, onRefresh, children }: { busy: boolean; on
       className={styles.wrap}
       {...drag}
       onTouchStart={e => {
-        armed.current = (ref.current?.closest('[data-scroll]')?.scrollTop ?? 1) <= 0
+        if (e.touches.length <= 1) armed.current = (ref.current?.closest('[data-scroll]')?.scrollTop ?? 1) < 1
         drag.onTouchStart(e)
       }}
       // жест перехватила система (шторка, навигация): touchend не придёт, индикатор иначе зависнет

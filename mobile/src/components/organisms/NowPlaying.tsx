@@ -122,7 +122,9 @@ function measureMorph() {
   if (!page) return
   const els = [...page.querySelectorAll<HTMLElement>('[data-morph]')]
 
-  // Pass 0 (Write reset): сначала все в покой, потом меряем за один проход
+  // Pass 0 (Write reset): сначала все в покой (включая --p = 0), потом меряем за один проход
+  page.style.setProperty('--p', '0')
+  page.removeAttribute('data-morph-ready')
   for (const el of els) {
     el.style.removeProperty('--ms')
     el.style.removeProperty('--mdx')
@@ -303,6 +305,9 @@ function QueueBar({ track, onOpen }: { track: Track; onOpen: () => void }) {
 /** Раскладка морфа в полоску очереди: каждый [data-morph] ложится в [data-to] полоски.
  *  Меряем в покое (p = 0, k = 0, трансформы нулевые) со строгим разделением Read -> Write, дальше кадры двигает только --p */
 function layoutMorph(page: HTMLElement) {
+  // Пока плеер закрывается (target = 1) или его тянут свайпом вниз (from !== null),
+  // остаточные тики прокрутки очереди не должны обрывать закрытие и сбрасывать k в 0
+  if (morph.target === 1 || morph.from !== null) return
   // Если открытие плеера (k: 1 -> 0) еще не дошло до 0, доводим до покоя до замера,
   // иначе getBoundingClientRect() снимет координаты сдвинутые в мини-плеер и элементы улетят мимо полоски
   if (morph.k > 0) {
@@ -447,6 +452,8 @@ export function NowPlaying({ open, onClose, backRef }: Props) {
   const page = useRef<HTMLElement>(null)
   const progress = useRef(0)
   const inQueueRef = useRef(false)
+  const openRef = useRef(open)
+  openRef.current = open
   const frame = useRef(0)
   const track = queue[index]
 
@@ -474,9 +481,35 @@ export function NowPlaying({ open, onClose, backRef }: Props) {
     if (list.scrollTop !== top) list.scrollTop = top
   }
 
+  // мгновенный сброс прокрутки очереди в 0 без плавного доезда (чтобы smooth scroll не конфликтовал с морфом закрытия)
+  const resetQueueScroll = () => {
+    if (frame.current) {
+      cancelAnimationFrame(frame.current)
+      frame.current = 0
+    }
+    const el = scroller.current
+    if (!el || !page.current) return
+    if (el.scrollTop !== 0) el.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior })
+    if (progress.current !== 0) {
+      progress.current = 0
+      page.current.style.setProperty('--p', '0')
+      page.current.toggleAttribute('data-moving', false)
+      page.current.removeAttribute('data-morph-ready')
+    }
+    if (inQueueRef.current) {
+      inQueueRef.current = false
+      morph.screen?.classList.remove(styles.inQueue)
+    }
+  }
+
   const syncScroll = () => {
     const el = scroller.current
     if (!el || !page.current) return
+    // пока плеер закрыт, закрывается или тянется свайпом вниз, гасим остаточный скролл очереди и не трогаем morph.k
+    if (!openRef.current || morph.target === 1 || morph.from !== null) {
+      resetQueueScroll()
+      return
+    }
     const p = Math.min(1, el.scrollTop / Math.max(1, el.scrollHeight - el.clientHeight))
     // бегущая строка встает (data-moving) до замера: иначе текст меряется сдвинутым на середине круга
     if (progress.current === 0 && p > 0) {
@@ -515,9 +548,9 @@ export function NowPlaying({ open, onClose, backRef }: Props) {
   // а не кадром позже, потому что морф меряется от обложки (иначе после старта он мог открыться и на очереди)
   const prevOpen = useRef(open)
   useLayoutEffect(() => {
-    scroller.current?.scrollTo({ top: 0 })
-    syncScroll()
+    resetQueueScroll()
     animateMorph(open ? 0 : 1)
+    if (open) alignQueue()
   }, [open])
   useLayoutEffect(() => {
     if (prevOpen.current !== open) {
@@ -527,33 +560,49 @@ export function NowPlaying({ open, onClose, backRef }: Props) {
     if (progress.current === 0) alignQueue()
   }, [open, queue, index])
 
-  // свайп вниз сворачивает плеер в мини-плеер, палец ведёт морф за собой
+  // свайп вниз сворачивает плеер в мини-плеер, палец ведет морф за собой
   const armed = useRef(false)
+  const hasScroll = useRef(false)
   const endDrag = (close: boolean) => {
-    if (!armed.current) return
+    if (!armed.current) {
+      morph.from = null
+      return
+    }
     armed.current = false
-    animateMorph(close ? 1 : 0)
-    if (close) onClose()
-    // если за время жеста прокрутка всё же уехала к очереди, возвращаем плеер на место: прерванный жест ничего не оставляет
-    else if (progress.current > 0) scrollTo(0)
+    if (close) {
+      resetQueueScroll()
+      animateMorph(1)
+      onClose()
+    } else {
+      animateMorph(0)
+      resetQueueScroll()
+    }
   }
   const drag = useVerticalDrag({
-    onMove: dy => { if (armed.current) dragMorph(Math.max(0, dy)) },
+    onMove: dy => {
+      if (!armed.current) return
+      if (dy > 0 && (progress.current > 0 || (scroller.current?.scrollTop ?? 0) > 0)) resetQueueScroll()
+      if (dy > 0 || morph.from !== null) dragMorph(Math.max(0, dy))
+    },
     // жест кончается только закрытием или возвратом, прокрутка к очереди от него не стартует (pan-x на зонах жеста).
     // Рывок вверх перед отпусканием читается как «передумал»: возврат, даже если палец успел уйти далеко вниз
     onEnd: (dy, v) => endDrag(v > 0.5 || (dy > 120 && v > -0.3)),
     onCancel: () => endDrag(false),
-    // первым пошёл вверх: это прокрутка текстов, плеер до конца касания не трогаем
+    // в текстах и комментариях сдвиг вверх отдает жест прокрутке; на обложке микродрожание вверх не блокирует закрытие
     owns: dy => {
-      armed.current &&= dy > 0
-      return armed.current
+      if (hasScroll.current) armed.current &&= dy > 0
+      return armed.current && dy > 0
     },
   })
-  // тексты и комментарии прокручиваются сами: закрывает только жест, начатый у самого их верха
+  // тексты и комментарии прокручиваются сами: закрывает только жест, начатый у самого их верха и не поверх открытой очереди
   const closeDrag = {
     ...drag,
     onTouchStart(e: React.TouchEvent) {
-      armed.current = (e.currentTarget.querySelector('[data-scroll]')?.scrollTop ?? 0) < 1
+      if (e.touches.length <= 1) {
+        const sc = e.currentTarget.querySelector('[data-scroll]')
+        hasScroll.current = !!sc
+        armed.current = !inQueueRef.current && (sc?.scrollTop ?? 0) < 1
+      }
       drag.onTouchStart(e)
     },
   }

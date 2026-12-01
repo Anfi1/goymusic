@@ -72,6 +72,10 @@ function StackPage({ pushed, hidden, onBack, children }: { pushed: boolean; hidd
   const ref = useRef<HTMLDivElement>(null)
   // armed: коснулись у самого верха; pulling: страница едет за пальцем; settling: доигрывает уход или возврат
   const state = useRef<'idle' | 'armed' | 'pulling' | 'settling'>('idle')
+  const closing = useRef(false)
+  const settleTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+
+  useEffect(() => () => clearTimeout(settleTimer.current), [])
 
   const follow = (el: HTMLElement, dy: number) => {
     const p = Math.min(1, dy / el.clientHeight)
@@ -79,9 +83,17 @@ function StackPage({ pushed, hidden, onBack, children }: { pushed: boolean; hidd
     el.style.opacity = String(1 - p * 0.5)
   }
 
+  const resetStyles = (el: HTMLElement) => {
+    el.style.cssText = ''
+    el.classList.remove('top-bar-bg')
+    const below = el.previousElementSibling as HTMLElement | null
+    if (below) below.hidden = true
+  }
+
   const settle = (close: boolean) => {
     const el = ref.current!
-    const below = el.previousElementSibling as HTMLElement
+    clearTimeout(settleTimer.current)
+    closing.current = close
     state.current = 'settling'
     el.style.transition = `transform ${SETTLE_MS}ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity ${SETTLE_MS}ms ease`
     if (close) {
@@ -91,55 +103,76 @@ function StackPage({ pushed, hidden, onBack, children }: { pushed: boolean; hidd
       el.style.transform = ''
       el.style.opacity = ''
     }
-    setTimeout(() => {
+    settleTimer.current = setTimeout(() => {
+      closing.current = false
       // страницу уже сняли аппаратной «назад»: сверху теперь предыдущая, прятать её нельзя
       if (!el.isConnected) return
       // за это время могли переключить вкладку: «назад» тогда закрыл бы страницу чужого стека
       if (close && !el.hidden) return onBack()
-      el.style.cssText = ''
-      el.classList.remove('top-bar-bg')
-      below.hidden = true
+      resetStyles(el)
       state.current = 'idle'
     }, SETTLE_MS)
   }
 
   const drag = useVerticalDrag({
+    owns: dy => {
+      if (state.current === 'armed' && dy <= 0) state.current = 'idle'
+      return state.current === 'armed' || state.current === 'pulling'
+    },
     onMove: dy => {
       const el = ref.current!
       if (state.current === 'armed') {
-        // первым пошёл вверх: это прокрутка, до конца касания страницу не трогаем
+        // первым пошел вверх: это прокрутка, до конца касания страницу не трогаем
         if (dy <= 0) {
           state.current = 'idle'
           return
         }
         state.current = 'pulling'
-        // обратный ход пальца двигает страницу, а не прокручивает её
+        // обратный ход пальца двигает страницу, а не прокручивает ее
         el.style.overflowY = 'hidden'
         el.style.transition = 'none'
-        // страницы прозрачные: без своей подложки сквозь неё видно открывающуюся предыдущую
+        // страницы прозрачные: без своей подложки сквозь нее видно открывающуюся предыдущую
         el.classList.add('top-bar-bg')
         ;(el.previousElementSibling as HTMLElement).hidden = false
       }
       if (state.current === 'pulling') follow(el, Math.max(0, dy))
     },
     // пороги как у сворачивания плеера: рывок вверх перед отпусканием значит «передумал»
-    onEnd: (dy, v) => { if (state.current === 'pulling') settle(v > 0.5 || (dy > 120 && v > -0.3)) },
+    onEnd: (dy, v) => {
+      if (state.current === 'pulling') settle(v > 0.5 || (dy > 120 && v > -0.3))
+      else if (state.current === 'armed') state.current = 'idle'
+    },
     // жест перехватила система (шторка, навигация): страница возвращается на место
-    onCancel: () => { if (state.current === 'pulling') settle(false) },
+    onCancel: () => {
+      if (state.current === 'pulling') settle(false)
+      else if (state.current === 'armed') state.current = 'idle'
+    },
   })
+  const setRef = useCallback((el: HTMLDivElement | null) => {
+    ref.current = el
+    return drag.ref?.(el)
+  }, [drag.ref])
 
   return (
     <div
-      ref={ref}
       className={`${styles.page} ${pushed ? styles.pushed : ''}`}
       hidden={hidden}
       data-scroll
       {...drag}
+      ref={setRef}
       onTouchStart={e => {
         const el = ref.current!
-        // шторки из портала всплывают сюда по дереву React: их жесты страницу не тянут
-        if (state.current === 'idle' || state.current === 'armed') {
-          state.current = pushed && el.scrollTop <= 0 && el.contains(e.target as Node) ? 'armed' : 'idle'
+        if (e.touches.length <= 1) {
+          if (state.current === 'settling' && closing.current) return
+          if (state.current === 'settling' || state.current === 'pulling') {
+            clearTimeout(settleTimer.current)
+            resetStyles(el)
+            state.current = 'idle'
+          }
+          // шторки из портала всплывают сюда по дереву React: их жесты страницу не тянут
+          if (state.current === 'idle' || state.current === 'armed') {
+            state.current = pushed && el.scrollTop < 1 && el.contains(e.target as Node) ? 'armed' : 'idle'
+          }
         }
         drag.onTouchStart(e)
       }}
