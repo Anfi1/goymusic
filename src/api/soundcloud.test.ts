@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  createTrackDedupIndex,
   ensureScClientId,
   formatScDuration,
   getScAccount,
@@ -10,8 +11,10 @@ import {
   getScToken,
   getScUid,
   interleaveTracks,
+  isDuplicateTrack,
   isScTrackLiked,
   mergeTracks,
+  normalizeSignature,
   pickBestScMatch,
   registerScDisconnectHook,
   scConnect,
@@ -114,6 +117,69 @@ describe('pickBestScMatch', () => {
   it('никого в пределах допуска → null', () => {
     const c = [cand('a', '5:00'), cand('b', '6:00')];
     expect(pickBestScMatch(c, 180, 15)).toBeNull();
+  });
+
+  it('с expected отбрасывает чужого артиста даже при target<=0 и совпавшей длительности', () => {
+    const expected = { title: 'Претендент на убийство', artists: ['Aarne', 'VILLIAN'] };
+    const wrongArtist: YTMTrack = {
+      id: 'sc-orion', title: 'Претендент на убийство', artists: ['Orion Frost'],
+      album: '', duration: '1:58', thumbUrl: '', source: 'soundcloud',
+    };
+    const rightReupload: YTMTrack = {
+      id: 'sc-ami', title: 'Aarne, VILLIAN - Претендент На Убии\u0306ство', artists: ['ami'],
+      album: '', duration: '1:55', thumbUrl: '', source: 'soundcloud',
+    };
+
+    expect(pickBestScMatch([wrongArtist], 0, 15, expected)).toBeNull();
+    expect(pickBestScMatch([wrongArtist], 117, 15, expected)).toBeNull();
+    expect(pickBestScMatch([wrongArtist, rightReupload], 117, 15, expected)?.id).toBe('sc-ami');
+    expect(pickBestScMatch([wrongArtist, rightReupload], 0, 15, expected)?.id).toBe('sc-ami');
+  });
+
+  it('с expected поддерживает транслитерацию кириллицы в имени артиста', () => {
+    const expected = { title: 'Everlasting Summer', artists: ['Sergey Eybog'] };
+    const ruCand: YTMTrack = {
+      id: 'sc-ru', title: 'Everlasting Summer', artists: ['Сергей Ейбог'],
+      album: '', duration: '2:37', thumbUrl: '', source: 'soundcloud',
+    };
+    expect(pickBestScMatch([ruCand], 157, 15, expected)?.id).toBe('sc-ru');
+  });
+});
+
+describe('SoundCloud NFC и дедупликация перезаливов', () => {
+  const mk = (
+    id: string,
+    title: string,
+    artists: string[],
+    duration: string,
+    source: 'youtube' | 'soundcloud' = 'soundcloud',
+  ): YTMTrack => ({
+    id, title, artists, album: '', duration, thumbUrl: '', source,
+  });
+
+  it('нормализует NFD-кириллицу (и + U+0306 -> й) при сравнении сигнатур и дедупе', () => {
+    const yt = mk('oS8WM75gDuM', 'Претендент на убийство', ['Aarne', 'VILLIAN'], '1:57', 'youtube');
+    const scNfd = mk('https://soundcloud.com/ami/track', 'Aarne, VILLIAN - Претендент На Убии\u0306ство', ['ami'], '1:55', 'soundcloud');
+    expect(normalizeSignature(scNfd)).toContain('претендентнаубийство');
+    expect(isDuplicateTrack(yt, scNfd)).toBe(true);
+    expect(createTrackDedupIndex([yt]).has(scNfd)).toBe(true);
+  });
+
+  it('дедуплицирует SC-перезаливы от чужих каналов с тем же длинным названием, но не склеивает другого артиста', () => {
+    const ytAarne = mk('oS8WM75gDuM', 'Претендент на убийство', ['Aarne', 'VILLIAN'], '1:57', 'youtube');
+    const scSourceMusic = mk('https://soundcloud.com/source/p', 'Претендент На Убийство', ['SOURCE MUSIC'], '1:56', 'soundcloud');
+    const scDestiny = mk('https://soundcloud.com/destiny/p', 'Претендент На Убийство', ['destiny'], '1:57', 'soundcloud');
+    const ytOrion = mk('iwG9sBvXBRQ', 'Претендент на убийство', ['Orion Frost'], '2:18', 'youtube');
+    const scShortA = mk('https://soundcloud.com/a/intro', 'Intro', ['Artist One'], '1:30', 'soundcloud');
+    const scShortB = mk('https://soundcloud.com/b/intro', 'Intro', ['Artist Two'], '1:30', 'soundcloud');
+
+    const idx = createTrackDedupIndex([ytAarne]);
+    expect(idx.has(scSourceMusic)).toBe(true);
+    expect(idx.has(scDestiny)).toBe(true);
+    expect(isDuplicateTrack(scSourceMusic, scDestiny)).toBe(true);
+    expect(idx.has(ytOrion)).toBe(false);
+    expect(isDuplicateTrack(scSourceMusic, ytOrion)).toBe(false);
+    expect(isDuplicateTrack(scShortA, scShortB)).toBe(false);
   });
 });
 

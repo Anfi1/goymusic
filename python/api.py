@@ -4,6 +4,7 @@ import io
 
 # Force using local fork - MUST BE AT THE VERY TOP
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(BASE_DIR, 'python'))
 sys.path.insert(0, os.path.join(BASE_DIR, 'python', 'fork'))
 
 import copy
@@ -38,6 +39,19 @@ from backend.soundcloud import ScUnauthorizedError, SoundCloudCommands, _sc_extr
 # Force UTF-8 for communication to handle Russian text on Windows
 sys.stdin = io.TextIOWrapper(sys.stdin.buffer, encoding='utf-8')
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+
+# YouTube отдает заголовки >16KB (connection-allowlist-report-only), из-за чего
+# undici в Node.js падает с UND_ERR_HEADERS_OVERFLOW при запуске botGuard.js.
+_NODE_HEADER_FLAG = '--max-http-header-size=131072'
+
+
+def _ensure_node_header_limit():
+    opts = os.environ.get('NODE_OPTIONS', '')
+    if '--max-http-header-size' not in opts:
+        os.environ['NODE_OPTIONS'] = f'{opts} {_NODE_HEADER_FLAG}'.strip()
+
+
+_ensure_node_header_limit()
 
 # Paths
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -959,45 +973,66 @@ _ptf_node_close = _PtfNodeRunner.close
 logging.getLogger('pytubefix').setLevel(logging.ERROR)
 
 
-def _cipher_for(js, js_url):
-    """Cipher.__init__ спавнит ДВА node-процесса и грузит в каждый 2MB base.js, а
-    extract.apply_signature в finally их убивает -- на каждый трек. По замеру 2026-08-22
-    это ~0.9с из ~1.2с резолва: не вычисление подписи, а холодный старт node. base.js между
-    треками один и тот же, поэтому держим ровно одну пару процессов живой -- с ней
-    расшифровка занимает 0.00-0.01с.
+class _NoopRunner:
+    def close(self):
+        pass
 
-    Апстрим закрывает их не зря: при новой паре на каждый вызов утечка дескрипторов
-    накапливается. У нас пара одна и меняется только при ротации base.js, где старую мы
-    закрываем сами."""
+
+class _LazyCipher:
+    """Обход холодного старта _PtfCipher (2 node-процесса + парсинг base.js):
+    основной решатель yt-dlp-ejs работает без него, _PtfCipher создаем только
+    при фактическом отказе ejs на текущем js_url."""
+
+    def __init__(self, js, js_url):
+        self._js = js
+        self._js_url = js_url
+        self._ptf = None
+        self._lock = threading.Lock()
+        self.runner_sig = _NoopRunner()
+        self.runner_nsig = _NoopRunner()
+
+    def _fallback(self):
+        with self._lock:
+            if self._ptf is None:
+                self._ptf = _PtfCipher(js=self._js, js_url=self._js_url)
+            return self._ptf
+
+    def _solve(self, kind, challenge):
+        global _ejs_failed_js_url
+        if _ejs_failed_js_url != self._js_url:
+            try:
+                return _ejs_solve(self._js, self._js_url, kind, challenge)
+            except Exception as e:
+                _ejs_failed_js_url = self._js_url
+                print(f"[warn] ejs {kind}: {e}, fallback to pytubefix for this player", file=sys.stderr)
+        ptf = self._fallback()
+        return ptf.get_nsig(challenge) if kind == 'n' else ptf.get_sig(ciphered_signature=challenge)
+
+    def get_nsig(self, challenge=None, ciphered_signature=None):
+        return self._solve('n', challenge or ciphered_signature)
+
+    def get_sig(self, challenge=None, ciphered_signature=None):
+        return self._solve('sig', challenge or ciphered_signature)
+
+    def close_ptf(self):
+        if self._ptf is not None:
+            for runner in (self._ptf.runner_sig, self._ptf.runner_nsig):
+                try:
+                    _ptf_node_close(runner)
+                except Exception:
+                    pass
+            self._ptf = None
+
+
+def _cipher_for(js, js_url):
+    """Держим один экземпляр шифра на текущий js_url: yt-dlp-ejs основной,
+    pytubefix Cipher поднимается лениво только при сбое ejs."""
     global _ptf_cipher
     if _ptf_cipher and _ptf_cipher[0] == js_url:
         return _ptf_cipher[1]
     if _ptf_cipher:
-        old = _ptf_cipher[1]
-        for runner in (old.runner_sig, old.runner_nsig):
-            try:
-                _ptf_node_close(runner)
-            except Exception:
-                pass
-    cipher = _PtfCipher(js=js, js_url=js_url)
-
-    def via_ejs(kind, ptf_solve):
-        # pytubefix зовет get_sig(ciphered_signature=...), а get_nsig позиционно
-        def solve(challenge=None, ciphered_signature=None):
-            global _ejs_failed_js_url
-            challenge = challenge or ciphered_signature
-            if _ejs_failed_js_url == js_url:
-                return ptf_solve(challenge)
-            try:
-                return _ejs_solve(js, js_url, kind, challenge)
-            except Exception as e:
-                _ejs_failed_js_url = js_url
-                print(f"[warn] ejs {kind}: {e}, fallback to pytubefix for this player", file=sys.stderr)
-                return ptf_solve(challenge)
-        return solve
-
-    cipher.get_nsig = via_ejs('n', cipher.get_nsig)
-    cipher.get_sig = via_ejs('sig', cipher.get_sig)
+        _ptf_cipher[1].close_ptf()
+    cipher = _LazyCipher(js=js, js_url=js_url)
     _ptf_cipher = (js_url, cipher)
     return cipher
 
@@ -1021,12 +1056,23 @@ if hasattr(_PtfCipher, '_extract_xor_branch_nsig_params'):
 
 def _pytubefix_state(video_id):
     """Сессионное состояние: visitor_data, base.js, signatureTimestamp. От трека не зависит,
-    стоит ~1.5с и платится один раз на процесс."""
+    стоит ~1.5с и платится один раз на процесс. Предпочитаем вариант player_embed.vflset:
+    watch-страница A/B-тестом отдает player_ias_tcl/player_es6, где падают и ejs, и pytubefix."""
     global _ptf_state
     with _ptf_state_lock:
         if _ptf_state and time.time() - _ptf_state[4] < 3 * 3600:
             return _ptf_state[:4]
         yt = YouTube(f'https://www.youtube.com/watch?v={video_id}', client='WEB_MUSIC')
+        js_url = yt.js_url
+        embed_url = re.sub(r'/player_[^/]+\.vflset/', '/player_embed.vflset/', js_url) if js_url else js_url
+        if embed_url and embed_url != js_url:
+            try:
+                r = requests.get(embed_url, timeout=10)
+                if r.ok and len(r.text) > 100_000:
+                    yt._js_url = embed_url
+                    yt._js = r.text
+            except Exception:
+                pass
         _ptf_state = (yt.visitor_data, yt.js, yt.js_url, yt.signature_timestamp, time.time())
         return _ptf_state[:4]
 
@@ -1125,14 +1171,19 @@ def _ejs_solve(js, js_url, kind, challenge):
             raise
 
 
+class _BotGuardError(RuntimeError):
+    """Сбой минтинга PO-токена (сеть/Node/botGuard): base.js при этом валиден."""
+
+
 def _bg_mint(video_id):
     """botGuard.js pytubefix на каждый токен заново стартует node, качает youtube.com и гоняет
     VM: 3.7с на трек (замер 2026-09-27). Но дорогой здесь только integrity token, а минт под
     video_id из него мгновенный. Поэтому держим один процесс с патченным хвостом: он читает
-    video_id из stdin и отвечает токеном за ~1мс. Хвост не нашёлся (обновили pytubefix) или
+    video_id из stdin и отвечает токеном за ~1мс. Хвост не нашелся (обновили pytubefix) или
     процесс умер: старый путь."""
     global _bg_proc
     import subprocess, queue
+    _ensure_node_header_limit()
     try:
         with _bg_lock:
             # ponytail: перезапуск раз в час вместо слежения за estimatedTtlSecs integrity token
@@ -1145,9 +1196,13 @@ def _bg_mint(video_id):
                     raise RuntimeError('botGuard.js tail changed')
                 with open(_BG_SERVER_JS, 'w', encoding='utf-8') as f:
                     f.write(src.replace(_BG_TAIL, _BG_LOOP))
-                proc = subprocess.Popen([_ptf_bot_guard.NODE_PATH, _BG_SERVER_JS], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        text=True, encoding='utf-8', errors='ignore')
+                proc = subprocess.Popen(
+                    [_ptf_bot_guard.NODE_PATH, _NODE_HEADER_FLAG, _BG_SERVER_JS],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True, encoding='utf-8', errors='ignore',
+                )
                 lines = queue.Queue()
                 threading.Thread(target=_bg_pump, args=(proc, lines), daemon=True).start()
                 _bg_proc = (proc, lines, time.time())
@@ -1163,9 +1218,16 @@ def _bg_mint(video_id):
         print(f"[warn] botGuard server: {e}, fallback to one-shot mint", file=sys.stderr)
         with _bg_lock:
             if _bg_proc:
+                try:
+                    _bg_proc[0].stdin.close()
+                except Exception:
+                    pass
                 _bg_proc[0].kill()
                 _bg_proc = None
-    return _ptf_bot_guard.generate_po_token(video_id=video_id)
+    try:
+        return _ptf_bot_guard.generate_po_token(video_id=video_id)
+    except Exception as e:
+        raise _BotGuardError(str(e)) from e
 
 
 def _pytubefix_pot(video_id):
@@ -1230,6 +1292,60 @@ def _cand_seconds(cand):
     return None
 
 
+_RU_TRANSLIT = {
+    'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', '\u0451': 'e',
+    'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
+    'н': 'n', 'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u',
+    'ф': 'f', 'х': 'h', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'shch',
+    'ъ': '', 'ы': 'y', 'ь': '', 'э': 'e', 'ю': 'yu', 'я': 'ya',
+}
+_ARTIST_STOPWORDS = frozenset({
+    'topic', 'official', 'vevo', 'music', 'records', 'feat', 'ft', 'and', 'the', 'и', 'x',
+})
+
+
+def _translit_ru(s):
+    out = []
+    for ch in str(s or '').lower():
+        out.append(_RU_TRANSLIT.get(ch, ch))
+    return ''.join(out)
+
+
+def _artist_tokens(s):
+    """Токены имени артиста в латинице для сверки с учетом кириллицы/транслита
+    (например, 'Сергей Ейбог' <-> 'Sergey Eybog', 'Aarne - Topic' <-> 'Aarne')."""
+    cleaned = re.sub(r'[\(\[].*?[\)\]]', ' ', str(s or '').lower())
+    raw_tokens = re.findall(r'[a-zа-я\u04510-9]+', cleaned)
+    tokens = set()
+    for tok in raw_tokens:
+        if tok in _ARTIST_STOPWORDS:
+            continue
+        lat = _translit_ru(tok)
+        if lat and lat not in _ARTIST_STOPWORDS:
+            tokens.add(lat)
+    return tokens
+
+
+def _artists_match(author, cand_names):
+    """Проверяет, есть ли пересечение артистов между автором клипа и кандидатом ATV."""
+    author_tokens = _artist_tokens(author)
+    if not author_tokens:
+        return True
+    cand_tokens = set()
+    for name in cand_names:
+        cand_tokens.update(_artist_tokens(name))
+    if not cand_tokens:
+        return False
+    if author_tokens & cand_tokens:
+        return True
+    # Фолбэк на склеенную транслитерацию (например 'Aarne' внутри 'AarneOfficial')
+    author_flat = ''.join(sorted(author_tokens))
+    cand_flat = ''.join(sorted(cand_tokens))
+    if len(author_flat) >= 4 and len(cand_flat) >= 4:
+        return author_flat in cand_flat or cand_flat in author_flat
+    return False
+
+
 def _find_atv_twin(video_id, details, expected_sec):
     """Ищем ту запись, чья длительность совпадает с ОЖИДАЕМОЙ -- той, что показана в
     альбоме/списке, откуда трек запустили.
@@ -1239,10 +1355,10 @@ def _find_atv_twin(video_id, details, expected_sec):
     (Sergey Eybog) она подменила альбомные 2:37 на другую запись того же автора на 6:25.
     Ровно то, что фикс должен был предотвращать.
 
-    Исполнитель НЕ жёсткий фильтр по той же причине: в той выдаче правильный кандидат был
-    записан как 'Сергей Ейбог' против 'Sergey Eybog' в клипе, и строгая сверка его
-    выбрасывала. При совпавшей длительности и названии транслитерация роли не играет,
-    а совпадение исполнителя используется как приоритет между равными кандидатами.
+    Исполнитель сверяется через токены с транслитерацией кириллицы: 'Сергей Ейбог'
+    совпадает с 'Sergey Eybog', но клип одного артиста не может подмениться ATV другого
+    артиста с тем же названием (например, Aarne vs Orion Frost). Точное совпадение имени
+    при этом имеет приоритет выше транслитерации.
 
     Стоит один поиск и только для клипов с расхождением длительности. Результат
     кэшируется, в том числе отрицательный -- у части клипов альбомной версии нет."""
@@ -1256,7 +1372,7 @@ def _find_atv_twin(video_id, details, expected_sec):
     twin = None
     try:
         api = get_api()
-        # filter='songs' отдаёт только ATV -- ровно то, что нужно. До фикса локали
+        # filter='songs' отдает только ATV -- ровно то, что нужно. До фикса локали
         # в форке он возвращал ноль на любой запрос (см. mixins/search.py).
         matches = []
         for cand in api.search(f"{author} {title}".strip(), filter='songs', limit=20):
@@ -1269,6 +1385,8 @@ def _find_atv_twin(video_id, details, expected_sec):
             if sec is None or abs(sec - expected_sec) > 2:
                 continue
             names = [a.get('name', '') for a in (cand.get('artists') or [])]
+            if not _artists_match(author, names):
+                continue
             same_artist = any(_norm_title(n) == _norm_title(author) for n in names)
             matches.append((0 if same_artist else 1, abs(sec - expected_sec), cid))
         if matches:
@@ -1317,11 +1435,12 @@ def _player_or_bot_check(path, video_id, request):
 def _fast_player_response(video_id, visitor_data, sig_ts):
     """(player-ответ со streamingData, PO-токен к нему или None), либо (None, None).
 
-    Первым идёт авторизованный WEB_REMIX самого ytmusicapi: ~0.2с, opus 251. С 2026-09-27
-    googlevideo без PO-токена отдаёт по его ссылке только первые ~800 КБ, дальше 403 (и кусками
+    Первым идет авторизованный WEB_REMIX самого ytmusicapi: ~0.2с, opus 251/774. С 2026-09-27
+    googlevideo без PO-токена отдает по его ссылке только первые ~800 КБ, дальше 403 (и кусками
     не обойти: лимит по смещению), поэтому токен botGuard под video_id нужен и ему. Минтим его
     параллельно с player-запросом. Анонимный WEB_MUSIC запасной: кук нет или они протухли."""
     now = time.time()
+    po_token = None
     if try_load_auth() and now >= _bot_check_until['auth']:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             pot = pool.submit(_pytubefix_pot, video_id)
@@ -1330,12 +1449,23 @@ def _fast_player_response(video_id, visitor_data, sig_ts):
                     'player', {**sig_ts, 'video_id': video_id}))
                 if resp:
                     return resp, pot.result()[1]
+            except _BotGuardError as e:
+                print(f"[debug] fast-path (auth) pot failed for {video_id}: {e}", file=sys.stderr)
+                return None, None
             except Exception as e:
                 print(f"[debug] fast-path (auth) failed for {video_id}: {e}", file=sys.stderr)
+            if now < _bot_check_until['anon']:
+                return None, None
+            try:
+                po_token = pot.result()[1]
+            except _BotGuardError as e:
+                print(f"[debug] fast-path pot failed for {video_id}: {e}", file=sys.stderr)
+                return None, None
 
     if now < _bot_check_until['anon']:
         return None, None
-    _, po_token = _pytubefix_pot(video_id)
+    if not po_token:
+        _, po_token = _pytubefix_pot(video_id)
     it = _PtfInnerTube('WEB_MUSIC')
     # innertube_context у pytubefix -- ОБЩИЙ изменяемый словарь из _default_clients,
     # а не копия. Гонка потом мутирует его из нескольких потоков, поэтому работаем со своей.
@@ -1347,47 +1477,74 @@ def _fast_player_response(video_id, visitor_data, sig_ts):
     return (resp, po_token) if resp else (None, None)
 
 
-def _resolve_fast_with_details(video_id, expected_sec=None, _swapped=False):
-    """Как _resolve_fast, но также возвращает videoDetails из того же player-ответа."""
+def _extract_player_meta(song):
+    """Извлекает loudness, watchtimeUrl, playbackUrl и кэширует datasyncId из player-ответа."""
+    if not isinstance(song, dict):
+        return None, None, None
+    wt = nav(song, ['playbackTracking', 'videostatsWatchtimeUrl', 'baseUrl'], True)
+    pb = nav(song, ['playbackTracking', 'videostatsPlaybackUrl', 'baseUrl'], True)
+    dsid = nav(song, ['responseContext', 'mainAppWebResponseContext', 'datasyncId'], True)
+    if dsid:
+        global _yt_data_sync_id
+        _yt_data_sync_id = dsid
+    return extract_loudness(song), wt, pb
+
+
+def _resolve_fast_full(video_id, expected_sec=None, _swapped=False):
+    """Внутренний fast-path: возвращает (url, loudness, effective_id, details, raw_resp)."""
     if not _swapped and expected_sec:
         with _atv_twin_lock:
             known = _atv_twin_cache.get((video_id, expected_sec))
         if known:
-            url, loudness, eff, det = _resolve_fast_with_details(known, _swapped=True)
+            url, loudness, eff, det, raw = _resolve_fast_full(known, _swapped=True)
             if url:
-                return url, loudness, eff, det
+                return url, loudness, eff, det, raw
 
     if _fast_paths_on_cooldown():
-        return None, None, video_id, None
+        return None, None, video_id, None, None
     try:
         visitor_data, js, js_url, sig_ts = _pytubefix_state(video_id)
         resp, po_token = _fast_player_response(video_id, visitor_data, sig_ts)
-        if resp is None:
-            return None, None, video_id, None
+    except Exception as e:
+        # Сбой сети или botGuard не означает протухание base.js -- кэш не сбрасываем.
+        print(f"[debug] fast-path fetch failed for {video_id}: {e}", file=sys.stderr)
+        return None, None, video_id, None, None
 
-        details = resp.get('videoDetails') or {}
-        if not _swapped and expected_sec and details.get('musicVideoType') == 'MUSIC_VIDEO_TYPE_OMV':
-            actual = int(details.get('lengthSeconds') or 0)
-            if actual and abs(actual - expected_sec) > 3:
-                twin = _find_atv_twin(video_id, details, expected_sec)
-                if twin:
-                    url, loudness, eff, det = _resolve_fast_with_details(twin, _swapped=True)
-                    if url:
-                        return url, loudness, eff, det
+    if resp is None:
+        return None, None, video_id, None, None
 
+    details = resp.get('videoDetails') or {}
+    if not _swapped and expected_sec and details.get('musicVideoType') == 'MUSIC_VIDEO_TYPE_OMV':
+        actual = int(details.get('lengthSeconds') or 0)
+        if actual and abs(actual - expected_sec) > 3:
+            twin = _find_atv_twin(video_id, details, expected_sec)
+            if twin:
+                url, loudness, eff, det, raw = _resolve_fast_full(twin, _swapped=True)
+                if url:
+                    return url, loudness, eff, det, raw
+
+    try:
         manifest = ptf_extract.apply_descrambler(resp['streamingData'])
         if po_token:
             ptf_extract.apply_po_token(manifest, resp, po_token)
         audio = [f for f in manifest if str(f.get('mimeType', '')).startswith('audio/')]
         if not audio:
-            return None, None, video_id, None
+            return None, None, video_id, None, None
         best = [max(audio, key=lambda f: f.get('bitrate', 0))]
         ptf_extract.apply_signature(best, resp, js, js_url)
-        return best[0].get('url'), extract_loudness(resp), video_id, details
+        return best[0].get('url'), extract_loudness(resp), video_id, details, resp
     except Exception as e:
         _invalidate_pytubefix_state()
-        print(f"[debug] fast-path failed for {video_id}: {e}", file=sys.stderr)
-        return None, None, video_id, None
+        print(f"[debug] fast-path decipher failed for {video_id}: {e}", file=sys.stderr)
+        return None, None, video_id, None, None
+
+
+def _resolve_fast_with_details(video_id, expected_sec=None, _swapped=False):
+    """Как _resolve_fast, но также возвращает videoDetails из того же player-ответа."""
+    url, loudness, eff, details, _ = _resolve_fast_full(
+        video_id, expected_sec=expected_sec, _swapped=_swapped
+    )
+    return url, loudness, eff, details
 
 
 def _resolve_fast(video_id, expected_sec=None, _swapped=False):
@@ -1724,43 +1881,37 @@ def get_stream_url(request, ctx):
                 'video_id': video_id,
             }
             song = api._send_request('player', params)
-            wt = nav(song, ['playbackTracking', 'videostatsWatchtimeUrl', 'baseUrl'], True)
-            pb = nav(song, ['playbackTracking', 'videostatsPlaybackUrl', 'baseUrl'], True)
-            dsid = nav(song, ['responseContext', 'mainAppWebResponseContext', 'datasyncId'], True)
-            if dsid:
-                global _yt_data_sync_id
-                _yt_data_sync_id = dsid
-            return extract_loudness(song), wt, pb
+            return _extract_player_meta(song)
         except Exception as e:
             print(f"[warn] player meta fetch failed for {video_id}: {e}", file=sys.stderr)
             return None, None, None
 
-    meta_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    meta_future = meta_pool.submit(_fetch_meta)
-
-    if not stream_url:
-        stream_url, fast_loudness, effective_id = _resolve_fast(video_id, expected_sec)
-        if stream_url:
-            method = 'fast'
-            if fast_loudness is not None:
-                loudness = fast_loudness
-
-    if not stream_url:
-        raced_url, raced_method = _race_youtube_stream(video_id)
-        if raced_url:
-            stream_url = raced_url
-            method = raced_method
-
-    try:
-        ld, wt, pb = meta_future.result(timeout=10)
+    stream_url, fast_loudness, effective_id, _, fast_resp = _resolve_fast_full(video_id, expected_sec)
+    if stream_url:
+        method = 'fast'
+        if fast_loudness is not None:
+            loudness = fast_loudness
+        ld, watchtime_url, playback_url = _extract_player_meta(fast_resp)
         if loudness is None and ld is not None:
             loudness = ld
-        watchtime_url = wt
-        playback_url = pb
-    except Exception as e:
-        print(f"[warn] meta fetch timeout for {video_id}: {e}", file=sys.stderr)
-    finally:
-        meta_pool.shutdown(wait=False)
+
+    if not stream_url:
+        meta_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        meta_future = meta_pool.submit(_fetch_meta)
+        try:
+            raced_url, raced_method = _race_youtube_stream(video_id)
+            if raced_url:
+                stream_url = raced_url
+                method = raced_method
+            ld, wt, pb = meta_future.result(timeout=10)
+            if loudness is None and ld is not None:
+                loudness = ld
+            watchtime_url = wt
+            playback_url = pb
+        except Exception as e:
+            print(f"[warn] meta fetch timeout for {video_id}: {e}", file=sys.stderr)
+        finally:
+            meta_pool.shutdown(wait=False)
 
     total_time = time.time() - start_time
     print(f"[perf] get_stream_url ({method}) for {video_id}: {total_time:.3f}s (loudness: {loudness})", file=sys.stderr)
@@ -2434,6 +2585,11 @@ def get_preview_url(request, ctx):
         ext = info.get('ext', '')
 
         if not stream_url or 'm3u8' in stream_url or protocol in ('m3u8', 'm3u8_native'):
+            # HTML5 <audio> в Electron не воспроизводит HLS-плейлисты: очищаем stream_url
+            # до поиска progressive HTTP-формата, чтобы при HLS-only треке вернуть ошибку.
+            stream_url = ''
+            protocol = ''
+            ext = ''
             formats = info.get('formats') or []
             for fmt in reversed(formats):
                 p = fmt.get('protocol', '')
@@ -3041,6 +3197,64 @@ def handle_request(request):
                 if active_tasks.get(call_id) is cancel_event:
                     del active_tasks[call_id]
 
+_WARMUP_VIDEO_ID = 'dQw4w9WgXcQ'
+
+
+def _shutdown_node_helpers():
+    """Закрывает фоновые Node-процессы (botGuard/ejs) при выходе, чтобы не оставлять сирот."""
+    global _bg_proc, _ejs_proc
+    with _bg_lock:
+        if _bg_proc:
+            try:
+                _bg_proc[0].stdin.close()
+            except Exception:
+                pass
+            try:
+                _bg_proc[0].kill()
+            except Exception:
+                pass
+            _bg_proc = None
+    with _ejs_lock:
+        if _ejs_proc:
+            try:
+                _ejs_proc[0].stdin.close()
+            except Exception:
+                pass
+            try:
+                _ejs_proc[0].kill()
+            except Exception:
+                pass
+            _ejs_proc = None
+
+
+def _start_stream_warmup():
+    """Фоновый прогрев base.js и botGuard-сервера при старте (аналог warmPoToken на мобилке),
+    чтобы первый трек после запуска не ждал ~4с холодного старта. Оба потока daemon, чтобы
+    не задерживать завершение процесса."""
+    def _warm_state():
+        t0 = time.time()
+        try:
+            _, js, js_url, _ = _pytubefix_state(_WARMUP_VIDEO_ID)
+            try:
+                _ejs_solve(js, js_url, 'n', '0')
+            except Exception as e:
+                print(f"[warn] stream warmup (ejs) failed: {e}", file=sys.stderr)
+            print(f"[perf] warmup state+ejs ready in {time.time() - t0:.2f}s", file=sys.stderr)
+        except Exception as e:
+            print(f"[warn] stream warmup (state) failed: {e}", file=sys.stderr)
+
+    def _warm_bg():
+        t0 = time.time()
+        try:
+            _bg_mint(_WARMUP_VIDEO_ID)
+            print(f"[perf] warmup botGuard ready in {time.time() - t0:.2f}s", file=sys.stderr)
+        except Exception as e:
+            print(f"[warn] stream warmup (botGuard) failed: {e}", file=sys.stderr)
+
+    threading.Thread(target=_warm_state, daemon=True).start()
+    threading.Thread(target=_warm_bg, daemon=True).start()
+
+
 def main():
     print(f"Python API starting... PID: {os.getpid()}", file=sys.stderr)
     print(f"Python Version: {sys.version}", file=sys.stderr)
@@ -3061,12 +3275,16 @@ def main():
         # We don't exit here to let the main loop report errors via JSON if possible
     
     try_load_auth()
-    for line in sys.stdin:
-        try:
-            if not line.strip(): continue
-            request = json.loads(line)
-            threading.Thread(target=handle_request, args=(request,), daemon=True).start()
-        except: traceback.print_exc()
+    _start_stream_warmup()
+    try:
+        for line in sys.stdin:
+            try:
+                if not line.strip(): continue
+                request = json.loads(line)
+                threading.Thread(target=handle_request, args=(request,), daemon=True).start()
+            except: traceback.print_exc()
+    finally:
+        _shutdown_node_helpers()
 
 if __name__ == "__main__":
     main()

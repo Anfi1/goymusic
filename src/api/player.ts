@@ -1259,7 +1259,8 @@ class PlayerStore {
                         this.errorSkipCount = 0;
                         console.log(`[perf] ${streamTrack.id}: ссылка ${(tUrlDone - tUrl).toFixed(0)}мс, аудио до canplay ${(performance.now() - tUrlDone).toFixed(0)}мс`);
                         this.notify('state');
-                        if (alternate && this.currentTrack?.id === track.id && this.currentTrack.likeStatus === 'LIKE' &&
+                        if (alternate && (!track.source || track.source === 'youtube')
+                            && this.currentTrack?.id === track.id && this.currentTrack.likeStatus === 'LIKE' &&
                             (!streamTrack.likeStatus || streamTrack.likeStatus === 'INDIFFERENT')) {
                             void likedManager.toggleLike(streamTrack, 'INDIFFERENT')
                                 .catch(error => console.warn('[player] Could not like YouTube fallback', error));
@@ -1289,25 +1290,100 @@ class PlayerStore {
 
     private async findYouTubeFallback(track: YTMTrack, playbackId: number) {
         const normalize = (value: string) => value.normalize('NFKC').trim().toLowerCase();
-        const artist = track.artists?.[0];
+        const isSc = track.source === 'soundcloud';
+        const isYt = !track.source || track.source === 'youtube';
+        if (!isYt && !isSc) return null;
+
+        const artist = track.artists?.[0] || '';
         const title = normalize(track.title);
         const duration = this.parseDuration(track.duration);
-        if ((track.source && track.source !== 'youtube') || !artist || !title || !(duration > 0)) return null;
+        if (!title) return null;
+        if (isYt && (!artist || !(duration > 0))) return null;
 
         try {
-            const songs: YTMTrack[] = await searchMore(`${artist} ${track.title}`, 0, 'songs');
-            const artistName = normalize(artist);
+            if (isYt) {
+                const songs: YTMTrack[] = await searchMore(`${artist} ${track.title}`, 0, 'songs');
+                const artistName = normalize(artist);
+                const seen = new Set([track.id]);
+                let attempted = 0;
+                for (const song of songs) {
+                    if (playbackId !== this.playbackId) return null;
+                    if (!song.id || seen.has(song.id) || song.isAvailable === false || normalize(song.title) !== title ||
+                        normalize(song.artists?.[0] ?? '') !== artistName) continue;
+                    const seconds = this.parseDuration(song.duration);
+                    if (!(seconds > 0) || Math.abs(seconds - duration) > 5) continue;
+                    seen.add(song.id);
+                    const entry = await getStreamUrl(song.id, false, seconds);
+                    if (entry && /^https:\/\/(?:[\w-]+\.)*googlevideo\.com\//i.test(entry.url)) return { track: song, entry };
+                    if (++attempted === 3) break;
+                }
+                return null;
+            }
+
+            // SoundCloud-трек не воспроизвелся (например HLS-only): ищем точный оригинал на YouTube,
+            // чтобы проиграть этот же трек вместо авто-скипа на следующий.
+            const cleanAlnum = (value: string) => value
+                .normalize('NFC')
+                .toLowerCase()
+                .replace(/[\(\[].*?[\)\]]/g, ' ')
+                .replace(/[^a-zа-я\u04510-9]+/g, '');
+            const splitTokens = (value: string) => value
+                .normalize('NFC')
+                .toLowerCase()
+                .replace(/[\(\[].*?[\)\]]/g, ' ')
+                .split(/[^a-zа-я\u04510-9]+/)
+                .filter(tok => tok.length >= 2);
+
+            const hasEmbeddedArtist = /\s[-|]\s/.test(track.title);
+            const query = hasEmbeddedArtist
+                ? track.title.trim()
+                : [artist, track.title].filter(Boolean).join(' ').trim();
+            if (!query) return null;
+
+            const songs: YTMTrack[] = await searchMore(query, 0, 'songs');
+            const scTitleNorm = cleanAlnum(track.title);
+            const scArtistTokens = new Set(splitTokens((track.artists || []).join(' ')));
+            const matched: Array<{ priority: number; diff: number; song: YTMTrack; seconds: number }> = [];
             const seen = new Set([track.id]);
-            let attempted = 0;
+
             for (const song of songs) {
                 if (playbackId !== this.playbackId) return null;
-                if (!song.id || seen.has(song.id) || song.isAvailable === false || normalize(song.title) !== title ||
-                    normalize(song.artists?.[0] ?? '') !== artistName) continue;
+                if (!song.id || seen.has(song.id) || song.isAvailable === false) continue;
+                const ytTitleNorm = cleanAlnum(song.title || '');
+                if (!ytTitleNorm || !scTitleNorm) continue;
+                const titleMatches = ytTitleNorm === scTitleNorm
+                    || (ytTitleNorm.length >= 4 && scTitleNorm.includes(ytTitleNorm));
+                if (!titleMatches) continue;
+
                 const seconds = this.parseDuration(song.duration);
-                if (!(seconds > 0) || Math.abs(seconds - duration) > 5) continue;
+                if (duration > 0 && (!(seconds > 0) || Math.abs(seconds - duration) > 5)) continue;
+
+                const ytArtistTokens = splitTokens((song.artists || []).join(' '));
+                const artistMatches = ytArtistTokens.some(
+                    tok => scArtistTokens.has(tok) || (tok.length >= 3 && scTitleNorm.includes(tok)),
+                );
+                // Для SC-перезаливов без имени артиста (SOURCE MUSIC / destiny) допускаем только
+                // точное совпадение длинного названия (>= 12 симв.) и длительности +-5с.
+                const exactLongTitle = ytTitleNorm === scTitleNorm && ytTitleNorm.length >= 12 && duration > 0;
+                if (!artistMatches && !exactLongTitle) continue;
+
                 seen.add(song.id);
-                const entry = await getStreamUrl(song.id, false, seconds);
-                if (entry && /^https:\/\/(?:[\w-]+\.)*googlevideo\.com\//i.test(entry.url)) return { track: song, entry };
+                matched.push({
+                    priority: artistMatches ? 0 : 1,
+                    diff: duration > 0 ? Math.abs(seconds - duration) : 0,
+                    song,
+                    seconds,
+                });
+            }
+
+            matched.sort((a, b) => a.priority - b.priority || a.diff - b.diff);
+            let attempted = 0;
+            for (const cand of matched) {
+                if (playbackId !== this.playbackId) return null;
+                const entry = await getStreamUrl(cand.song.id, false, cand.seconds || undefined);
+                if (entry && /^https:\/\/(?:[\w-]+\.)*googlevideo\.com\//i.test(entry.url)) {
+                    return { track: cand.song, entry };
+                }
                 if (++attempted === 3) break;
             }
         } catch (error) {
@@ -1317,7 +1393,7 @@ class PlayerStore {
     }
 
     /**
-     * YT-стрим не доступен → ищем трек в SoundCloud по «artist title», матчим по длительности
+     * YT-стрим не доступен -> ищем трек в SoundCloud по "artist title", матчим по метаданным и длительности
      * и играем из SC, регистрируя SC-URL на исходный track.id. Возвращает true, если фолбэк запущен.
      */
     private async tryScFallback(track: YTMTrack, startTime: number, playbackId: number): Promise<boolean> {
@@ -1331,7 +1407,7 @@ class PlayerStore {
 
         const results = await searchSoundCloud(query);
         if (playbackId !== this.playbackId || !this.isPlaying) return false;
-        const match = pickBestScMatch(results, this.parseDuration(track.duration));
+        const match = pickBestScMatch(results, this.parseDuration(track.duration), 15, track);
         if (!match?.scUrl) {
             console.warn(`[player] SoundCloud fallback found no match for "${query}"`);
             return false;
@@ -1353,7 +1429,7 @@ class PlayerStore {
 
     /**
      * Аналог tryScFallback для Yandex Music: если YT (и SC) недоступны, ищем трек
-     * в Yandex по «artist title» и играем оттуда.
+     * в Yandex по "artist title" и играем оттуда.
      */
     private async tryYandexFallback(track: YTMTrack, startTime: number, playbackId: number): Promise<boolean> {
         if (!isYandexEnabled() || track.source === 'yandex') return false;
@@ -1366,7 +1442,7 @@ class PlayerStore {
 
         const results = await searchYandex(query);
         if (playbackId !== this.playbackId || !this.isPlaying) return false;
-        const match = pickBestScMatch(results, this.parseDuration(track.duration));
+        const match = pickBestScMatch(results, this.parseDuration(track.duration), 15, track);
         if (!match?.yandexId) {
             console.warn(`[player] Yandex fallback found no match for "${query}"`);
             return false;
@@ -1392,8 +1468,25 @@ class PlayerStore {
             this.notify('state');
             return;
         }
+        const failedTitle = this.currentTrack?.title;
         this.consecutiveErrors++;
         this.errorSkipCount++;
+        const hasNext = this.queueIndex + 1 < this.queue.length
+            || this.repeat === 'all'
+            || (this.autoplay && this.recommendations.length > 0);
+        const willSkip = this.consecutiveErrors < 3 && hasNext;
+
+        if (failedTitle && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('app-toast', {
+                detail: {
+                    message: willSkip
+                        ? `Трек "${failedTitle}" недоступен, переключаю на следующий`
+                        : `Не удалось воспроизвести "${failedTitle}"`,
+                    type: 'error',
+                },
+            }));
+        }
+
         if (this.consecutiveErrors >= 3) {
             this.consecutiveErrors = 0;
             this.isPlaying = false;
@@ -1621,10 +1714,10 @@ class PlayerStore {
         const url = track?.scUrl || (isSoundCloudId(videoId) ? videoId : undefined);
         let scTracks: YTMTrack[] = [];
 
-        // Если сид — YT-трек (нет SC-ссылки), ищем матченый SC-трек для related-рекомендаций.
+        // Если сид -- YT-трек (нет SC-ссылки), ищем матченый SC-трек для related-рекомендаций.
         if (!url && !track?.scId && query) {
             const match = await searchSoundCloud(query, 3);
-            const best = pickBestScMatch(match, this.parseDuration(track?.duration || '0:00'));
+            const best = pickBestScMatch(match, this.parseDuration(track?.duration || '0:00'), 15, track);
             if (best?.scUrl) {
                 scTracks = await getScRecommendations({ scId: best.scId, url: best.scUrl });
             }
@@ -1660,7 +1753,7 @@ class PlayerStore {
 
         if (!track?.yandexId && query) {
             const match = await searchYandex(query, 3);
-            const best = pickBestScMatch(match, this.parseDuration(track?.duration || '0:00'));
+            const best = pickBestScMatch(match, this.parseDuration(track?.duration || '0:00'), 15, track);
             if (best?.yandexId) yandexTracks = await getYandexRecommendations(best.yandexId);
         }
         if (yandexTracks.length === 0) {
@@ -1743,8 +1836,8 @@ class PlayerStore {
     private async findYouTubeSeed(query: string, track?: YTMTrack): Promise<string | null> {
         try {
             const candidates = await searchMore(query, 0, 'songs');
-            const match = pickBestScMatch(candidates, this.parseDuration(track?.duration || '0:00'));
-            return match?.id || candidates[0]?.id || null;
+            const match = pickBestScMatch(candidates, this.parseDuration(track?.duration || '0:00'), 15, track);
+            return match?.id || (!track ? candidates[0]?.id : null) || null;
         } catch {
             return null;
         }

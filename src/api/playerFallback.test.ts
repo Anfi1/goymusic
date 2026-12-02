@@ -8,6 +8,8 @@ const { searchMore, searchSoundCloud, getStreamUrl, toggleLike } = vi.hoisted(()
 vi.mock('./yt', () => ({ searchMore, getQueueRecommendations: async () => ({ tracks: [] }) }));
 vi.mock('./soundcloud', () => ({
   searchSoundCloud,
+  getScRecommendations: vi.fn().mockResolvedValue([]),
+  interleaveMany: (lists: YTMTrack[][]) => lists.flat(),
   isSoundCloudEnabled: () => true,
   isSoundCloudId: () => false,
   pickBestScMatch: (tracks: YTMTrack[]) => tracks[0],
@@ -153,4 +155,78 @@ it('tries SoundCloud instead of looping on a replacement that fails during playb
     audio[0].dispatchEvent(new Event('error'));
     await vi.waitFor(() => expect(audio[0].src).toBe(scUrl));
     expect(getStreamUrl.mock.calls.map(([id]) => id)).toEqual(['original', 'original', 'alternate', 'original', 'original']);
+});
+
+it('rescues a failed HLS-only SoundCloud track via matching YouTube original instead of skipping to next track', async () => {
+    const scTrack: YTMTrack = {
+        id: 'https://soundcloud.com/ami/pretendent',
+        title: 'Aarne, VILLIAN - Претендент На Убии\u0306ство',
+        artists: ['ami'],
+        duration: '1:55',
+        album: '',
+        thumbUrl: '',
+        source: 'soundcloud',
+        scUrl: 'https://soundcloud.com/ami/pretendent',
+        likeStatus: 'LIKE',
+    };
+    const nextTrack: YTMTrack = {
+        id: 'iwG9sBvXBRQ',
+        title: 'Претендент на убийство',
+        artists: ['Orion Frost'],
+        duration: '2:18',
+        album: '',
+        thumbUrl: '',
+    };
+    const ytMatch: YTMTrack = {
+        id: 'oS8WM75gDuM',
+        title: 'Претендент на убийство',
+        artists: ['Aarne', 'VILLIAN'],
+        duration: '1:57',
+        album: '',
+        thumbUrl: '',
+    };
+
+    searchMore.mockResolvedValue([nextTrack, ytMatch]);
+    getStreamUrl
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ url: youtubeUrl, loudness: 0 });
+
+    await player.playTrackList([scTrack, nextTrack], 0);
+    await vi.waitFor(() => expect(audio[0].src).toBe(youtubeUrl));
+    audio[0].dispatchEvent(new Event('canplay'));
+    await vi.waitFor(() => expect(player.isStreamLoading).toBe(false));
+
+    expect(searchMore).toHaveBeenCalledWith('Aarne, VILLIAN - Претендент На Убии\u0306ство', 0, 'songs');
+    expect(getStreamUrl.mock.calls.map(([id]) => id)).toEqual([scTrack.id, scTrack.id, ytMatch.id]);
+    expect(player.currentTrack?.id).toBe(scTrack.id);
+    expect(toggleLike).not.toHaveBeenCalled();
+});
+
+it('dispatches an error toast when all fallbacks fail and playback skips to the next track', async () => {
+    const toasts: Array<{ message: string; type: string }> = [];
+    window.addEventListener('app-toast', (e: Event) => {
+        toasts.push((e as CustomEvent).detail);
+    });
+    const broken: YTMTrack = {
+        id: 'https://soundcloud.com/broken/track',
+        title: 'Broken SC Track',
+        artists: ['Unknown'],
+        duration: '2:00',
+        album: '',
+        thumbUrl: '',
+        source: 'soundcloud',
+        scUrl: 'https://soundcloud.com/broken/track',
+    };
+    const second: YTMTrack = { ...original, id: 'second-track', title: 'Working Track' };
+
+    searchMore.mockResolvedValue([]);
+    getStreamUrl
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ url: youtubeUrl, loudness: 0 });
+
+    await player.playTrackList([broken, second], 0);
+    await vi.waitFor(() => expect(player.currentTrack?.id).toBe(second.id));
+    expect(toasts.some(t => t.type === 'error' && t.message.includes('Broken SC Track'))).toBe(true);
 });

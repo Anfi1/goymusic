@@ -75,6 +75,8 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
             if (player.currentTrack?.id !== track.id) return;
             player.seek(0);
             if (!player.isPlaying) player.togglePlay();
+          } else if (type === 'suggested' && track.id) {
+            player.addRecommendationsAndPlay(track);
           } else if (track.id) {
             player.playSingle(track);
           }

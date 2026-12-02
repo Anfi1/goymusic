@@ -100,10 +100,53 @@ function durationToSeconds(d: string | undefined | null): number {
 
 const NON_ALNUM_RE = /[^a-zа-яё0-9]/g;
 const ART_MIN_LEN = 8;
+const SC_TITLE_MIN_LEN = 12;
 const DUR_TOLERANCE_SEC = 5;
+const BRACKETS_RE = /[\(\[].*?[\)\]]/g;
+const TOKEN_SPLIT_RE = /[^a-zа-я\u04510-9]+/g;
+const RU_TRANSLIT: Record<string, string> = {
+  а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', '\u0451': 'e',
+  ж: 'zh', з: 'z', и: 'i', й: 'y', к: 'k', л: 'l', м: 'm',
+  н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u',
+  ф: 'f', х: 'h', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'shch',
+  ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya',
+};
+const MATCH_ARTIST_STOPWORDS = new Set([
+  'topic', 'official', 'vevo', 'music', 'records', 'feat', 'ft', 'and', 'the', 'x', 'и',
+]);
 
 function normalizeText(raw: string): string {
-  return raw ? raw.toLowerCase().replace(NON_ALNUM_RE, '') : '';
+  // NFC склеивает NFD-последовательности (например "и" + U+0306 -> "й" в SC-заголовках).
+  return raw ? raw.normalize('NFC').toLowerCase().replace(NON_ALNUM_RE, '') : '';
+}
+
+function translitRu(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    out += RU_TRANSLIT[ch] ?? ch;
+  }
+  return out;
+}
+
+function extractMatchTokens(raw: string): string[] {
+  if (!raw) return [];
+  const cleaned = raw.normalize('NFC').toLowerCase().replace(BRACKETS_RE, ' ');
+  const parts = cleaned.split(TOKEN_SPLIT_RE);
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const tok = parts[i];
+    if (!tok || MATCH_ARTIST_STOPWORDS.has(tok)) continue;
+    const lat = translitRu(tok);
+    if (lat && !MATCH_ARTIST_STOPWORDS.has(lat)) out.push(lat);
+  }
+  return out;
+}
+
+function normalizeMatchTitle(raw: string | undefined): string {
+  if (!raw) return '';
+  const stripped = normalizeText(raw.replace(BRACKETS_RE, ' '));
+  return stripped || normalizeText(raw);
 }
 
 function artistsText(artists: string[] | undefined): string {
@@ -124,18 +167,35 @@ interface PreparedTrackDedup {
   readonly art: string;
   readonly title: string;
   readonly durSec: number;
+  readonly isSc: boolean;
+  readonly rawArtists?: readonly string[];
 }
 
 function prepareTrackDedup(t: YTMTrack): PreparedTrackDedup {
   const title = normalizeText(t.title || '');
   const art = normalizeText(artistsText(t.artists));
+  const id = t.id || '';
   return {
-    id: t.id || '',
+    id,
     sig: title + art,
     art,
     title,
     durSec: durationToSeconds(t.duration),
+    isSc: t.source === 'soundcloud' || id.includes('soundcloud.com/'),
+    rawArtists: t.artists,
   };
+}
+
+function titleContainsAnyArtistToken(normTitle: string, rawArtists?: readonly string[]): boolean {
+  if (!normTitle || !rawArtists || rawArtists.length === 0) return false;
+  for (let i = 0; i < rawArtists.length; i++) {
+    const tokens = rawArtists[i].normalize('NFC').toLowerCase().split(TOKEN_SPLIT_RE);
+    for (let j = 0; j < tokens.length; j++) {
+      const tok = tokens[j];
+      if (tok.length >= 4 && normTitle.includes(tok)) return true;
+    }
+  }
+  return false;
 }
 
 // Переиспользуемые буферы для banded Levenshtein без аллокаций на каждую пару.
@@ -216,6 +276,20 @@ function isFuzzyOrArtistDuplicate(a: PreparedTrackDedup, b: PreparedTrackDedup):
   // Этап 3: заголовок одного трека содержит артистов другого (SC-перезаливы без названия песни).
   if (a.art.length >= ART_MIN_LEN && b.title.length >= a.art.length && b.title.includes(a.art)) return true;
   if (b.art.length >= ART_MIN_LEN && a.title.length >= b.art.length && a.title.includes(b.art)) return true;
+
+  // Этап 4: SC-перезаливы от чужих каналов (SOURCE MUSIC / destiny / ami) с тем же
+  // длинным названием и близкой длительностью (+-5с).
+  if (a.isSc || b.isSc) {
+    if (a.title.length >= SC_TITLE_MIN_LEN && a.title === b.title) return true;
+    if (a.title.length >= SC_TITLE_MIN_LEN && b.title.length > a.title.length
+        && b.title.includes(a.title) && titleContainsAnyArtistToken(b.title, a.rawArtists)) {
+      return true;
+    }
+    if (b.title.length >= SC_TITLE_MIN_LEN && a.title.length > b.title.length
+        && a.title.includes(b.title) && titleContainsAnyArtistToken(a.title, b.rawArtists)) {
+      return true;
+    }
+  }
 
   return false;
 }
@@ -319,17 +393,56 @@ export function isDuplicateTrack(a: YTMTrack, b: YTMTrack): boolean {
   return isFuzzyOrArtistDuplicate(pa, pb);
 }
 
+function matchesExpectedTrack(cand: YTMTrack, expected: Pick<YTMTrack, 'title' | 'artists'>): boolean {
+  const expTitle = normalizeMatchTitle(expected.title);
+  if (!expTitle) return true;
+  const candTitle = normalizeMatchTitle(cand.title);
+  if (!candTitle) return false;
+
+  const expTitleLat = translitRu(expTitle);
+  const candTitleLat = translitRu(candTitle);
+  const titleOk = candTitle === expTitle
+    || (expTitle.length >= 4 && (candTitle.includes(expTitle) || candTitleLat.includes(expTitleLat)))
+    || (candTitle.length >= 4 && (expTitle.includes(candTitle) || expTitleLat.includes(candTitleLat)));
+  if (!titleOk) return false;
+
+  const expArtistTokens = extractMatchTokens(artistsText(expected.artists)).filter(t => t.length >= 2);
+  if (expArtistTokens.length === 0) return true;
+
+  const candArtistTokens = extractMatchTokens(artistsText(cand.artists)).filter(t => t.length >= 2);
+  const candArtistSet = new Set(candArtistTokens);
+
+  for (let i = 0; i < expArtistTokens.length; i++) {
+    const tok = expArtistTokens[i];
+    if (candArtistSet.has(tok) || (tok.length >= 3 && candTitleLat.includes(tok))) return true;
+  }
+  // Обратное направление: expected сам SC-перезалив вида "Aarne, VILLIAN - Title" от канала "ami",
+  // а кандидат -- чистый трек YT/Yandex с артистом в artists.
+  for (let i = 0; i < candArtistTokens.length; i++) {
+    const tok = candArtistTokens[i];
+    if (tok.length >= 3 && expTitleLat.includes(tok)) return true;
+  }
+  return false;
+}
+
 /**
- * Выбирает лучший SC-кандидат под исходный трек по близости длительности.
- * targetSeconds<=0 (длительность неизвестна) → первый результат.
- * Иначе ближайший, но только если |Δ| ≤ toleranceSeconds, иначе null.
+ * Выбирает лучший SC/Yandex/YT-кандидат под исходный трек по близости длительности.
+ * Если передан expected, сначала отсеивает кандидатов с чужим названием или артистом,
+ * чтобы при targetSeconds<=0 или совпавшей длительности не подменить трек чужим.
  */
-export function pickBestScMatch(candidates: YTMTrack[], targetSeconds: number, toleranceSeconds = 15): YTMTrack | null {
+export function pickBestScMatch(
+  candidates: YTMTrack[],
+  targetSeconds: number,
+  toleranceSeconds = 15,
+  expected?: Pick<YTMTrack, 'title' | 'artists'>,
+): YTMTrack | null {
   if (candidates.length === 0) return null;
-  if (!targetSeconds || targetSeconds <= 0) return candidates[0];
+  const pool = expected ? candidates.filter(c => matchesExpectedTrack(c, expected)) : candidates;
+  if (pool.length === 0) return null;
+  if (!targetSeconds || targetSeconds <= 0) return pool[0];
   let best: YTMTrack | null = null;
   let bestDiff = Infinity;
-  for (const c of candidates) {
+  for (const c of pool) {
     const diff = Math.abs(durationToSeconds(c.duration) - targetSeconds);
     if (diff < bestDiff) { bestDiff = diff; best = c; }
   }

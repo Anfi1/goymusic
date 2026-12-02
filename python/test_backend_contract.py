@@ -1269,5 +1269,167 @@ class SoundCloudAuthContract(unittest.TestCase):
         self.assertEqual(run_cmd(sc_net_err, sc_net_err.sc_liked_tracks, {'token': 'tok'})['status'], 'error')
 
 
+class StreamFastPathContract(unittest.TestCase):
+    def test_ensure_node_header_limit_appends_without_duplicating(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('NODE_OPTIONS', None)
+            api._ensure_node_header_limit()
+            self.assertEqual(os.environ['NODE_OPTIONS'], api._NODE_HEADER_FLAG)
+
+            os.environ['NODE_OPTIONS'] = '--no-warnings'
+            api._ensure_node_header_limit()
+            self.assertEqual(os.environ['NODE_OPTIONS'], f'--no-warnings {api._NODE_HEADER_FLAG}')
+
+            os.environ['NODE_OPTIONS'] = '--max-http-header-size=65536'
+            api._ensure_node_header_limit()
+            self.assertEqual(os.environ['NODE_OPTIONS'], '--max-http-header-size=65536')
+
+    def test_fast_player_response_skips_anon_pot_retry_after_botguard_error(self):
+        fake_ytm = MagicMock()
+        fake_ytm._send_request.return_value = {'streamingData': {'adaptiveFormats': []}}
+        with patch.object(api, 'try_load_auth', return_value=True), \
+                patch.object(api, 'get_api', return_value=fake_ytm), \
+                patch.object(api, '_bot_check_until', {'auth': 0.0, 'anon': 0.0}), \
+                patch.object(api, '_pytubefix_pot', side_effect=api._BotGuardError('boom')) as mock_pot, \
+                patch.object(api, '_PtfInnerTube') as mock_it:
+            resp, pot = api._fast_player_response('ktT8F-Kbr3I', 'vd', {'playbackContext': {}})
+        self.assertIsNone(resp)
+        self.assertIsNone(pot)
+        # При ошибке botGuard не повторяем минтинг в anon-ветке и не дергаем WEB_MUSIC.
+        mock_pot.assert_called_once_with('ktT8F-Kbr3I')
+        mock_it.assert_not_called()
+
+    def test_resolve_fast_preserves_state_on_botguard_error_and_invalidates_on_decipher_error(self):
+        with patch.object(api, '_fast_paths_on_cooldown', return_value=False), \
+                patch.object(api, '_pytubefix_state', return_value=('vd', 'js', 'https://yt/base.js', {})), \
+                patch.object(api, '_fast_player_response', side_effect=api._BotGuardError('headers overflow')), \
+                patch.object(api, '_invalidate_pytubefix_state') as mock_inv:
+            url, loudness, eff, det = api._resolve_fast_with_details('ktT8F-Kbr3I')
+        self.assertIsNone(url)
+        self.assertEqual(eff, 'ktT8F-Kbr3I')
+        mock_inv.assert_not_called()
+
+        fake_resp = {
+            'streamingData': {'adaptiveFormats': [{'mimeType': 'audio/webm', 'bitrate': 256000, 'url': 'https://gv'}]},
+            'videoDetails': {'title': 'PDD', 'lengthSeconds': '162'},
+        }
+        with patch.object(api, '_fast_paths_on_cooldown', return_value=False), \
+                patch.object(api, '_pytubefix_state', return_value=('vd', 'js', 'https://yt/base.js', {})), \
+                patch.object(api, '_fast_player_response', return_value=(fake_resp, 'pot123')), \
+                patch.object(api.ptf_extract, 'apply_descrambler', return_value=[{'mimeType': 'audio/webm', 'bitrate': 256000}]), \
+                patch.object(api.ptf_extract, 'apply_po_token'), \
+                patch.object(api.ptf_extract, 'apply_signature', side_effect=RuntimeError('cipher broken')), \
+                patch.object(api, '_invalidate_pytubefix_state') as mock_inv2:
+            url2, _, _, _ = api._resolve_fast_with_details('ktT8F-Kbr3I')
+        self.assertIsNone(url2)
+        mock_inv2.assert_called_once_with()
+
+    def test_get_stream_url_reuses_fast_path_meta_without_duplicate_player_request(self):
+        raw_resp = {
+            'playerConfig': {'audioConfig': {'loudnessDb': 0.1}},
+            'playbackTracking': {
+                'videostatsWatchtimeUrl': {'baseUrl': 'https://music.youtube.com/api/stats/watchtime?v=1'},
+                'videostatsPlaybackUrl': {'baseUrl': 'https://music.youtube.com/api/stats/playback?v=1'},
+            },
+            'responseContext': {'mainAppWebResponseContext': {'datasyncId': 'dsid-test'}},
+        }
+        emitted = []
+        ctx = CommandContext('stream-1', emitted.append, MagicMock(), lambda: None, lambda: False)
+        with patch.object(api, '_resolve_fast_full', return_value=('https://rr1.googlevideo.com/videoplayback?itag=774', 7.1, 'ktT8F-Kbr3I', {}, raw_resp)), \
+                patch.object(api, 'get_api') as mock_get_api, \
+                patch.object(api, 'safe_print', side_effect=emitted.append):
+            api.get_stream_url({'videoId': 'ktT8F-Kbr3I'}, ctx)
+        mock_get_api.assert_not_called()
+        self.assertEqual(len(emitted), 1)
+        reply = emitted[0]
+        self.assertEqual(reply['status'], 'ok')
+        self.assertEqual(reply['url'], 'https://rr1.googlevideo.com/videoplayback?itag=774')
+        self.assertEqual(reply['loudness'], 7.1)
+        self.assertEqual(reply['watchtimeUrl'], 'https://music.youtube.com/api/stats/watchtime?v=1')
+        self.assertEqual(reply['playbackUrl'], 'https://music.youtube.com/api/stats/playback?v=1')
+
+    def test_get_preview_url_returns_error_on_hls_only_soundcloud_track(self):
+        hls_info = {
+            'url': 'https://cf-hls-media.sndcdn.com/playlist/track.m3u8',
+            'protocol': 'm3u8_native',
+            'ext': 'mp3',
+            'title': 'Претендент На Убийство',
+            'uploader': 'VILLIAN',
+            'formats': [
+                {'url': 'https://cf-hls-media.sndcdn.com/playlist/aac.m3u8', 'protocol': 'm3u8_native', 'ext': 'm4a'},
+                {'url': 'https://cf-hls-media.sndcdn.com/playlist/mp3.m3u8', 'protocol': 'm3u8_native', 'ext': 'mp3'},
+            ],
+        }
+        fake_ydl = MagicMock()
+        fake_ydl.__enter__.return_value = fake_ydl
+        fake_ydl.extract_info.return_value = hls_info
+
+        emitted = []
+        ctx = CommandContext('sc-hls-1', emitted.append, MagicMock(), lambda: None, lambda: False)
+        with patch.object(api, 'get_sc_client_id', return_value='cid'), \
+                patch.object(api.yt_dlp, 'YoutubeDL', return_value=fake_ydl), \
+                patch.object(api, 'safe_print', side_effect=emitted.append):
+            api.get_preview_url({'url': 'https://soundcloud.com/villian/pretendent'}, ctx)
+
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0]['status'], 'error')
+        self.assertIn('HLS-only', emitted[0]['message'])
+
+    def test_get_preview_url_picks_progressive_http_over_hls_primary(self):
+        mixed_info = {
+            'url': 'https://cf-hls-media.sndcdn.com/playlist/track.m3u8',
+            'protocol': 'm3u8_native',
+            'ext': 'mp3',
+            'title': 'Sample',
+            'uploader': 'Artist',
+            'formats': [
+                {'url': 'https://cf-media.sndcdn.com/audio.mp3', 'protocol': 'https', 'ext': 'mp3'},
+                {'url': 'https://cf-hls-media.sndcdn.com/playlist/aac.m3u8', 'protocol': 'm3u8_native', 'ext': 'm4a'},
+            ],
+        }
+        fake_ydl = MagicMock()
+        fake_ydl.__enter__.return_value = fake_ydl
+        fake_ydl.extract_info.return_value = mixed_info
+
+        emitted = []
+        ctx = CommandContext('sc-http-1', emitted.append, MagicMock(), lambda: None, lambda: False)
+        with patch.object(api, 'get_sc_client_id', return_value='cid'), \
+                patch.object(api.yt_dlp, 'YoutubeDL', return_value=fake_ydl), \
+                patch.object(api, 'safe_print', side_effect=emitted.append):
+            api.get_preview_url({'url': 'https://soundcloud.com/artist/sample'}, ctx)
+
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0]['status'], 'ok')
+        self.assertEqual(emitted[0]['streamUrl'], 'https://cf-media.sndcdn.com/audio.mp3')
+
+    def test_find_atv_twin_matches_translit_artist_and_rejects_foreign_artist(self):
+        api._atv_twin_cache.clear()
+        fake_api = MagicMock()
+        fake_api.search.return_value = [
+            {
+                'videoId': 'atv-eybog',
+                'title': 'Everlasting Summer',
+                'duration_seconds': 157,
+                'artists': [{'name': 'Сергей Ейбог'}],
+            },
+        ]
+        with patch.object(api, 'get_api', return_value=fake_api):
+            twin = api._find_atv_twin('omv-eybog', {'title': 'Everlasting Summer', 'author': 'Sergey Eybog'}, 157)
+        self.assertEqual(twin, 'atv-eybog')
+
+        api._atv_twin_cache.clear()
+        fake_api.search.return_value = [
+            {
+                'videoId': 'iwG9sBvXBRQ',
+                'title': 'Претендент на убийство',
+                'duration_seconds': 117,
+                'artists': [{'name': 'Orion Frost'}],
+            },
+        ]
+        with patch.object(api, 'get_api', return_value=fake_api):
+            rejected = api._find_atv_twin('J15j6ghgEHg', {'title': 'Претендент на убийство', 'author': 'Aarne'}, 117)
+        self.assertIsNone(rejected)
+
+
 if __name__ == '__main__':
     unittest.main()

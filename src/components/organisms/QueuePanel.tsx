@@ -260,10 +260,16 @@ export const QueuePanel: React.FC<QueuePanelProps> = memo(({
     }
   }, [currentIndex, isVisible, fullQueue.length]);
 
-  const handleContextMenu = useCallback((e: React.MouseEvent, track: any, index?: number) => {
+  const handleQueueContextMenu = useCallback((e: React.MouseEvent, track: any, index?: number) => {
     e.preventDefault();
-    const type = index !== undefined ? 'queue' : 'suggested';
-    trackMenuRef.current?.open(e, track, { type, index });
+    trackMenuRef.current?.open(e, track, { type: 'queue', index });
+  }, []);
+
+  const handleSuggestedContextMenu = useCallback((e: React.MouseEvent, track: any) => {
+    e.preventDefault();
+    // Рекомендации не входят в queue: передаем type='suggested' без index,
+    // чтобы Play Now в контекстном меню не запускал queue[i].
+    trackMenuRef.current?.open(e, track, { type: 'suggested' });
   }, []);
 
   // Read recommendations through a ref so onSuggestedPlay stays stable
@@ -285,23 +291,23 @@ export const QueuePanel: React.FC<QueuePanelProps> = memo(({
         tracks={hydratedRecommendations}
         isLoading={isRecommendationsLoading}
         onPlay={onSuggestedPlay}
-        onContextMenu={handleContextMenu}
+        onContextMenu={handleSuggestedContextMenu}
         onRefresh={handleRefreshRecs}
         onSelectArtist={onSelectArtist}
       />
     )
-  }), [hydratedRecommendations, isRecommendationsLoading, onSuggestedPlay, handleContextMenu, handleRefreshRecs, onSelectArtist]);
+  }), [hydratedRecommendations, isRecommendationsLoading, onSuggestedPlay, handleSuggestedContextMenu, handleRefreshRecs, onSelectArtist]);
 
   // Keep refs for callbacks so renderItem stays stable between renders
   const playFromQueueRef = useRef(playFromQueue);
-  const ctxMenuRef = useRef(handleContextMenu);
+  const ctxMenuRef = useRef(handleQueueContextMenu);
   const dragStartRef = useRef(handleDragStart);
   const dragEndRef = useRef(handleDragEnd);
   const dragOverRef = useRef(handleDragOver);
   const dropRef = useRef(handleDrop);
   const onArtistRef = useRef(onSelectArtist);
   playFromQueueRef.current = playFromQueue;
-  ctxMenuRef.current = handleContextMenu;
+  ctxMenuRef.current = handleQueueContextMenu;
   dragStartRef.current = handleDragStart;
   dragEndRef.current = handleDragEnd;
   dragOverRef.current = handleDragOver;

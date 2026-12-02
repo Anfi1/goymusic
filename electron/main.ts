@@ -221,6 +221,12 @@ function tryNextPython(candidates: string[], index: number, scriptPath: string, 
   const pyPath = candidates[index];
   logToFile(`Attempting to start Python using: ${pyPath}`);
 
+  const nodeHeaderFlag = '--max-http-header-size=131072';
+  const existingNodeOptions = process.env.NODE_OPTIONS || '';
+  const nodeOptions = existingNodeOptions.includes('--max-http-header-size')
+    ? existingNodeOptions
+    : [existingNodeOptions, nodeHeaderFlag].filter(Boolean).join(' ');
+
   try {
     const proc = spawn(pyPath, [scriptPath], {
       cwd: root,
@@ -229,7 +235,8 @@ function tryNextPython(candidates: string[], index: number, scriptPath: string, 
         ...process.env,
         PYTHONUNBUFFERED: '1',
         PYTHONIOENCODING: 'utf-8',
-        GOYMUSIC_USER_DATA: getUserDataDir()
+        GOYMUSIC_USER_DATA: getUserDataDir(),
+        NODE_OPTIONS: nodeOptions
       }
     });
 
