@@ -29,6 +29,7 @@ import { DownloadsView } from './components/organisms/DownloadsView'
 import { DownloadProgress } from './components/organisms/DownloadProgress'
 import { UpdateBanner } from './components/molecules/UpdateBanner'
 import { checkForUpdates } from './api/updater'
+import { initSoundCloudSession } from './api/soundcloud'
 import { OverridesView } from './components/organisms/OverridesView'
 import { SpotifyImportView } from './components/organisms/SpotifyImportView'
 import { SettingsView } from './components/organisms/SettingsView'
@@ -265,6 +266,7 @@ export default function App() {
   // поэтому обратная ссылка NavContext создала бы цикл, и подписка живёт здесь
   useEffect(() => onToast(nav.toast), [nav])
   useEffect(() => listenDeepLinks(nav), [nav])
+  useEffect(() => initSoundCloudSession(nav.toast), [nav])
   // тихая проверка обновлений Android через 5 секунд после старта
   useEffect(() => {
     const timer = setTimeout(() => { void checkForUpdates({ silent: true }) }, 5000)

@@ -15,6 +15,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(AuthPlugin.class);
+        registerPlugin(ScAuthPlugin.class);
         registerPlugin(AppUpdaterPlugin.class);
         asLink(getIntent());
         super.onCreate(savedInstanceState);

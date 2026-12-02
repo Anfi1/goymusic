@@ -1,12 +1,13 @@
 import { useState } from 'react'
-import { KeyRound } from 'lucide-react'
+import { KeyRound, Loader2, RefreshCw } from 'lucide-react'
 import { PageHeader } from '../molecules/PageHeader'
 import { YandexLogin } from '../molecules/YandexLogin'
 import { settings, updateSettings } from '../../api/settings'
 import { checkForUpdates, installUpdate, resumePendingInstall, useUpdater } from '../../api/updater'
 import { signOutYandex, yandexAccount } from '../../api/yandex'
-import { scAccountName } from '../../api/soundcloud'
+import { isScNativeSupported, scConnect, scDisconnect, scLoginViaWebView, useScSession } from '../../api/soundcloud'
 import { t, type Lang } from '../../i18n'
+import hero from './CollectionView.module.css'
 import styles from './SettingsView.module.css'
 
 const LANGS: [Lang, string][] = [['en', 'English'], ['ru', 'Русский']]
@@ -23,24 +24,59 @@ function SwitchRow({ title, subtitle, on, onChange }: { title: string; subtitle:
   )
 }
 
-/** oauth_token SoundCloud: вставить, проверить через /me, удалить */
+/** Вход в SoundCloud: нативный WebView (автообновляемая долгая сессия) или ручная вставка токенов */
 function ScToken() {
   const { scToken, scUser } = settings.use(s => s)
+  const scSession = useScSession()
   const [input, setInput] = useState('')
+  const [refreshInput, setRefreshInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+
+  const loginWithWebView = async () => {
+    if (busy) return
+    if (!isScNativeSupported()) {
+      setError(t('SoundCloud sign-in is available in the Android app'))
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      const res = await scLoginViaWebView()
+      if (!res.ok && !res.cancelled) {
+        setError(t('Sign-in was not completed. Try again.'))
+      }
+    } catch {
+      setError(t('Sign-in was not completed. Try again.'))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const connect = async (e: React.FormEvent) => {
     e.preventDefault()
     const token = input.trim()
+    const refreshToken = refreshInput.trim()
     if (!token || busy) return
     setBusy(true)
     setError('')
     try {
-      updateSettings({ scToken: token, scUser: await scAccountName(token) })
+      await scConnect(token, refreshToken || undefined)
       setInput('')
+      setRefreshInput('')
     } catch {
       setError(t('SoundCloud did not accept this token'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const disconnect = async () => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await scDisconnect()
     } finally {
       setBusy(false)
     }
@@ -50,28 +86,66 @@ function ScToken() {
     <div className={styles.row}>
       <div className={styles.text}>
         <div className={styles.title}>{scUser || t('SoundCloud account')}</div>
-        <div className={styles.subtitle}>{t('Connected with a token')}</div>
+        {scSession.expired ? (
+          <div className={styles.error}>{t('Session expired, sign in again')}</div>
+        ) : (
+          <div className={styles.subtitle}>
+            {scSession.hasRefreshToken ? t('Signed in (auto-refresh)') : t('Connected with a token')}
+          </div>
+        )}
       </div>
-      <button className={styles.button} onClick={() => updateSettings({ scToken: '', scUser: '' })}>{t('Remove')}</button>
+      <div className={styles.actions}>
+        {scSession.expired && isScNativeSupported() ? (
+          <button className={styles.button} disabled={busy} onClick={loginWithWebView}>
+            {busy ? t('Checking') : t('Sign in')}
+          </button>
+        ) : null}
+        <button className={styles.button} disabled={busy} onClick={disconnect}>
+          {scSession.hasRefreshToken ? t('Sign out') : t('Remove')}
+        </button>
+      </div>
     </div>
   )
+
   return (
-    <form className={styles.tokenRow} onSubmit={connect}>
-      <div className={styles.title}>{t('Account token')}</div>
-      <div className={styles.field}>
-        <KeyRound size={18} />
-        <input
-          type="password"
-          value={input}
-          onChange={e => { setInput(e.target.value); setError('') }}
-          placeholder={t('Paste oauth_token')}
-          autoComplete="off"
-          enterKeyHint="done"
-        />
-        <button className={styles.button} disabled={!input.trim() || busy}>{busy ? t('Checking') : t('Connect')}</button>
-      </div>
+    <div className={styles.tokenRow}>
+      <button
+        type="button"
+        className={`${hero.primary} ${styles.loginBtn}`}
+        disabled={busy}
+        onClick={loginWithWebView}
+      >
+        {busy ? <Loader2 size={18} className={styles.spin} /> : null}
+        {t('Sign in to SoundCloud')}
+      </button>
+      <div className={styles.or}>{t('or paste a token')}</div>
+      <form className={styles.tokenForm} onSubmit={connect}>
+        <div className={styles.field}>
+          <KeyRound size={18} />
+          <input
+            type="password"
+            value={input}
+            onChange={e => { setInput(e.target.value); setError('') }}
+            placeholder={t('Paste oauth_token')}
+            autoComplete="off"
+            enterKeyHint="next"
+          />
+          <button className={styles.button} disabled={!input.trim() || busy}>{busy ? t('Checking') : t('Connect')}</button>
+        </div>
+        <div className={`${styles.field} ${styles.fieldPlain}`}>
+          <RefreshCw size={18} />
+          <input
+            type="password"
+            value={refreshInput}
+            onChange={e => { setRefreshInput(e.target.value); setError('') }}
+            placeholder={t('oauth_refresh_token (optional)')}
+            autoComplete="off"
+            enterKeyHint="done"
+          />
+        </div>
+      </form>
       {error && <div className={styles.error}>{error}</div>}
-    </form>
+    </div>
   )
 }
 
@@ -171,7 +245,7 @@ export function SettingsView() {
         <ScToken />
       </div>
       <p className={styles.note}>
-        {t('Without SoundCloud Go+ many tracks are 30 second previews. With a Go+ account token they play in full. The token is the oauth_token cookie of soundcloud.com.')}
+        {t('Without SoundCloud Go+ many tracks are 30 second previews. Sign in to keep your session refreshed automatically, or paste oauth_token and optional oauth_refresh_token from soundcloud.com.')}
       </p>
       <UpdatesSection />
     </>

@@ -85,6 +85,37 @@ label.row:active {
   padding: 12px var(--space-md) 14px;
 }
 
+.tokenForm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.loginBtn {
+  align-self: center;
+}
+
+.loginBtn:disabled {
+  opacity: 0.5;
+}
+
+.or {
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.spin {
+  animation: global(spin) 0.9s linear infinite;
+}
+
 .field {
   display: flex;
   align-items: center;
@@ -94,6 +125,10 @@ label.row:active {
   border-radius: var(--radius-md);
   background: var(--hover);
   color: var(--text-sub);
+}
+
+.fieldPlain {
+  padding-right: 12px;
 }
 
 .field input {

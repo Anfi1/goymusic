@@ -404,4 +404,11 @@ export const ru: Record<string, string> = {
   'Update check failed: {error}': 'Ошибка проверки обновлений: {error}',
   'Update': 'Обновить',
   'Install': 'Установить',
+  'Sign in to SoundCloud': 'Войти в SoundCloud',
+  'Signed in (auto-refresh)': 'Вы вошли (автообновление)',
+  'Session expired, sign in again': 'Сессия истекла, войдите снова',
+  'SoundCloud session expired, sign in again': 'Сессия SoundCloud истекла, войдите снова',
+  'SoundCloud sign-in is available in the Android app': 'Вход в SoundCloud доступен в Android-приложении',
+  'oauth_refresh_token (optional)': 'oauth_refresh_token (опционально)',
+  'Without SoundCloud Go+ many tracks are 30 second previews. Sign in to keep your session refreshed automatically, or paste oauth_token and optional oauth_refresh_token from soundcloud.com.': 'Без SoundCloud Go+ многие треки доступны только как 30-секундные превью. Войдите в аккаунт для автоматического продления сессии или вставьте oauth_token и опционально oauth_refresh_token с soundcloud.com.',
 }
