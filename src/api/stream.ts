@@ -396,6 +396,50 @@ export async function getStreamUrl(videoId: string, forceBypassCache: boolean = 
     return entry;
 }
 
+const WARM_HOST_TTL_MS = 60_000;
+const warmedHosts = new Map<string, number>();
+
+/**
+ * Заранее открывает DNS + TCP + TLS к CDN-хосту googlevideo.com крошечным запросом (1 байт).
+ * <audio> на ПК работает с crossOrigin="anonymous", поэтому credentials: 'omit' кладет сокет
+ * ровно в тот же пул соединений Chromium; arrayBuffer() корректно возвращает сокет в keep-alive.
+ */
+export function warmStreamConnection(url: string, nowMs = Date.now()): boolean {
+    if (!url || typeof fetch !== 'function') return false;
+    let parsed: URL;
+    try {
+        parsed = new URL(url);
+    } catch {
+        return false;
+    }
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.hostname.endsWith('.googlevideo.com')) {
+        return false;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    const lastWarm = warmedHosts.get(host);
+    if (lastWarm !== undefined && nowMs - lastWarm < WARM_HOST_TTL_MS) {
+        return false;
+    }
+    warmedHosts.set(host, nowMs);
+
+    const warmUrl = parsed.searchParams.has('range')
+        ? url
+        : `${url}${url.includes('?') ? '&' : '?'}range=0-0`;
+
+    void fetch(warmUrl, { mode: 'cors', credentials: 'omit' })
+        .then(res => res.arrayBuffer())
+        .catch(() => {
+            // При сбое даем следующему префетчу повторить прогрев без ожидания TTL.
+            if (warmedHosts.get(host) === nowMs) warmedHosts.delete(host);
+        });
+    return true;
+}
+
+export function resetWarmedHostsForTests() {
+    warmedHosts.clear();
+}
+
 /**
  * Мгновенный префетч. Используется плеером для подгрузки очереди.
  */
@@ -420,15 +464,20 @@ export async function prefetchStreamUrl(videoId: string, expectedSec?: number) {
     }
 
     const isFresh = await streamCache.isFresh(videoId);
-    const isPending = pendingRequests.has(videoId);
+    if (isFresh) {
+        const cached = await streamCache.get(videoId);
+        if (cached?.url) warmStreamConnection(cached.url);
+        return;
+    }
 
-    if (isFresh || isPending) {
+    if (pendingRequests.has(videoId)) {
         return;
     }
 
     console.log(`[stream] Prefetch started: ${videoId}`);
     const entry = await fetchStreamFromPython(videoId, undefined, expectedSec);
     if (entry) {
+        warmStreamConnection(entry.url);
         console.log(`[stream] Prefetch finished successfully: ${videoId}`);
     }
 }
