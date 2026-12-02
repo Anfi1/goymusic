@@ -87,6 +87,23 @@ if (!gotTheLock) {
       app.setAsDefaultProtocolClient('goymusic')
     }
 
+    // Встроенный DoH в Chromium: обходит подвисающий системный DNS Windows/VPN на новых
+    // поддоменах googlevideo.com; IP-литералы не требуют начального системного резолва,
+    // а режим 'automatic' откатывается на системный DNS, если DoH недоступен у провайдера.
+    try {
+      app.configureHostResolver({
+        enableBuiltInResolver: true,
+        secureDnsMode: 'automatic',
+        secureDnsServers: [
+          'https://1.1.1.1/dns-query',
+          'https://8.8.8.8/dns-query',
+        ],
+      })
+      logToFile('Host resolver configured: DoH automatic (1.1.1.1, 8.8.8.8)')
+    } catch (e: any) {
+      logToFile(`Host resolver config skipped: ${e?.message || e}`)
+    }
+
     createPyProc()
     createWindow()
     initRPC()
