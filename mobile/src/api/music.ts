@@ -429,13 +429,16 @@ const subscribeLiked = (l: () => void) => { likedListeners.add(l); return () => 
 
 /** Плейлист лайков читаем один раз за сессию. Берётся только первая страница: лайков у большого
  *  аккаунта тысячи, а в строках всё равно показываются в основном свежие. Ошибка не должна стоить ленты */
-export const loadLiked = () => likedFetch ??= getCollection(LIKED_PLAYLIST, 'playlist').then(
+export const loadLiked = () => likedFetch ??= getYT().then(
+  yt => (yt.session.logged_in ? getCollection(LIKED_PLAYLIST, 'playlist') : null),
+).then(
   c => {
+    if (!c) return
     likedLoaded = true
     // слияние, а не замена: лайк, поставленный пока шёл запрос, в ответе может не оказаться
     publishLiked(new Set([...likedIds, ...c.tracks.items.map(t => t.videoId)]))
   },
-  () => {},
+  () => { likedFetch = null },
 )
 
 /** Лайкнутые videoId для строк и меню. Первый вызов читает плейлист лайков один раз за сессию,

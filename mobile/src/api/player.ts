@@ -285,8 +285,8 @@ async function load(index: number, autoplay = true, startAt = 0, fresh = false) 
   const quality = streamQuality()
   const stream = resolve(t, fresh)
   stream.catch(() => {})
-  // звук не с YouTube (замена или скачанный): YouTube всё равно учитывает исходный трек, учёт грузится параллельно
-  const tracking = navigator.onLine && (getOverride(t.videoId) || localStream(t.videoId)) ? getTracking(t.videoId).catch(() => null) : null
+  // звук не с YouTube (замена или скачанный): YouTube все равно учитывает исходный трек, учет грузится параллельно
+  const tracking = navigator.onLine && !isYandexId(t.videoId) && (getOverride(t.videoId) || localStream(t.videoId)) ? getTracking(t.videoId).catch(() => null) : null
   // статус лайка приходит со ссылкой, не ждём старта звука; у заготовленного следующего трека он есть сразу
   Promise.resolve(tracking ?? stream).then(tr => {
     if (!tr || tr.liked == null || token !== loadToken) return

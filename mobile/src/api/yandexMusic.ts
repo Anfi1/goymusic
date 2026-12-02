@@ -67,10 +67,13 @@ yandexAccount.subscribe(() => {
 })
 
 /** Id лайкнутых треков читаются одним запросом за сессию. Без входа или при ошибке повторится при следующем вызове */
-export const loadLiked = () => likedFetch ??= likedShorts().then(
-  shorts => mergeLiked(shorts.map(s => yandexId(s.id))),
-  () => { likedFetch = null },
-)
+export const loadLiked = () => {
+  if (!yandexAccount.get().token) return Promise.resolve()
+  return likedFetch ??= likedShorts().then(
+    shorts => mergeLiked(shorts.map(s => yandexId(s.id))),
+    () => { likedFetch = null },
+  )
+}
 
 /** Лайкнутые id для строк и меню; множество неизменяемое, правьте его через setLike */
 export function useLikedSet(): ReadonlySet<string> {

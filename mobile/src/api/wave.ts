@@ -1,7 +1,9 @@
 import { getYT } from './yt'
-import { bestThumb, findAll, getCollection, getPlaylistQueue } from './music'
+import { bestThumb, findAll, getCollection, getHome, getPlaylistQueue } from './music'
 import { getHistory } from './history'
 import { persisted } from './persisted'
+import { isYandexId } from './yandexTrack'
+import { isMixesUnavailableError } from './sourceMode'
 import type { Page, Track } from '../types'
 
 // «Моя волна» с десктопа (src/components/organisms/MyWaveView.tsx), только YouTube-часть:
@@ -40,10 +42,25 @@ const NUMBERED = /\sMix \d+$/
 // «My Supermix» в списке не показывается: он и есть станция My Wave
 const SUPERMIX = 'My Supermix'
 let supermixId: string | undefined
+let mixesChecked = false
 
 export async function getMixes(): Promise<Station[]> {
   const yt = await getYT()
-  const res = await yt.actions.execute('/browse', { browseId: 'FEmusic_mixed_for_you', client: 'YTMUSIC', parse: false })
+  if (!yt.session.logged_in) {
+    supermixId = undefined
+    return []
+  }
+  let res: any
+  try {
+    res = await yt.actions.execute('/browse', { browseId: 'FEmusic_mixed_for_you', client: 'YTMUSIC', parse: false })
+  } catch (e) {
+    if (isMixesUnavailableError(e)) {
+      supermixId = undefined
+      mixesChecked = true
+      return []
+    }
+    throw e
+  }
   const mixes = findAll(res.data, 'musicTwoRowItemRenderer')
     .map(r => ({
       id: r.navigationEndpoint?.browseEndpoint?.browseId ?? '',
@@ -56,19 +73,48 @@ export async function getMixes(): Promise<Station[]> {
     // номерные «Mix 1..N» в конец; sort стабилен, прочий порядок YouTube сохраняется
     .sort((a, b) => Number(NUMBERED.test(a.title)) - Number(NUMBERED.test(b.title)))
   supermixId = mixes.find(s => s.title === SUPERMIX)?.id
+  mixesChecked = true
   return mixes.filter(s => s.id !== supermixId)
+}
+
+const ytHistory = () => getHistory().map(e => e.track).filter(t => !isYandexId(t.videoId))
+
+/** Запасной старт волны YouTube без персональных миксов: локальная история или публичная главная YouTube Music */
+async function fallbackWaveTracks(): Promise<Page<Track>> {
+  const history = ytHistory()
+  if (history.length) return { items: shuffled(history) }
+  const home = await getHome().catch(() => ({ items: [] }))
+  const direct = home.items.flatMap(s => s.items.flatMap(i => (i.track ? [i.track] : [])))
+  if (direct.length) return { items: shuffled(direct) }
+  const playlist = home.items.flatMap(s => s.items).find(i => i.kind === 'playlist')
+  if (playlist) return (await getCollection(playlist.id, 'playlist')).tracks
+  return { items: [] }
 }
 
 /** Станция страницами: очередь дотягивает следующие сама, пока они есть, и только потом уходит в радио.
  *  Супермикс у YouTube бесконечный (страницы по 100), лайки листаются до конца, уже перемешанные сервером */
 async function stationPage(st: Station): Promise<Page<Track>> {
-  if (st.kind === 'wave') {
-    if (!supermixId) await getMixes()
-    if (supermixId) return (await getCollection(supermixId, 'playlist')).tracks
-  }
   if (st.kind === 'mix') return (await getCollection(st.id, 'playlist')).tracks
-  const liked = await getPlaylistQueue('VLLM', true)
-  return liked.items.length ? liked : { items: getHistory().map(e => e.track) }
+  const yt = await getYT()
+  if (st.kind === 'wave') {
+    if (yt.session.logged_in) {
+      if (!supermixId && !mixesChecked) await getMixes().catch(() => [])
+      if (supermixId) {
+        const page = await getCollection(supermixId, 'playlist').then(c => c.tracks).catch(() => null)
+        if (page?.items.length) return page
+      }
+      const liked = await getPlaylistQueue('VLLM', true).catch(() => ({ items: [] }))
+      if (liked.items.length) return liked
+    }
+    return fallbackWaveTracks()
+  }
+  if (yt.session.logged_in) {
+    const liked = await getPlaylistQueue('VLLM', true).catch(() => ({ items: [] }))
+    if (liked.items.length) return liked
+  }
+  const history = ytHistory()
+  if (history.length) return { items: shuffled(history) }
+  return yt.session.logged_in ? { items: [] } : fallbackWaveTracks()
 }
 
 // первая страница станции по умолчанию грузится заранее, чтобы волна заиграла сразу по тапу

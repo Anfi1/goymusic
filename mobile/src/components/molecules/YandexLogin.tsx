@@ -23,7 +23,12 @@ export function YandexLogin({ hint, onDone }: { hint?: string; onDone?: () => vo
     let cancelled = false
     const timer = setInterval(() => {
       pollYandexLogin(code).then(
-        ok => { if (ok && !cancelled) { setCode(null); onDone?.() } },
+        ok => {
+          if (!ok) return
+          if (!cancelled) setCode(null)
+          // Токен уже сохранен внутри pollYandexLogin и мог размонтировать LoginView до этого then: onDone вызываем все равно
+          onDone?.()
+        },
         e => { if (!cancelled) { setError(e?.message ?? String(e)); setCode(null) } },
       )
     }, code.interval)

@@ -8,6 +8,7 @@ import { applyTrackColors } from './utils/trackColors'
 import { getYT } from './api/yt'
 import { forgetAccount } from './api/music'
 import { useMode } from './api/source'
+import { resolveAutoMode, type AuthState } from './api/sourceMode'
 import { settings, updateSettings } from './api/settings'
 import { signOutYandex, yandexAccount } from './api/yandex'
 import { NavContext, type Nav } from './nav'
@@ -45,7 +46,7 @@ import { useVerticalDrag } from './hooks/gestures'
 import type { MediaItem, Track, View } from './types'
 import styles from './App.module.css'
 
-type Auth = 'loading' | 'in' | 'out' | 'guest'
+type Auth = AuthState
 const GUEST = 'gm-guest'
 /** вход только в Яндекс: приложение открывается сразу в его режиме */
 const enterYandex = () => updateSettings({ mode: 'yandex' })
@@ -198,6 +199,15 @@ export default function App() {
   const [accountOpen, setAccountOpen] = useState(false)
   const [yandexLoginOpen, setYandexLoginOpen] = useState(false)
   const hasYandex = yandexAccount.use(a => !!a.token)
+  const prevAuthRef = useRef<Auth>(auth)
+  const prevHasYandexRef = useRef(hasYandex)
+  const autoMode = resolveAutoMode({
+    auth,
+    prevAuth: prevAuthRef.current,
+    hasYandex,
+    prevHasYandex: prevHasYandexRef.current,
+    mode,
+  })
   const [toast, setToast] = useState<string | null>(null)
   const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
 
@@ -210,12 +220,23 @@ export default function App() {
       })
   }, [])
 
-  // токен пропал (выход или истёкшая сессия): режим и радио не могут оставаться на Яндексе
+  // Автопереключение источника: при потере токена Яндекса возвращаемся на YouTube и чистим радио,
+  // а при входе в Яндекс без Google сразу переходим в режим Яндекса (LoginView, шторка аккаунта, настройки)
   useEffect(() => {
-    if (hasYandex) return
-    const { mode, radioSources } = settings.get()
-    if (mode === 'yandex' || radioSources.includes('yandex')) updateSettings({ mode: 'youtube', radioSources: radioSources.filter(s => s !== 'yandex') })
-  }, [hasYandex])
+    prevAuthRef.current = auth
+    prevHasYandexRef.current = hasYandex
+    if (!hasYandex) {
+      const { mode: curMode, radioSources } = settings.get()
+      if (curMode === 'yandex' || radioSources.includes('yandex')) {
+        updateSettings({ mode: 'youtube', radioSources: radioSources.filter(s => s !== 'yandex') })
+      }
+      return
+    }
+    if (autoMode && autoMode !== mode) {
+      updateSettings({ mode: autoMode })
+      setYandexLoginOpen(false)
+    }
+  }, [auth, hasYandex, autoMode, mode])
 
   // последний трек аккаунта мог играть в другом приложении: сверяемся на старте и при каждом возврате в приложение.
   // Не visibilitychange: им патч media-session будит замороженную страницу на каждую кнопку шторки
@@ -301,6 +322,8 @@ export default function App() {
   if (auth === 'out' && !hasYandex) {
     return <LoginView onLogin={login} onGuest={() => { localStorage.setItem(GUEST, '1'); setAuth('guest') }} onYandex={enterYandex} />
   }
+  // Ждем переключения режима до монтирования вкладок, чтобы гостевой YouTube не успел дернуть свои запросы
+  if (autoMode && autoMode !== mode) return <div className={styles.app}><Spinner /></div>
 
   const loggedIn = auth === 'in'
   const openAccount = () => setAccountOpen(true)
