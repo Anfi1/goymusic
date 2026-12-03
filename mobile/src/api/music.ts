@@ -13,7 +13,6 @@ import {
   fetchChannelUploadsQueue,
   fetchYouTubeChannelProfile,
   isChannelId,
-  isCreatorChannelHeader,
   isUploadsPlaylistId,
   resolveChannelByName as resolveYtChannelByName,
   resolveUploaderChannelId,
@@ -362,21 +361,31 @@ function parseMusicArtist(id: string, res: any, yt: Awaited<ReturnType<typeof ge
   const sections: any[] = a.sections ?? []
   const top = sections.find(s => s.type === 'MusicShelf')
   const sub = h.subscription_button
+  const visualSub = raw?.musicVisualHeaderRenderer?.subscriptionButton?.subscribeButtonRenderer
   const songs = top?.endpoint?.payload?.browseId
   if (songs) artistSongLists.add(songs)
+  const heroThumb = bestThumb(h.thumbnail) || bestThumb(h.foreground_thumbnail)
   return {
     id,
     name: text(h.title),
     subtitle: rawText(findAll(raw, 'monthlyListenerCount')[0]),
     // баннер отдается уже обрезанным до 2.4:1, а без -p приходит исходник целиком (обычно около 2:1): кадрирует шапка страницы
-    thumbnail: bestThumb(h.thumbnail).replace(/=w\d+-h\d+(-p)?/, '=w1440-h1440'),
+    thumbnail: heroThumb.replace(/=w\d+-h\d+(-p)?/, '=w1440-h1440'),
     description: clean(text(h.description)) || undefined,
     views: rawText(findAll(res.data, 'musicDescriptionShelfRenderer')[0]?.subheader) || undefined,
-    subscription: sub?.channel_id && {
-      channelId: sub.channel_id,
-      subscribed: !!sub.subscribed,
-      count: rawText(findAll(raw, 'shortSubscriberCountText')[0]),
-    },
+    subscription: sub?.channel_id
+      ? {
+          channelId: sub.channel_id,
+          subscribed: !!sub.subscribed,
+          count: rawText(findAll(raw, 'shortSubscriberCountText')[0]),
+        }
+      : visualSub
+        ? {
+            channelId: isChannelId(visualSub.channelId) ? visualSub.channelId : id,
+            subscribed: !!visualSub.subscribed,
+            count: rawText(visualSub.shortSubscriberCountText) || rawText(visualSub.subscriberCountText),
+          }
+        : undefined,
     topSongs: items(top?.contents).map(i => ({ ...i, views: i.views ?? countOf(i.subtitle) })),
     songs,
     shuffle: h.play_button?.endpoint?.payload?.playlistId,
@@ -403,27 +412,9 @@ export async function getArtist(id: string): Promise<ArtistPage> {
     throw browseError
   }
 
+  // Сначала используем нативный ответ YT Music (сохраняет баннер и чистую полку Videos без Shorts);
+  // WEB-фолбэк нужен только если у обычного канала в YT Music нет ни одной полки/видео или парсер упал.
   const raw = res.data?.header
-  if (isChannelId(id) && isCreatorChannelHeader(raw)) {
-    let extraShelves: Shelf[] = []
-    let ytmFallback: ArtistPage | null = null
-    try {
-      const parsed = parseMusicArtist(id, res, yt)
-      extraShelves = parsed.shelves.filter(s => s.title.toLowerCase() !== 'videos')
-      if (parsed.name && (parsed.topSongs.length > 0 || parsed.shelves.length > 0)) {
-        ytmFallback = parsed
-      }
-    } catch {
-      // YTMusic.Artist не обязателен для пользовательского YouTube-канала
-    }
-    try {
-      return await fetchYouTubeChannelProfile(yt, id, raw.musicVisualHeaderRenderer, extraShelves)
-    } catch (err) {
-      if (ytmFallback) return ytmFallback
-      throw err
-    }
-  }
-
   try {
     const page = parseMusicArtist(id, res, yt)
     if (

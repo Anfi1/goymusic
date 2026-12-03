@@ -344,7 +344,7 @@ describe('WEB channel metadata and uploads parsing', () => {
     assert.equal(parsed.videosTabParams, 'EgZ2aWRlb3PyBgQKAjoA')
   })
 
-  it('skips nonexistent uploads when channel has only playlists tab and fetches when shorts/videos tab exists', async () => {
+  it('skips nonexistent uploads when channel has only playlists tab and fetches when videos tab exists', async () => {
     const tab = (suffix: string) => ({
       tabRenderer: { endpoint: { commandMetadata: { webCommandMetadata: { url: `/@skuchnamne/${suffix}` } } } },
     })
@@ -418,7 +418,7 @@ describe('WEB channel metadata and uploads parsing', () => {
     assert.equal(emptyProfile.topSongs.length, 0)
     assert.equal(emptyProfile.songs, undefined)
 
-    tabs.push(tab('shorts'))
+    tabs.push(tab('videos'))
     const filledProfile = await fetchYouTubeChannelProfile(yt, CID)
     assert.deepEqual(browseCalls, [CID, CID, VLPID])
     assert.equal(isChannelPage(filledProfile), true)
@@ -600,5 +600,75 @@ describe('WEB channel metadata and uploads parsing', () => {
     assert.equal(page.items[0].videoId, VID)
     assert.equal(page.items[0].title, 'From videos tab')
     assert.equal(page.items[0].duration, 105)
+  })
+
+  it('filters out Shorts from upload lists and ignores Shorts-only channel tabs', () => {
+    const shortsOnlyData = {
+      metadata: { channelMetadataRenderer: { externalId: CID, title: OWNER } },
+      contents: {
+        twoColumnBrowseResultsRenderer: {
+          tabs: [
+            { tabRenderer: { title: 'Home', endpoint: { commandMetadata: { webCommandMetadata: { url: '/@skuchnamne/featured' } } } } },
+            { tabRenderer: { title: 'Shorts', endpoint: { commandMetadata: { webCommandMetadata: { url: '/@skuchnamne/shorts' } } } } },
+          ],
+        },
+      },
+    }
+    const meta = parseWebChannelMetadata(shortsOnlyData, CID)
+    assert.equal(meta.hasUploads, false)
+
+    const mixedUploads = {
+      contents: {
+        twoColumnBrowseResultsRenderer: {
+          tabs: [
+            {
+              tabRenderer: {
+                content: {
+                  sectionListRenderer: {
+                    contents: [
+                      {
+                        itemSectionRenderer: {
+                          contents: [
+                            {
+                              playlistVideoListRenderer: {
+                                contents: [
+                                  {
+                                    playlistVideoRenderer: {
+                                      videoId: 'short111111',
+                                      title: { runs: [{ text: 'Some Short' }] },
+                                      thumbnailOverlays: [{ thumbnailOverlayTimeStatusRenderer: { style: 'SHORTS' } }],
+                                    },
+                                  },
+                                  {
+                                    playlistVideoRenderer: {
+                                      videoId: 'short222222',
+                                      title: { runs: [{ text: 'Reel Short' }] },
+                                      navigationEndpoint: { reelWatchEndpoint: { videoId: 'short222222' } },
+                                    },
+                                  },
+                                  {
+                                    playlistVideoRenderer: {
+                                      videoId: VID,
+                                      title: { runs: [{ text: 'Regular Video' }] },
+                                      lengthText: { simpleText: '2:10' },
+                                    },
+                                  },
+                                ],
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    }
+    const parsed = parseWebUploadsResponse(mixedUploads, VLPID, OWNER)
+    assert.deepEqual(parsed.tracks.map(t => t.videoId), [VID])
   })
 })

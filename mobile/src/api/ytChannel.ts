@@ -401,7 +401,7 @@ export function inspectChannelTabs(data: any): { hasUploads: boolean; videosTabP
       if (!videosTabParams && typeof tr.endpoint?.browseEndpoint?.params === 'string') {
         videosTabParams = tr.endpoint.browseEndpoint.params
       }
-    } else if (suffix === 'streams' || suffix === 'shorts' || title === 'shorts' || title === 'live') {
+    } else if (suffix === 'streams' || title === 'live') {
       hasUploads = true
     }
   }
@@ -485,7 +485,7 @@ export function parseWebChannelMetadata(
     channelId,
     name,
     description,
-    thumbnail: avatar || banner || '',
+    thumbnail: banner || avatar || '',
     subscribers,
     subscription,
     hasUploads,
@@ -493,11 +493,40 @@ export function parseWebChannelMetadata(
   }
 }
 
+/** Определяет Shorts в ответах WEB /browse, чтобы не смешивать их с обычными видео канала. */
+function isShortNode(node: any): boolean {
+  if (!node || typeof node !== 'object') return false
+  if (node.shortsLockupViewModel || node.reelItemRenderer) return true
+  const cmd =
+    node.rendererContext?.commandContext?.onTap?.innertubeCommand ??
+    node.navigationEndpoint
+  if (cmd?.reelWatchEndpoint) return true
+  const url = cmd?.commandMetadata?.webCommandMetadata?.url
+  if (typeof url === 'string' && url.startsWith('/shorts/')) return true
+  const overlays: any[] =
+    node.thumbnailOverlays ??
+    node.contentImage?.thumbnailViewModel?.overlays ??
+    []
+  for (const ov of overlays) {
+    const style =
+      ov?.thumbnailOverlayTimeStatusRenderer?.style ??
+      ov?.thumbnailOverlayBadgeViewModel?.thumbnailBadges?.[0]?.thumbnailBadgeViewModel?.badgeStyle
+    if (style === 'SHORTS') return true
+    for (const badge of ov?.thumbnailBottomOverlayViewModel?.badges ?? []) {
+      const text = rawText(badge?.thumbnailBadgeViewModel?.text).toUpperCase()
+      const icon = badge?.thumbnailBadgeViewModel?.icon?.sources?.[0]?.clientResource?.imageName
+      if (text === 'SHORTS' || icon === 'YOUTUBE_SHORTS_BRAND_24') return true
+    }
+  }
+  return false
+}
+
 function parseUploadRow(row: any, ownerName: string, channelId: string): Track | null {
-  if (!row || typeof row !== 'object') return null
+  if (!row || typeof row !== 'object' || isShortNode(row)) return null
 
   const lockup = row.lockupViewModel
   if (lockup?.contentType === 'LOCKUP_CONTENT_TYPE_VIDEO') {
+    if (isShortNode(lockup)) return null
     const videoId = lockup.contentId
     const hasWatch = Boolean(lockup.rendererContext?.commandContext?.onTap?.innertubeCommand?.watchEndpoint)
     if (!hasWatch || !isVideoId(videoId)) return null
@@ -529,7 +558,7 @@ function parseUploadRow(row: any, ownerName: string, channelId: string): Track |
 
   const pv = row.playlistVideoRenderer
   if (pv) {
-    if (pv.isPlayable === false) return null
+    if (pv.isPlayable === false || isShortNode(pv)) return null
     const videoId = pv.videoId
     const title = rawText(pv.title)
     if (!isVideoId(videoId) || !title) return null
@@ -548,6 +577,7 @@ function parseUploadRow(row: any, ownerName: string, channelId: string): Track |
 
   const vr = row.richItemRenderer?.content?.videoRenderer ?? row.videoRenderer ?? row.gridVideoRenderer
   if (vr) {
+    if (isShortNode(vr)) return null
     const videoId = vr.videoId
     const title = rawText(vr.title)
     if (!isVideoId(videoId) || !title) return null
@@ -693,28 +723,35 @@ export async function fetchChannelUploadsPage(
   })
 
   let parsed: ParsedUploadsPage | null = null
-  try {
-    const res = await yt.actions.execute('/browse', {
-      browseId: `VL${normPid}`,
-      client: 'WEB',
-      parse: false,
-    })
-    parsed = parseWebUploadsResponse(res?.data, normPid, opts.ownerName ?? '')
-  } catch (err) {
-    if (!opts.videosTabParams) throw err
+  // Предпочитаем вкладку Videos канала (там только обычные видео без Shorts);
+  // VLUU... используем только если вкладка Videos недоступна или пуста.
+  if (opts.videosTabParams) {
+    try {
+      const tabRes = await yt.actions.execute('/browse', {
+        browseId: channelId,
+        params: opts.videosTabParams,
+        client: 'WEB',
+        parse: false,
+      })
+      parsed = parseWebUploadsResponse(tabRes?.data, normPid, opts.ownerName ?? '')
+    } catch {
+      // переходим к запасному VLUU...
+    }
   }
 
-  // Запасной путь: если VLUU... пуст или недоступен, но есть вкладка Videos на WEB-канале
-  if ((!parsed || parsed.tracks.length === 0) && opts.videosTabParams) {
-    const tabRes = await yt.actions.execute('/browse', {
-      browseId: channelId,
-      params: opts.videosTabParams,
-      client: 'WEB',
-      parse: false,
-    })
-    const tabParsed = parseWebUploadsResponse(tabRes?.data, normPid, opts.ownerName ?? '')
-    if (tabParsed.tracks.length > 0 || !parsed) {
-      parsed = tabParsed
+  if (!parsed || parsed.tracks.length === 0) {
+    try {
+      const res = await yt.actions.execute('/browse', {
+        browseId: `VL${normPid}`,
+        client: 'WEB',
+        parse: false,
+      })
+      const playlistParsed = parseWebUploadsResponse(res?.data, normPid, opts.ownerName ?? '')
+      if (playlistParsed.tracks.length > 0 || !parsed) {
+        parsed = playlistParsed
+      }
+    } catch (err) {
+      if (!parsed) throw err
     }
   }
 
