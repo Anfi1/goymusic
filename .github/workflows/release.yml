@@ -9,6 +9,10 @@ on:
       - 'public/**'
       - 'api/**'
       - 'vercel.json'
+      - 'CLAUDE.md'
+      - 'AGENTS.md'
+      - '.agents/**'
+      - 'docs/**'
   workflow_dispatch:
 
 concurrency:
