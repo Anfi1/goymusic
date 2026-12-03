@@ -137,8 +137,25 @@ def track_to_dict(t, album_name=None, album_id=None, thumb_url=None, audio_playl
         like_target_id = t.get('likeTargetId')
         if isinstance(like_target_id, str):
             like_target_id = like_target_id.strip()
-            if like_target_id and like_target_id != vid:
-                result['likeTargetId'] = like_target_id
+        else:
+            like_target_id = ''
+
+        # В get_watch_playlist YouTube может отдавать OMV как primary, а лайкнутый ATV в counterpart:
+        # сохраняем связь через likeTargetId и переносим подтвержденный LIKE.
+        counterpart = t.get('counterpart')
+        if isinstance(counterpart, dict):
+            cp_vid = counterpart.get('videoId') or counterpart.get('id')
+            if isinstance(cp_vid, str):
+                cp_vid = cp_vid.strip()
+            else:
+                cp_vid = ''
+            if (not like_target_id or like_target_id == vid) and cp_vid and cp_vid != vid:
+                like_target_id = cp_vid
+            if result['likeStatus'] != 'LIKE' and counterpart.get('likeStatus') == 'LIKE':
+                result['likeStatus'] = 'LIKE'
+
+        if like_target_id and like_target_id != vid:
+            result['likeTargetId'] = like_target_id
         return result
     except Exception as e:
         print(f"Error in track_to_dict: {e}", file=sys.stderr)

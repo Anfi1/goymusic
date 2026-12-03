@@ -425,37 +425,47 @@ class PlayerStore {
     }
 
     private saveStateTimer: any = null;
-    private saveState() {
-        if (this.saveStateTimer) clearTimeout(this.saveStateTimer);
-        this.saveStateTimer = setTimeout(() => {
-            try {
-                localStorage.setItem('ytm-volume', this.volume.toString());
-                localStorage.setItem('ytm-shuffle', this.shuffle.toString());
-                localStorage.setItem('ytm-repeat', this.repeat);
-                localStorage.setItem('ytm-autoplay', this.autoplay.toString());
-                localStorage.setItem('ytm-radio-sources', JSON.stringify(this.radioSources));
-                localStorage.setItem('ytm-rpc-enabled', this.rpcEnabled.toString());
-                localStorage.setItem('ytm-normalization-enabled', this.normalizationEnabled.toString());
-                localStorage.setItem('ytm-queue-source', this.queueSourceId || '');
-                localStorage.setItem('ytm-queue-source-type', this.queueSourceType || '');
-                localStorage.setItem('ytm-recommendation-id', this.recommendationPlaylistId || '');
-                if (this.currentTrack) {
-                    localStorage.setItem('ytm-last-track', JSON.stringify(this.currentTrack));
-                }
-                
-                // Limit queue size saved to local storage to avoid quota limits and stringify UI locks
-                const queueToSave = this.queue.length > 500 ? this.queue.slice(0, 500) : this.queue;
-                localStorage.setItem('ytm-queue', JSON.stringify(queueToSave));
-                localStorage.setItem('ytm-queue-index', this.queueIndex.toString());
-                if (this.shuffle && this.originalQueue.length > 0) {
-                    const origToSave = this.originalQueue.length > 500 ? this.originalQueue.slice(0, 500) : this.originalQueue;
-                    localStorage.setItem('ytm-original-queue', JSON.stringify(origToSave));
-                } else {
-                    localStorage.removeItem('ytm-original-queue');
-                }
-            } catch (e) {
-                console.error('Failed to save player state:', e);
+    private persistState() {
+        try {
+            localStorage.setItem('ytm-volume', this.volume.toString());
+            localStorage.setItem('ytm-shuffle', this.shuffle.toString());
+            localStorage.setItem('ytm-repeat', this.repeat);
+            localStorage.setItem('ytm-autoplay', this.autoplay.toString());
+            localStorage.setItem('ytm-radio-sources', JSON.stringify(this.radioSources));
+            localStorage.setItem('ytm-rpc-enabled', this.rpcEnabled.toString());
+            localStorage.setItem('ytm-normalization-enabled', this.normalizationEnabled.toString());
+            localStorage.setItem('ytm-queue-source', this.queueSourceId || '');
+            localStorage.setItem('ytm-queue-source-type', this.queueSourceType || '');
+            localStorage.setItem('ytm-recommendation-id', this.recommendationPlaylistId || '');
+            if (this.currentTrack) {
+                localStorage.setItem('ytm-last-track', JSON.stringify(this.currentTrack));
             }
+            
+            // Limit queue size saved to local storage to avoid quota limits and stringify UI locks
+            const queueToSave = this.queue.length > 500 ? this.queue.slice(0, 500) : this.queue;
+            localStorage.setItem('ytm-queue', JSON.stringify(queueToSave));
+            localStorage.setItem('ytm-queue-index', this.queueIndex.toString());
+            if (this.shuffle && this.originalQueue.length > 0) {
+                const origToSave = this.originalQueue.length > 500 ? this.originalQueue.slice(0, 500) : this.originalQueue;
+                localStorage.setItem('ytm-original-queue', JSON.stringify(origToSave));
+            } else {
+                localStorage.removeItem('ytm-original-queue');
+            }
+        } catch (e) {
+            console.error('Failed to save player state:', e);
+        }
+    }
+
+    private saveState(immediate = false) {
+        if (this.saveStateTimer) clearTimeout(this.saveStateTimer);
+        if (immediate) {
+            this.saveStateTimer = null;
+            this.persistState();
+            return;
+        }
+        this.saveStateTimer = setTimeout(() => {
+            this.saveStateTimer = null;
+            this.persistState();
         }, 1000);
     }
 
@@ -661,27 +671,30 @@ class PlayerStore {
                     const { id, likeStatus } = e.detail;
                     let changed = false;
                     
-                    if (this.currentTrack?.id === id && this.currentTrack?.likeStatus !== likeStatus) {
+                    const matchesLikeId = (track: YTMTrack | null | undefined) =>
+                        !!track && (track.id === id || track.likeTargetId === id);
+
+                    if (matchesLikeId(this.currentTrack) && this.currentTrack?.likeStatus !== likeStatus) {
                         this.currentTrack!.likeStatus = likeStatus;
                         changed = true;
                     }
                     
                     for (const track of this.queue) {
-                        if (track.id === id && track.likeStatus !== likeStatus) {
+                        if (matchesLikeId(track) && track.likeStatus !== likeStatus) {
                             track.likeStatus = likeStatus;
                             changed = true;
                         }
                     }
                     
                     for (const track of this.recommendations) {
-                        if (track.id === id && track.likeStatus !== likeStatus) {
+                        if (matchesLikeId(track) && track.likeStatus !== likeStatus) {
                             track.likeStatus = likeStatus;
                             changed = true;
                         }
                     }
                     
                     if (changed) {
-                        this.saveState();
+                        this.saveState(true);
                         this.notify('state');
                     }
                 }
@@ -949,7 +962,7 @@ class PlayerStore {
                 // Preserve in-memory likeStatus, API data may be stale
                 this.queue = this.queue.map(t => {
                     const fresh = freshById.get(t.id);
-                    return fresh ? { ...fresh, likeStatus: t.likeStatus ?? fresh.likeStatus } : t;
+                    return fresh ? { ...fresh, likeStatus: t.likeStatus === 'LIKE' ? 'LIKE' : (fresh.likeStatus ?? t.likeStatus) } : t;
                 });
                 // queueIndex stays, it refers to position in the shuffled queue
             } else {
@@ -962,7 +975,7 @@ class PlayerStore {
                 for (const u of this.queue) if (!prevById.has(u.id)) prevById.set(u.id, u);
                 this.queue = availableTracks.map(t => {
                     const existing = prevById.get(t.id);
-                    return existing ? { ...t, likeStatus: existing.likeStatus ?? t.likeStatus } : t;
+                    return existing ? { ...t, likeStatus: existing.likeStatus === 'LIKE' ? 'LIKE' : (t.likeStatus ?? existing.likeStatus) } : t;
                 });
             }
             // Keep currentTrack reference in sync with queue object

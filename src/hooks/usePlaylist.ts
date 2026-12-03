@@ -8,7 +8,7 @@ import { likedStore, HydratedLikedEntry, HydratedScLikedEntry, LikedEntry, YT_IM
 import { likedPlaylistTracks } from './likedPlaylistTracks';
 import { likedManager } from '../api/likedManager';
 import { scLikedManager } from '../api/scLikedManager';
-import { hydrateTracksLikeStatus, useLikedLookup } from '../api/likedIndex';
+import { hydrateTracksLikeStatus, observeServerLikedTracks, useLikedLookup } from '../api/likedIndex';
 import { tracksStore } from '../api/tracks';
 import { LOCAL_PLAYLIST_ID, getAllOverrides, onOverrideChanged } from '../api/localOverrides';
 
@@ -214,6 +214,7 @@ export const usePlaylist = (type: PlaylistType, id?: string) => {
         }
         // Read one shelf and its matching continuation, not a prefetched range with the first shelf's cursor.
         const res = await getPlaylistTracks(id, /^(VL)?RD/.test(id) ? 200 : null, signal);
+        observeServerLikedTracks(res.tracks);
         const metadata: PlaylistMetadata = {
           id,
           title: (res as any).title || 'Playlist',
@@ -262,6 +263,7 @@ export const usePlaylist = (type: PlaylistType, id?: string) => {
           return { tracks: sc?.tracks || [], continuation: null, totalCount: sc?.tracks.length || 0, metadata };
         }
         const res = await getAlbum(id, signal);
+        observeServerLikedTracks(res?.tracks || []);
         const metadata: PlaylistMetadata = {
           id: res?.id || id,
           title: res?.title || 'Album',

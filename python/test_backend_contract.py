@@ -1430,6 +1430,35 @@ class StreamFastPathContract(unittest.TestCase):
             rejected = api._find_atv_twin('J15j6ghgEHg', {'title': 'Претендент на убийство', 'author': 'Aarne'}, 117)
         self.assertIsNone(rejected)
 
+    def test_track_to_dict_propagates_watch_counterpart_like_target_and_status(self):
+        from backend.formatting import track_to_dict
+
+        converted = track_to_dict({
+            'videoId': 'omv_lanterns',
+            'title': 'Lanterns',
+            'artists': [{'name': 'Artist'}],
+            'likeStatus': 'INDIFFERENT',
+            'counterpart': {
+                'videoId': 'atv_lanterns',
+                'likeStatus': 'LIKE',
+            },
+        })
+        self.assertIsNotNone(converted)
+        self.assertEqual(converted['id'], 'omv_lanterns')
+        self.assertEqual(converted['likeTargetId'], 'atv_lanterns')
+        self.assertEqual(converted['likeStatus'], 'LIKE')
+
+        # Если primary уже с явным likeTargetId, не перетираем его counterpart
+        preserved = track_to_dict({
+            'videoId': 'omv_1',
+            'title': 'Track',
+            'likeTargetId': 'explicit_target',
+            'likeStatus': None,
+            'counterpart': {'videoId': 'cp_2', 'likeStatus': 'INDIFFERENT'},
+        })
+        self.assertEqual(preserved['likeTargetId'], 'explicit_target')
+        self.assertIsNone(preserved['likeStatus'])
+
 
 if __name__ == '__main__':
     unittest.main()

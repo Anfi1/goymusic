@@ -6,6 +6,7 @@ import {
   hydrateTrackLikeStatus,
   hydrateTracksLikeStatus,
   likedIndex,
+  observeServerLikedTracks,
   reloadLikedIndex,
   resetLikedIndexForTests,
   resolveTrackLikeStatus,
@@ -543,6 +544,36 @@ describe('likedIndex likeTargetIds indexing and re-like precedence', () => {
     storeMocks.ytEntries = [{ trackId: 'Cq4', originalIndex: 0, syncedAt: 2, likeTargetIds: ['Cq4', 'SZm'] }];
     await reloadLikedIndex();
     expect(resolveTrackLikeStatus(makeTrack({ id: 'Cq4', likeStatus: undefined }), likedIndex.getSnapshot())).toBe('LIKE');
+    unsub();
+  });
+
+  it('seeds server-confirmed album likes into likedIndex and clears them on explicit unlike', async () => {
+    const unsub = likedIndex.subscribe(() => {});
+    await flushMicrotasks();
+
+    // Трек в очереди из localStorage без likeStatus и отсутствует в локальном yt_liked
+    const queueTrack = makeTrack({ id: 'lanterns-id', likeStatus: undefined });
+    expect(resolveTrackLikeStatus(queueTrack, likedIndex.getSnapshot())).toBeUndefined();
+
+    // Открытие альбома получило живой ответ YouTube с likeStatus: 'LIKE' и likeTargetId
+    observeServerLikedTracks([
+      makeTrack({ id: 'lanterns-id', likeTargetId: 'lanterns-atv', likeStatus: 'LIKE' }),
+      makeTrack({ id: 'unliked-id', likeStatus: 'INDIFFERENT' }),
+    ]);
+    await flushMicrotasks();
+
+    const afterObserve = likedIndex.getSnapshot();
+    expect(resolveTrackLikeStatus(queueTrack, afterObserve)).toBe('LIKE');
+    expect(resolveTrackLikeStatus(makeTrack({ id: 'lanterns-atv', likeStatus: undefined }), afterObserve)).toBe('LIKE');
+    expect(resolveTrackLikeStatus(makeTrack({ id: 'unliked-id', likeStatus: undefined }), afterObserve)).toBeUndefined();
+
+    // Явный unlike пользователем удаляет observed-запись и не дает повторному observe вернуть LIKE
+    fakeWindow.dispatchCustom('track-like-updated', { id: 'lanterns-id', status: 'success', likeStatus: 'INDIFFERENT' });
+    await flushMicrotasks();
+    observeServerLikedTracks([makeTrack({ id: 'lanterns-id', likeStatus: 'LIKE' })]);
+    await flushMicrotasks();
+
+    expect(resolveTrackLikeStatus(queueTrack, likedIndex.getSnapshot())).toBe('INDIFFERENT');
     unsub();
   });
 });

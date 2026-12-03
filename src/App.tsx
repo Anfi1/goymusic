@@ -22,6 +22,7 @@ import { ImageViewer } from './components/molecules/ImageViewer';
 
 import { ToastProvider } from './components/atoms/Toast';
 import { isLoggedIn, loadAuth, clearTokens } from './api/yt';
+import { likedManager } from './api/likedManager';
 import { player } from './api/player';
 import { parseDeepLink } from './api/trackLink';
 import { playSharedTrack } from './api/sharedPlayback';
@@ -399,6 +400,8 @@ function App() {
       const authed = await isLoggedIn();
       setIsAuthenticated(authed);
       setIsInitializing(false);
+      // Фоновая сверка зеркала YT-лайков на старте и при Ctrl+R (быстрый early-exit по fingerprint, если изменений нет).
+      if (authed) void likedManager.sync();
     } catch (e: any) {
       setInitError(`Initialization failed: ${e.message || e}`);
       setIsInitializing(false);
@@ -414,6 +417,7 @@ function App() {
         setIsAuthenticated(success);
         if (success) {
           refetchLibrary();
+          void likedManager.sync();
           navigate({ type: 'home' });
         }
       } else if (msg.event === 'auth_error') {
@@ -440,7 +444,10 @@ function App() {
   const handleRefresh = useCallback(() => {
     queryClient.invalidateQueries();
     refresh();
-    if (isAuthenticated) refetchLibrary();
+    if (isAuthenticated) {
+      refetchLibrary();
+      void likedManager.sync();
+    }
   }, [isAuthenticated, refetchLibrary, queryClient, refresh]);
 
   useEffect(() => {

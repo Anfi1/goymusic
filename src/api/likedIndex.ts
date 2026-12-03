@@ -130,6 +130,8 @@ let reloadAgain = false;
 
 let ytTrackIds = new Set<string>();
 let ytTargetIds = new Set<string>();
+// Лайки, подтвержденные живыми ответами YouTube (getAlbum, getPlaylistTracks), для треков вне локального зеркала.
+let observedYtIds = new Set<string>();
 let scTrackIds = new Set<string>();
 let syncedScTrackIds = new Set<string>();
 let scIds = new Set<string>();
@@ -150,6 +152,7 @@ let listenedWindow: (typeof window) | null = null;
 function buildSnapshot(): TrackLikeLookup {
   const likedTrackIds = new Set<string>();
   for (const id of ytTrackIds) likedTrackIds.add(id);
+  for (const id of observedYtIds) likedTrackIds.add(id);
   for (const id of scTrackIds) likedTrackIds.add(id);
   for (const id of yandexTrackIds) likedTrackIds.add(id);
 
@@ -340,6 +343,9 @@ function ensureStarted(): void {
       const detail = (e as CustomEvent).detail;
       if (!detail?.id || detail.status !== 'success') return;
       const nextStatus = detail.likeStatus as TrackLikeStatus;
+      if (nextStatus !== 'LIKE') {
+        observedYtIds.delete(detail.id);
+      }
       const prev = liveOverrides.get(detail.id);
       if (prev && prev.status === nextStatus) {
         prev.seq = ++seq;
@@ -358,6 +364,29 @@ function ensureStarted(): void {
   }
 
   void reloadLikedIndex();
+}
+
+export function observeServerLikedTracks(
+  tracks: readonly Pick<YTMTrack, 'id' | 'likeTargetId' | 'likeStatus' | 'source'>[],
+): void {
+  if (!tracks.length) return;
+  ensureStarted();
+  let changed = false;
+  for (const track of tracks) {
+    if (track.likeStatus !== 'LIKE') continue;
+    if (track.source && track.source !== 'youtube') continue;
+    const ids = [track.id, track.likeTargetId];
+    for (const id of ids) {
+      if (!id || observedYtIds.has(id)) continue;
+      const override = liveOverrides.get(id);
+      if (override && override.status !== 'LIKE') continue;
+      observedYtIds.add(id);
+      changed = true;
+    }
+  }
+  if (changed) {
+    scheduleFlush();
+  }
 }
 
 export const likedIndex = {
@@ -416,6 +445,7 @@ export function resetLikedIndexForTests(): void {
   listeners.clear();
   ytTrackIds = new Set();
   ytTargetIds = new Set();
+  observedYtIds = new Set();
   scTrackIds = new Set();
   syncedScTrackIds = new Set();
   scIds = new Set();
