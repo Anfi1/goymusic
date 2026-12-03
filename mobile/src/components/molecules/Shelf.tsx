@@ -42,9 +42,18 @@ function ItemTitle({ item, className }: { item: MediaItem; className: string }) 
 export function MediaCard(props: CardProps) {
   const { item } = props
   const round = item.kind === 'artist'
+  const { queue, index } = usePlayer()
+  const now = !!item.track && queue[index]?.videoId === item.track.videoId
+  const actions = useItemActions(props)
   return (
-    <div className={`${styles.card} ${round ? styles.center : ''}`} {...useItemActions(props)}>
-      <Cover src={item.thumbnail} round={round} className={styles.cover} />
+    // Повторный тап по играющему треку ставит паузу, как у плиток «Listen again» на главной
+    <div className={`${styles.card} ${round ? styles.center : ''}`} {...actions} onClick={now ? toggle : actions.onClick}>
+      <div className={`${styles.coverWrap} ${round ? styles.coverRound : ''}`}>
+        <Cover src={item.thumbnail} round={round} className={styles.cover} />
+        {now && <div className={styles.tileFill}><ProgressFill /></div>}
+        {now && <NowBars className={styles.tileBars} />}
+        {item.pinned && <span className={styles.pin} aria-label={t('Pinned')}><Pin size={12} fill="currentColor" /></span>}
+      </div>
       <ItemTitle item={item} className={styles.title} />
       {item.subtitle && <div className={styles.subtitle}>{item.subtitle}</div>}
     </div>

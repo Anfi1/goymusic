@@ -40,10 +40,31 @@ export const getPlaylistQueue = (id: string, shuffle: boolean): Promise<Page<Tra
 export const getPanelTrack = (videoId: string): Promise<Track | null> => (isYandexId(videoId) ? Promise.resolve(null) : yt.getPanelTrack(videoId))
 export const resolveAlbum = (track: Track): Promise<string | undefined> => (isYandexId(track.videoId) ? Promise.resolve(track.albumId) : yt.resolveAlbum(track))
 
+type LikeMutationListener = (videoId: string, liked: boolean) => void
+const likeMutationListeners = new Set<LikeMutationListener>()
+
+export function onLikeMutation(fn: LikeMutationListener): () => void {
+  likeMutationListeners.add(fn)
+  return () => { likeMutationListeners.delete(fn) }
+}
+
+export function emitLikeMutation(videoId: string, liked: boolean): void {
+  likeMutationListeners.forEach(fn => fn(videoId, liked))
+}
+
 export const isLiked = (videoId: string): boolean => byId(videoId, yt.isLiked, ya.isLiked)(videoId)
 export const setLikedLocal = (videoId: string, liked: boolean): void => byId(videoId, yt.setLikedLocal, ya.setLikedLocal)(videoId, liked)
-export const setLike = (target: string | { playlistId: string }, liked: boolean): Promise<void> =>
-  byId(typeof target === 'string' ? target : target.playlistId, yt.setLike, ya.setLike)(target, liked)
+export async function setLike(target: string | { playlistId: string }, liked: boolean): Promise<void> {
+  const id = typeof target === 'string' ? target : target.playlistId
+  const trackId = typeof target === 'string' ? target : null
+  if (trackId) emitLikeMutation(trackId, liked)
+  try {
+    await byId(id, yt.setLike, ya.setLike)(target, liked)
+  } catch (e) {
+    if (trackId) emitLikeMutation(trackId, !liked)
+    throw e
+  }
+}
 
 /** Оба источника сразу: id не пересекаются из-за префикса ym:, строки спрашивают одно множество */
 export const loadLiked = (): Promise<void> => Promise.all([yt.loadLiked(), ya.loadLiked()]).then(() => {})

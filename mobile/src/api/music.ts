@@ -6,6 +6,7 @@ import { persisted } from './persisted'
 import { t } from '../i18n'
 import { parsePlays, popularityOf } from '../utils/popular'
 import { normalize } from './matching'
+import { loadStoredLikedIds, mergeLikedPage, saveStoredLikedIds } from './likeSync'
 import type { ArtistPage, Collection, MediaItem, MediaKind, Page, Shelf, Track } from '../types'
 
 // --- мапперы узлов youtubei.js (MusicResponsiveListItem, MusicTwoRowItem, PlaylistPanelVideo)
@@ -414,32 +415,67 @@ export async function getPlaylistQueue(playlistId: string, shuffle: boolean): Pr
 
 // --- состояние лайка
 
-// Состояние всех строк: первая страница плейлиста лайков одним запросом плюс лайки, пришедшие в самих строках (toTrack).
-// Живёт до конца сессии, а после setLike меняется на месте: перечитывать плейлист после запроса смысла нет, сервер отдаст прежнее.
+// Состояние всех строк: кэш в localStorage + постраничная догрузка VLLM + лайки из ответов потоков/списков.
+// Живет до конца сессии, а после setLike меняется на месте.
 const LIKED_PLAYLIST = 'VLLM'
+const LIKED_STORAGE_KEY = 'gm_yt_liked_ids'
+const MAX_LIKED_PAGES = 50
+const safeStorage = () => (typeof localStorage !== 'undefined' ? localStorage : null)
 
-let likedIds = new Set<string>()
+let likedIds = loadStoredLikedIds(safeStorage(), LIKED_STORAGE_KEY)
 let likedLoaded = false
 let likedFetch: Promise<void> | null = null
+let likedRun = 0
+const localLikeMutations = new Map<string, boolean>()
 const likedListeners = new Set<() => void>()
 
 // снимок меняется ссылкой: useSyncExternalStore перерисовывает подписчиков только по новому объекту
-const publishLiked = (ids: Set<string>) => { likedIds = ids; likedListeners.forEach(l => l()) }
+const publishLiked = (ids: Set<string>, persist = false) => {
+  likedIds = ids
+  if (persist) saveStoredLikedIds(safeStorage(), LIKED_STORAGE_KEY, ids)
+  likedListeners.forEach(l => l())
+}
 const subscribeLiked = (l: () => void) => { likedListeners.add(l); return () => { likedListeners.delete(l) } }
 
-/** Плейлист лайков читаем один раз за сессию. Берётся только первая страница: лайков у большого
- *  аккаунта тысячи, а в строках всё равно показываются в основном свежие. Ошибка не должна стоить ленты */
-export const loadLiked = () => likedFetch ??= getYT().then(
-  yt => (yt.session.logged_in ? getCollection(LIKED_PLAYLIST, 'playlist') : null),
-).then(
-  c => {
-    if (!c) return
+/** Плейлист лайков читаем постранично в фоне: первая страница публикуется сразу, остальные догружаются следом. */
+export const loadLiked = () => likedFetch ??= (async () => {
+  const run = ++likedRun
+  try {
+    const yt = await getYT()
+    if (run !== likedRun) return
+    if (!yt.session.logged_in) {
+      likedLoaded = false
+      localLikeMutations.clear()
+      publishLiked(new Set(), true)
+      return
+    }
+    const c = await getCollection(LIKED_PLAYLIST, 'playlist')
+    if (run !== likedRun) return
     likedLoaded = true
-    // слияние, а не замена: лайк, поставленный пока шёл запрос, в ответе может не оказаться
-    publishLiked(new Set([...likedIds, ...c.tracks.items.map(t => t.videoId)]))
-  },
-  () => { likedFetch = null },
-)
+    const fetched = new Set<string>()
+    let page: Page<Track> | null = c.tracks
+    let pages = 0
+    let complete = false
+
+    while (page && pages < MAX_LIKED_PAGES) {
+      pages++
+      const pageIds = page.items.map(t => t.videoId).filter(Boolean)
+      for (const id of pageIds) fetched.add(id)
+      const hasNext = typeof page.next === 'function'
+      complete = !hasNext
+      publishLiked(mergeLikedPage(likedIds, pageIds, localLikeMutations, complete, fetched), true)
+      if (!hasNext) break
+      try {
+        page = await page.next!()
+      } catch {
+        break
+      }
+      if (run !== likedRun) return
+    }
+  } catch {
+    if (run === likedRun) likedFetch = null
+  }
+})()
 
 /** Лайкнутые videoId для строк и меню. Первый вызов читает плейлист лайков один раз за сессию,
  *  дальше множество пополняется на месте. Неизменяемый: правьте состояние только через setLike */
@@ -448,35 +484,41 @@ export function useLikedSet(): ReadonlySet<string> {
   return useSyncExternalStore(subscribeLiked, () => likedIds)
 }
 
-/** Лайкнут ли трек: до загрузки плейлиста лайков тоже false */
+/** Лайкнут ли трек: до загрузки плейлиста лайков опирается на кэш localStorage */
 export const isLiked = (videoId: string): boolean => likedIds.has(videoId)
 
 /** Забыть кэш и перечитать плейлист лайков: смена аккаунта, обновление экрана. Прежние id
  *  остаются видны до ответа, чтобы сердечки не мигали. Логин и выход перезагружают приложение целиком */
 export const invalidateLiked = (): void => { likedFetch = null; loadLiked() }
 
-/** Лайк для toTrack/toItem: пока плейлист не пришёл, состояние неизвестно, и «не лайкнуто» врать нельзя */
+/** Лайк для toTrack/toItem: пока плейлист не пришел, состояние неизвестно, и «не лайкнуто» врать нельзя */
 const likedIn = (videoId: string): boolean | undefined => (likedLoaded ? likedIds.has(videoId) : undefined)
 
 /** Поставить или снять лайк в множестве без запроса: сервер уже знает (например, дизлайк снял его сам) */
-export function setLikedLocal(videoId: string, liked: boolean): void {
+export function setLikedLocal(videoId: string, liked: boolean, userAction = false): void {
+  if (userAction) localLikeMutations.set(videoId, liked)
   if (likedIds.has(videoId) === liked) return
   const ids = new Set(likedIds)
   liked ? ids.add(videoId) : ids.delete(videoId)
-  publishLiked(ids)
+  publishLiked(ids, true)
 }
 
 /** Лайк песни или «Save to library» для альбома/плейлиста: один и тот же likeEndpoint */
 export async function setLike(target: string | { playlistId: string }, liked: boolean): Promise<void> {
-  const yt = await getYT()
-  // не yt.interact.like: youtubei.js 17 шлёт target строкой, сервер отвечает 400
-  await yt.actions.execute(liked ? '/like/like' : '/like/removelike', {
-    target: typeof target === 'string' ? { videoId: target } : target,
-    client: 'YTMUSIC',
-  })
-  // состояние строк меняем сразу же, без перечитывания плейлиста: иначе сердечки ждали бы
-  // следующего открытия экрана. Лайк, снятый плеером, сюда тоже попадает: тот же setLike
-  if (typeof target === 'string') setLikedLocal(target, liked)
+  const trackId = typeof target === 'string' ? target : null
+  const prevLiked = trackId ? likedIds.has(trackId) : false
+  if (trackId) setLikedLocal(trackId, liked, true)
+  try {
+    const yt = await getYT()
+    // не yt.interact.like: youtubei.js 17 шлет target строкой, сервер отвечает 400
+    await yt.actions.execute(liked ? '/like/like' : '/like/removelike', {
+      target: trackId ? { videoId: trackId } : target,
+      client: 'YTMUSIC',
+    })
+  } catch (e) {
+    if (trackId) setLikedLocal(trackId, prevLiked, true)
+    throw e
+  }
 }
 
 const pins = new EventTarget()

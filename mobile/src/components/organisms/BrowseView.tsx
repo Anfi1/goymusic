@@ -1,3 +1,4 @@
+import { useEffect, useReducer } from 'react'
 import { ChevronRight, Shuffle } from 'lucide-react'
 import { PageHeader } from '../molecules/PageHeader'
 import { MediaCard, Shelf } from '../molecules/Shelf'
@@ -7,6 +8,7 @@ import { StrictPlayIcon } from '../atoms/StrictPlayIcon'
 import { CollectionView } from './CollectionView'
 import { ArtistView } from './ArtistView'
 import { useLoad } from '../../hooks/useLoad'
+import { onPinChange } from '../../api/music'
 import { getBrowse, type Mood, type Section } from '../../api/source'
 import { playCollection } from '../../api/player'
 import { useNav } from '../../nav'
@@ -45,6 +47,21 @@ function Heading({ section }: { section: Section }) {
 
 /** Секции Explore и страниц-подборок: полки, сетки и кнопки настроений */
 export function Sections({ sections }: { sections: Section[] }) {
+  const [, bump] = useReducer((n: number) => n + 1, 0)
+  useEffect(() => onPinChange((id, pinned) => {
+    let changed = false
+    for (const s of sections) {
+      if (!s.wrap || s.moods) continue
+      for (const item of s.items) {
+        if (item.id === id) {
+          item.pinned = pinned || undefined
+          changed = true
+        }
+      }
+    }
+    if (changed) bump()
+  }), [sections])
+
   return <>{sections.map((s, i) => {
     if (!s.moods && !s.wrap) return <Shelf key={i} shelf={s} />
     return (

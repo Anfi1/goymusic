@@ -64,9 +64,20 @@
   background: var(--hover);
 }
 
-.cover {
-  width: 100%;
+.coverWrap {
+  position: relative;
   margin-bottom: 8px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.coverRound {
+  border-radius: 50%;
+}
+
+.cover {
+  display: block;
+  width: 100%;
   border-radius: var(--radius-sm);
 }
 
@@ -184,12 +195,14 @@
   pointer-events: none;
 }
 
-.tile .tileFill > div {
+.tile .tileFill > div,
+.coverWrap .tileFill > div {
   background: var(--accent);
 }
 
-/* играющая плитка: обложка притушена, крупный эквалайзер или play по центру, подпись поверх */
-.tile .tileBars {
+/* играющая плитка/карточка: обложка притушена, крупный эквалайзер или play по центру */
+.tile .tileBars,
+.coverWrap .tileBars {
   align-items: center;
   gap: 5px;
   padding-bottom: 0;
@@ -197,13 +210,15 @@
   background: rgba(0, 0, 0, 0.45);
 }
 
-.tile .tileBars > span {
+.tile .tileBars > span,
+.coverWrap .tileBars > span {
   width: 5px;
   height: 40px;
   border-radius: 2.5px;
 }
 
-.tile .tileBars > svg {
+.tile .tileBars > svg,
+.coverWrap .tileBars > svg {
   width: 40px;
   height: 40px;
   margin: 0;

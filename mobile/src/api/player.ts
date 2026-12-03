@@ -4,7 +4,8 @@ import { App as CapApp } from '@capacitor/app'
 import { getTracking, warmPoToken, type StreamInfo } from './yt'
 import type Hls from 'hls.js'
 import { dislike, getLastPlayed } from './music'
-import { getPlaylistQueue, getRadio, isLiked, loadLiked, searchIn, setLike, setLikedLocal } from './source'
+import { emitLikeMutation, getPlaylistQueue, getRadio, isLiked, loadLiked, onLikeMutation, searchIn, setLike, setLikedLocal } from './source'
+import { createStreamLikeTracker } from './likeSync'
 import { mixRadio, pickMatch } from './matching'
 import { listenTick, pauseListen } from './history'
 import { flushWatchtime, startWatchtime, tickWatchtime } from './watchtime'
@@ -171,11 +172,33 @@ export const streamQuality = () => effectiveQuality(settings.get().quality, conn
 
 // ключ id + качество: после выключения low закэшированная low-ссылка не должна вернуться
 const streams = new Map<string, Promise<StreamInfo>>()
+const likeTracker = createStreamLikeTracker()
+
+function patchCachedStreams(videoId: string, liked: boolean) {
+  const ids = new Set([videoId])
+  const overrideId = getOverride(videoId)?.videoId
+  if (overrideId) ids.add(overrideId)
+  for (const [key, promise] of streams) {
+    const keyId = key.slice(0, key.lastIndexOf(':'))
+    if (ids.has(keyId)) {
+      promise.then(s => likeTracker.patchResolvedStream(s, liked), () => {})
+    }
+  }
+}
+
+onLikeMutation((videoId, liked) => {
+  likeTracker.recordMutation(videoId, liked)
+  patchCachedStreams(videoId, liked)
+  if (current()?.videoId === videoId && state.liked !== liked) {
+    set({ liked })
+  }
+})
+
 async function resolve(t: Track, fresh = false): Promise<StreamInfo> {
   const local = localStream(t.videoId)
   if (local) return local
   if (!navigator.onLine) throw new Error(tr("You're offline, only downloaded tracks play"))
-  // с заменой источника звук и громкость берутся у замены, в очереди остаётся исходный трек
+  // с заменой источника звук и громкость берутся у замены, в очереди остается исходный трек
   const id = getOverride(t.videoId)?.videoId ?? t.videoId
   const quality = streamQuality()
   const key = `${id}:${quality}`
@@ -184,7 +207,21 @@ async function resolve(t: Track, fresh = false): Promise<StreamInfo> {
     const s = await cached.catch(() => null)
     if (s && s.expires > Date.now()) return s
   }
-  const p = streamOf(id, quality)
+  const startedVer = likeTracker.versionOf(t.videoId)
+  const p = streamOf(id, quality).then(s => {
+    const resolved = likeTracker.resolveIncomingLike(t.videoId, startedVer, s.liked)
+    if (resolved.stale) {
+      s.liked = resolved.liked
+    } else if (resolved.liked != null) {
+      // Обновляем множество лайков сразу при любом прогреве (adoptLastPlayed, prepareNext, старт)
+      setLikedLocal(t.videoId, resolved.liked)
+      if (current()?.videoId === t.videoId && state.liked !== resolved.liked) {
+        likeSeen = true
+        set({ liked: resolved.liked })
+      }
+    }
+    return s
+  })
   streams.set(key, p)
   p.catch(() => streams.delete(key))
   return p
@@ -281,19 +318,22 @@ async function load(index: number, autoplay = true, startAt = 0, fresh = false) 
   updateSession(t)
   // множество лайков Яндекса могло ещё не загрузиться (трек восстановлен после перезапуска)
   if (isYandexId(t.videoId)) loadLiked().then(() => { if (token === loadToken) set({ liked: isLiked(t.videoId) }) })
-  // ссылка резолвится, пока затухает прежний трек; resolve берёт это же качество синхронно
+  // ссылка резолвится, пока затухает прежний трек; resolve берет это же качество синхронно
+  const likeVer = likeTracker.versionOf(t.videoId)
   const quality = streamQuality()
   const stream = resolve(t, fresh)
   stream.catch(() => {})
   // звук не с YouTube (замена или скачанный): YouTube все равно учитывает исходный трек, учет грузится параллельно
   const tracking = navigator.onLine && !isYandexId(t.videoId) && (getOverride(t.videoId) || localStream(t.videoId)) ? getTracking(t.videoId).catch(() => null) : null
-  // статус лайка приходит со ссылкой, не ждём старта звука; у заготовленного следующего трека он есть сразу
+  // статус лайка приходит со ссылкой, не ждем старта звука; у заготовленного следующего трека он есть сразу
   Promise.resolve(tracking ?? stream).then(tr => {
-    if (!tr || tr.liked == null || token !== loadToken) return
+    if (!tr || token !== loadToken) return
+    const { liked } = likeTracker.resolveIncomingLike(t.videoId, likeVer, tr.liked)
+    if (liked == null) return
     likeSeen = true
-    set({ liked: tr.liked })
+    set({ liked })
     // строки списков берут сердечко из общего множества: без этого оно гаснет, когда трек перестал играть
-    setLikedLocal(t.videoId, tr.liked)
+    setLikedLocal(t.videoId, liked)
   }, () => {})
   await fadeOut()
   if (token !== loadToken) return
@@ -672,13 +712,16 @@ export function setShuffle(shuffle: boolean) {
 }
 export const cycleRepeat = () => set({ repeat: ({ off: 'all', all: 'one', one: 'off' } as const)[state.repeat] })
 
-/** Дизлайк: YouTube учтёт в рекомендациях, трек сразу пропускаем */
+/** Дизлайк: YouTube учтет в рекомендациях, трек сразу пропускаем */
 export function dislikeCurrent() {
   const t = current()
-  // у Яндекса дизлайка нет (вне объёма)
+  // у Яндекса дизлайка нет (вне объема)
   if (!t || isYandexId(t.videoId)) return
-  // сервер лайк снимает вместе с дизлайком, поэтому в множество строк пишем сами, без второго запроса
-  dislike(t.videoId).then(() => setLikedLocal(t.videoId, false)).catch(() => {})
+  // сервер лайк снимает вместе с дизлайком, поэтому в множество строк и кэш потоков пишем сами
+  dislike(t.videoId).then(() => {
+    setLikedLocal(t.videoId, false)
+    emitLikeMutation(t.videoId, false)
+  }).catch(() => {})
   next()
 }
 
@@ -687,7 +730,11 @@ export async function toggleLike() {
   if (!t || state.liked == null) return
   const liked = !state.liked
   set({ liked })
-  try { await setLike(t.videoId, liked) } catch { set({ liked: !liked }) }
+  try {
+    await setLike(t.videoId, liked)
+  } catch {
+    if (current()?.videoId === t.videoId) set({ liked: !liked })
+  }
 }
 
 // --- события аудио
@@ -944,6 +991,7 @@ connection?.addEventListener('change', () => {
 // Поток восстановленного трека и соединение с ним тоже заранее: первый тап «play» стартует сразу
 setTimeout(() => {
   warmPoToken()
+  if (navigator.onLine) loadLiked().catch(() => {})
   const t = current()
   if (t && navigator.onLine) resolve(t).then(warmConnection, () => {})
 }, 3000)
