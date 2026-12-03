@@ -1,6 +1,7 @@
 import { createContext, useContext } from 'react'
+import { resolveArtistChannelId, resolveChannelByName } from './api/music'
 import { playList, playTrack } from './api/player'
-import { search } from './api/source'
+import { isYandexId, mode, search } from './api/source'
 import { t } from './i18n'
 import type { MediaItem, Track, TrackArtist, View } from './types'
 
@@ -32,15 +33,35 @@ export function useOpenItem() {
   }
 }
 
-/** Артисты трека; у треков из старой сохранённой очереди есть только artistId */
-export const artistsOf = (t: Track): TrackArtist[] =>
-  t.artists?.length ? t.artists : t.artist ? [{ name: t.artist, id: t.artistId }] : []
+const artistTrackVideo = new WeakMap<TrackArtist, string>()
 
-/** Страница артиста; без ссылки ищем его по точному совпадению имени */
+/** Артисты трека; у треков из старой сохраненной очереди есть только artistId */
+export const artistsOf = (t: Track): TrackArtist[] => {
+  const raw = t.artists?.length ? t.artists : t.artist ? [{ name: t.artist, id: t.artistId }] : []
+  return raw.map(a => {
+    const entry: TrackArtist = { name: a.name, id: a.id }
+    if (t.videoId) artistTrackVideo.set(entry, t.videoId)
+    return entry
+  })
+}
+
+/** Страница артиста или YouTube-канала: без ссылки сначала резолвим по videoId, затем ищем по имени */
 export function useOpenArtist() {
   const nav = useNav()
-  return async (a: TrackArtist) => {
-    const id = a.id ?? (await search(a.name, 'artist').catch(() => [])).find(i => i.title.toLowerCase() === a.name.toLowerCase())?.id
+  return async (a: TrackArtist, videoId?: string) => {
+    const trackVideoId = videoId ?? artistTrackVideo.get(a)
+    let id = a.id
+    if (!id && trackVideoId && !isYandexId(trackVideoId)) {
+      id = (await resolveArtistChannelId(a.name, trackVideoId).catch(() => null)) ?? undefined
+    }
+    if (!id) {
+      id = (await search(a.name, 'artist').catch(() => [])).find(
+        i => i.title.toLowerCase() === a.name.toLowerCase(),
+      )?.id
+    }
+    if (!id && (!trackVideoId || !isYandexId(trackVideoId)) && (trackVideoId || mode() !== 'yandex')) {
+      id = (await resolveChannelByName(a.name).catch(() => null)) ?? undefined
+    }
     if (id) nav.push({ type: 'artist', id })
     else nav.toast(t('Could not find {name}', { name: a.name }))
   }
@@ -53,6 +74,6 @@ export function useGoToArtist() {
   return (t: Track) => {
     const list = artistsOf(t)
     if (list.length > 1) nav.openTrackMenu(t, { artists: true })
-    else if (list[0]) open(list[0])
+    else if (list[0]) open(list[0], t.videoId)
   }
 }

@@ -118,7 +118,7 @@ export function TrackMenu({ track, queueIndex, item, artists: pickArtist, fromPl
         <PlaylistPicker track={track} onDone={menu.onClose} />
       </> : sub === 'artists' ? <>
         {!pickArtist && back}
-        {artists.map(a => <MenuItem key={a.id ?? a.name} icon={<User />} label={a.name} onClick={act(() => openArtist(a))} />)}
+        {artists.map(a => <MenuItem key={a.id ?? a.name} icon={<User />} label={a.name} onClick={act(() => openArtist(a, track.videoId))} />)}
       </> : sub === 'sleep' ? <>
         {back}
         {SLEEP_MINUTES.map(m => (
@@ -164,7 +164,7 @@ export function TrackMenu({ track, queueIndex, item, artists: pickArtist, fromPl
               onClick={act(() => { downloadTrack(track).catch(e => nav.toast(t('Download failed: {error}', { error: e instanceof Error ? e.message : String(e) }))) })}
             />}
         {artists.length > 0 && (
-          <MenuItem icon={<User />} label={t('Go to artist')} onClick={artists.length > 1 ? () => setSub('artists') : act(() => openArtist(artists[0]))} />
+          <MenuItem icon={<User />} label={t('Go to artist')} onClick={artists.length > 1 ? () => setSub('artists') : act(() => openArtist(artists[0], track.videoId))} />
         )}
         {/* строка остаётся и когда альбома не нашлось: пропав после загрузки, она дёргала бы меню */}
         {(albumId || needsPanel) && (

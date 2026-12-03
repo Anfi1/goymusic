@@ -1,15 +1,17 @@
 import { useMemo } from 'react'
 import * as yt from './music'
 import * as ya from './yandexMusic'
+import { getYouTubeRichSuggestions, searchYouTubeRich } from './searchRich'
 import { settings, type RadioSource } from './settings'
 import { isYandexId } from './yandexTrack'
-import type { ArtistPage, BrowseRef, Collection, MediaItem, Page, Shelf, Track } from '../types'
+import type { ArtistPage, BrowseRef, Collection, MediaItem, Page, SearchFilter, SearchResponse, SearchSuggestionItem, Shelf, Track } from '../types'
 
 // Экраны берут данные отсюда, а не из music.ts. Списки (главная, поиск, библиотека, обзор) выбираются режимом приложения,
 // сущности (альбом, артист, лайк трека) префиксом их id: трек Яндекса в очереди работает и в режиме YouTube.
 
 export { isYandexId }
 export type { Mood, SearchType, Section } from './music'
+export type { SearchFilter } from '../types'
 
 export const mode = () => settings.get().mode
 export const useMode = () => settings.use(s => s.mode)
@@ -24,7 +26,9 @@ const byId = <T,>(id: string, youtube: T, yandex: T): T => (isYandexId(id) ? yan
 
 export const getHome = (): Promise<Page<Shelf>> => byMode(yt.getHome, ya.getHome)()
 export const search = (query: string, type: yt.SearchType): Promise<MediaItem[]> => byMode(yt.search, ya.search)(query, type)
+export const searchRich = (query: string, type: SearchFilter): Promise<SearchResponse> => byMode(searchYouTubeRich, ya.searchRich)(query, type)
 export const getSuggestions = (query: string): Promise<string[]> => byMode(yt.getSuggestions, ya.getSuggestions)(query)
+export const getRichSuggestions = (query: string): Promise<SearchSuggestionItem[]> => byMode(getYouTubeRichSuggestions, ya.getRichSuggestions)(query)
 export const getLibrary = (): Promise<Page<MediaItem>> => byMode(yt.getLibrary, ya.getLibrary)()
 /** Поиск треков в заданном источнике, независимо от режима (смешанное радио) */
 export const searchIn = (source: RadioSource, query: string): Promise<MediaItem[]> => (source === 'yandex' ? ya : yt).search(query, 'song')

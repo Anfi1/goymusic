@@ -2,6 +2,7 @@
   align-self: stretch;
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
   margin: 0 calc(-1 * var(--space-lg));
   padding: 16px var(--space-lg) 24px;
   mask-image: linear-gradient(transparent, #000 16px, #000 calc(100% - 24px), transparent);

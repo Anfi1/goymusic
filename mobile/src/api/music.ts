@@ -2,11 +2,22 @@ import { useEffect, useSyncExternalStore } from 'react'
 import { CapacitorHttp } from '@capacitor/core'
 import { YTMusic, YTNodes } from 'youtubei.js'
 import { getYT } from './yt'
+import { nativeFetch } from './http'
 import { persisted } from './persisted'
 import { t } from '../i18n'
 import { parsePlays, popularityOf } from '../utils/popular'
 import { normalize } from './matching'
 import { loadStoredLikedIds, mergeLikedPage, saveStoredLikedIds } from './likeSync'
+import {
+  fetchChannelUploadsCollection,
+  fetchChannelUploadsQueue,
+  fetchYouTubeChannelProfile,
+  isChannelId,
+  isCreatorChannelHeader,
+  isUploadsPlaylistId,
+  resolveChannelByName as resolveYtChannelByName,
+  resolveUploaderChannelId,
+} from './ytChannel'
 import type { ArtistPage, Collection, MediaItem, MediaKind, Page, Shelf, Track } from '../types'
 
 // --- мапперы узлов youtubei.js (MusicResponsiveListItem, MusicTwoRowItem, PlaylistPanelVideo)
@@ -79,12 +90,25 @@ const seconds = (s: string) => (/^\d+(:\d{2}){1,2}$/.test(s) ? s.split(':').redu
 // у альбомов, плейлистов и подкастов в id лежит browseId, а не videoId: у остальных item_type это видео
 const VIDEO_KINDS = ['song', 'video', 'non_music_track']
 
+const artistChannelId = (a: any): string | undefined => {
+  if (typeof a?.channel_id === 'string' && a.channel_id) return a.channel_id
+  const browseId = a?.endpoint?.payload?.browseId ?? (typeof a?.id === 'string' ? a.id : undefined)
+  return isChannelId(browseId) ? browseId : undefined
+}
+
 export function toTrack(x: any, fallback: Partial<Track> = {}): Track | null {
   if (!x) return null
   const videoId = x.video_id ?? (VIDEO_KINDS.includes(kindOf(x)) ? x.id : undefined)
     ?? x.overlay?.content?.endpoint?.payload?.videoId ?? x.endpoint?.payload?.videoId
   if (!videoId) return null
   const artists: any[] = x.artists?.length ? x.artists : x.authors ?? []
+  const authorObj = x.author && typeof x.author === 'object' ? x.author : null
+  const authorName = clean(authorObj ? text(authorObj.name) : typeof x.author === 'string' ? x.author : '')
+  const artistList = artists.length
+    ? artists.map(a => ({ name: text(a.name), id: artistChannelId(a) }))
+    : authorName
+      ? [{ name: authorName, id: artistChannelId(authorObj) }]
+      : fallback.artists
   const subtitle = text(x.subtitle) || flex(x, 1)
   const { pin, pinned } = pinOf(x.menu)
   const liked = likedOf(x.menu)
@@ -93,14 +117,14 @@ export function toTrack(x: any, fallback: Partial<Track> = {}): Track | null {
   return {
     videoId,
     title: text(x.title) || flex(x, 0),
-    artist: clean(artists.map(a => a.name).join(', ')) || clean(x.author?.name ?? (typeof x.author === 'string' ? x.author : ''))
+    artist: clean(artists.map(a => a.name).join(', ')) || authorName
       || clean(subtitle.split(' • ').find(p => !/^(Song|Video|Single|EP)$/.test(p))) || fallback.artist || '',
-    artistId: artists[0]?.channel_id ?? fallback.artistId,
-    artists: artists.length ? artists.map(a => ({ name: text(a.name), id: a.channel_id })) : fallback.artists,
+    artistId: artistList?.[0]?.id ?? fallback.artistId,
+    artists: artistList,
     album: x.album?.name ?? fallback.album,
     albumId: x.album?.id ?? fallback.albumId,
     thumbnail: bestThumb(x.thumbnail ?? x.thumbnails) || fallback.thumbnail || '',
-    // youtubei.js берёт за длительность первое число подзаголовка (артист «8452», альбом «1984»): верим только виду m:ss
+    // youtubei.js берет за длительность первое число подзаголовка (артист «8452», альбом «1984»): верим только виду m:ss
     duration: seconds(x.duration?.text ?? '')
       || seconds(x.flex_columns?.[1]?.title?.runs?.map((r: any) => r.text).find((t: string) => seconds(t)) ?? '')
       || seconds(text(x.fixed_columns?.[0]?.title)),
@@ -266,6 +290,9 @@ export async function getLibrary(): Promise<Page<MediaItem>> {
 
 export async function getCollection(id: string, kind: 'album' | 'playlist'): Promise<Collection> {
   const yt = await getYT()
+  if (kind === 'playlist' && isUploadsPlaylistId(id)) {
+    return fetchChannelUploadsCollection(yt, id)
+  }
   if (kind === 'album') {
     // сырой ответ ради того, что youtubei.js теряет: «серые» строки (трек недоступен в регионе)
     const res = await yt.actions.execute('/browse', { browseId: id, client: 'YTMUSIC', parse: false })
@@ -328,10 +355,7 @@ function headerActions(h: any): Pick<Collection, 'library' | 'pinned' | 'pin'> {
 
 const LIBRARY = 'Your Likes'
 
-export async function getArtist(id: string): Promise<ArtistPage> {
-  const yt = await getYT()
-  // сырой ответ нужен ради того, что youtubei.js теряет: месячная аудитория, число подписчиков, просмотры из About
-  const res = await yt.actions.execute('/browse', { browseId: id, client: 'YTMUSIC', parse: false })
+function parseMusicArtist(id: string, res: any, yt: Awaited<ReturnType<typeof getYT>>): ArtistPage {
   const a: any = new YTMusic.Artist(res, yt.actions)
   const h = a.header ?? {}
   const raw = res.data.header
@@ -344,7 +368,7 @@ export async function getArtist(id: string): Promise<ArtistPage> {
     id,
     name: text(h.title),
     subtitle: rawText(findAll(raw, 'monthlyListenerCount')[0]),
-    // баннер отдаётся уже обрезанным до 2.4:1, а без -p приходит исходник целиком (обычно около 2:1): кадрирует шапка страницы
+    // баннер отдается уже обрезанным до 2.4:1, а без -p приходит исходник целиком (обычно около 2:1): кадрирует шапка страницы
     thumbnail: bestThumb(h.thumbnail).replace(/=w\d+-h\d+(-p)?/, '=w1440-h1440'),
     description: clean(text(h.description)) || undefined,
     views: rawText(findAll(res.data, 'musicDescriptionShelfRenderer')[0]?.subheader) || undefined,
@@ -360,6 +384,61 @@ export async function getArtist(id: string): Promise<ArtistPage> {
     shelves: sections.filter(s => s !== top).map(toShelf).filter((s): s is Shelf => !!s)
       // «From your library» на странице артиста: его песни из библиотеки пользователя (лайкнутые и добавленные)
       .map(s => (s.title === 'From your library' ? { ...s, title: LIBRARY, more: s.more && { ...s.more, title: LIBRARY } } : s)),
+  }
+}
+
+export async function getArtist(id: string): Promise<ArtistPage> {
+  const yt = await getYT()
+  // сырой ответ нужен ради того, что youtubei.js теряет: месячная аудитория, число подписчиков, просмотры из About
+  let res: any = null
+  let browseError: unknown = null
+  try {
+    res = await yt.actions.execute('/browse', { browseId: id, client: 'YTMUSIC', parse: false })
+  } catch (e) {
+    browseError = e
+  }
+
+  if (!res) {
+    if (isChannelId(id)) return fetchYouTubeChannelProfile(yt, id)
+    throw browseError
+  }
+
+  const raw = res.data?.header
+  if (isChannelId(id) && isCreatorChannelHeader(raw)) {
+    let extraShelves: Shelf[] = []
+    let ytmFallback: ArtistPage | null = null
+    try {
+      const parsed = parseMusicArtist(id, res, yt)
+      extraShelves = parsed.shelves.filter(s => s.title.toLowerCase() !== 'videos')
+      if (parsed.name && (parsed.topSongs.length > 0 || parsed.shelves.length > 0)) {
+        ytmFallback = parsed
+      }
+    } catch {
+      // YTMusic.Artist не обязателен для пользовательского YouTube-канала
+    }
+    try {
+      return await fetchYouTubeChannelProfile(yt, id, raw.musicVisualHeaderRenderer, extraShelves)
+    } catch (err) {
+      if (ytmFallback) return ytmFallback
+      throw err
+    }
+  }
+
+  try {
+    const page = parseMusicArtist(id, res, yt)
+    if (
+      isChannelId(id) &&
+      !raw?.musicImmersiveHeaderRenderer &&
+      (!page.name || (!page.topSongs.length && !page.shelves.length))
+    ) {
+      return await fetchYouTubeChannelProfile(yt, id, raw?.musicVisualHeaderRenderer).catch(() => page)
+    }
+    return page
+  } catch (err) {
+    if (isChannelId(id) && !raw?.musicImmersiveHeaderRenderer) {
+      return fetchYouTubeChannelProfile(yt, id, raw?.musicVisualHeaderRenderer)
+    }
+    throw err
   }
 }
 
@@ -398,12 +477,31 @@ export async function getPanelTrack(videoId: string): Promise<Track | null> {
 export const resolveAlbum = async (track: Track): Promise<string | undefined> =>
   track.albumId ?? (await getPanelTrack(track.videoId))?.albumId
 
+/** Определяет channelId (UC...) автора/загрузчика трека по videoId. */
+export async function resolveArtistChannelId(artistName: string, videoId: string): Promise<string | null> {
+  const yt = await getYT()
+  return resolveUploaderChannelId(artistName, videoId, {
+    yt,
+    getPanelTrack,
+    fetchFn: nativeFetch,
+  })
+}
+
+/** Ищет обычный YouTube-канал по точному имени или @handle. */
+export async function resolveChannelByName(name: string): Promise<string | null> {
+  const yt = await getYT()
+  return resolveYtChannelByName(name, yt, nativeFetch)
+}
+
 // кнопка Shuffle плейлиста в YT Music: тот же /next, но порядок перемешивает сервер
 const SHUFFLE_PARAMS = 'wAEB8gECKAE='
 
 /** Очередь плейлиста от YouTube страницами по ~50: весь список (4к лайков) не нужно тянуть, чтобы начать играть */
 export async function getPlaylistQueue(playlistId: string, shuffle: boolean): Promise<Page<Track>> {
   const yt = await getYT()
+  if (isUploadsPlaylistId(playlistId)) {
+    return fetchChannelUploadsQueue(yt, playlistId, shuffle)
+  }
   const body = { isAudioOnly: true, enablePersistentPlaylistPanel: true, client: 'YTMUSIC', parse: true } as const
   const wrap = (p: any): Page<Track> => ({
     items: tracks(p?.contents),

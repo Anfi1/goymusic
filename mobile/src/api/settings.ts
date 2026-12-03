@@ -1,7 +1,8 @@
-import { persisted } from './persisted'
-import type { QualitySetting } from './quality'
+import { persisted } from './persisted.ts'
+import type { QualitySetting } from './quality.ts'
 
 export type RadioSource = 'youtube' | 'yandex'
+export type ShareLinksMode = 'goymusic' | 'source'
 
 export interface Settings {
   /** SoundCloud в поиске замены источника; уже выбранные SC-замены играют и без него */
@@ -21,8 +22,21 @@ export interface Settings {
   mode: 'youtube' | 'yandex'
   /** откуда радио продолжает очередь; пусто: из источника затравки (последнего трека) */
   radioSources: RadioSource[]
+  /** формат ссылок в «Поделиться»: goymusic.vercel.app по умолчанию или исходный сервис */
+  shareLinks: ShareLinksMode
 }
 
-export const settings = persisted<Settings>('gm-settings', { lang: 'en', soundcloud: true, crossfade: false, normalize: true, scToken: '', scUser: '', quality: 'auto', mode: 'youtube', radioSources: [] })
+export const settings = persisted<Settings>('gm-settings', {
+  lang: 'en',
+  soundcloud: true,
+  crossfade: false,
+  normalize: true,
+  scToken: '',
+  scUser: '',
+  quality: 'auto',
+  mode: 'youtube',
+  radioSources: [],
+  shareLinks: 'goymusic',
+})
 
 export const updateSettings = (patch: Partial<Settings>) => settings.set({ ...settings.get(), ...patch })

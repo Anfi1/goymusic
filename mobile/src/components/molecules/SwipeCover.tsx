@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import { Cover } from '../atoms/Cover'
 import { current, jump, next, usePlayer } from '../../api/player'
 import { useHorizontalSwipe } from '../../hooks/gestures'
@@ -117,10 +117,15 @@ export function SwipeCover({ className = '', coverClassName = '', onClick }: Pro
   // соседей не видно (за краем экрана), и lazy-картинка в них сама не грузится до показа: тянем в кэш заранее
   useEffect(() => { preload(before); preload(after) }, [before?.thumbnail, after?.thumbnail])
 
+  const setRootRef = useCallback((el: HTMLDivElement | null) => {
+    root.current = el
+    return swipe.ref(el)
+  }, [swipe.ref])
+
   if (!cur) return null
   const slides = [before, cur, after]
   return (
-    <div ref={el => { root.current = el; return swipe.ref(el) }} className={`${styles.root} ${className}`} onClick={() => { if (!swipe.dragged()) onClick?.() }} {...swipe.handlers}>
+    <div ref={setRootRef} className={`${styles.root} ${className}`} onClick={() => { if (!swipe.dragged()) onClick?.() }} {...swipe.handlers}>
       <div className={styles.clip}>
         <div ref={strip} className={styles.strip}>
           {slides.map((t, i) => t && (

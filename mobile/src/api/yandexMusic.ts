@@ -5,9 +5,10 @@ import { albumItem, names, pagesOf, playlistCover, playlistId, shelf, trackIds, 
 import { isLiked, mergeLiked, resetLiked, setLikedLocal, useLikedIds } from './yandexLikes'
 import { settings } from './settings'
 import { shuffled } from './wave'
+import { parseYandexSearch, parseYandexSuggestions } from './searchRich'
 import { t } from '../i18n'
 import type { Mood, SearchType, Section } from './music'
-import type { ArtistPage, BrowseRef, Collection, MediaItem, Page, Shelf, Track } from '../types'
+import type { ArtistPage, BrowseRef, Collection, MediaItem, Page, SearchFilter, SearchResponse, SearchSuggestionItem, Shelf, Track } from '../types'
 
 // Те же формы, что у music.ts, но из api.music.yandex.net. Источник сущности определяется по префиксу id (source.ts):
 // трек и альбом 'ym:<id>', артист 'ym:<id>', плейлист 'ym:<uid>:<kind>'
@@ -126,6 +127,21 @@ export async function search(query: string, type: SearchType): Promise<MediaItem
 
 export async function getSuggestions(query: string): Promise<string[]> {
   return (await yandexApi(`/search/suggest?part=${encodeURIComponent(query)}`)).suggestions ?? []
+}
+
+const formatTracksCount = (n: number) => t('{n} tracks', { n })
+
+export async function searchRich(query: string, type: SearchFilter): Promise<SearchResponse> {
+  if (type === 'video') return { items: [] }
+  const kind = type === 'all' ? 'all' : SEARCH_KINDS[type]
+  if (!kind) return { items: [] }
+  const r = await yandexApi(`/search?text=${encodeURIComponent(query)}&nocorrect=false&type=${kind}&page=0`)
+  return parseYandexSearch(r, type, query, formatTracksCount)
+}
+
+export async function getRichSuggestions(query: string): Promise<SearchSuggestionItem[]> {
+  const r = await yandexApi(`/search/suggest?part=${encodeURIComponent(query)}`)
+  return parseYandexSuggestions(r, formatTracksCount)
 }
 
 export async function getLibrary(): Promise<Page<MediaItem>> {

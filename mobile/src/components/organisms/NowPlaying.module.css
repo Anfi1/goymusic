@@ -37,7 +37,7 @@
   min-height: 0;
   overflow-y: auto;
   scroll-snap-type: y mandatory;
-  overscroll-behavior: contain;
+  overscroll-behavior: none;
   scrollbar-width: none;
 }
 
@@ -206,9 +206,6 @@
   align-items: center;
   gap: 4px;
   padding: 6px 8px;
-  /* жест сворачивания нельзя отдавать снап-прокрутке .scroller: без pan-x вертикаль уезжает в scroll-snap
-     и тот же палец, вернувшись вниз, открывает очередь вместо закрытия. Работает и на .mini, и на ручке очереди */
-  touch-action: pan-x;
 }
 
 .topSpacer {
@@ -320,12 +317,6 @@
   align-items: center;
   justify-content: center;
   padding: 8px var(--space-lg);
-}
-
-/* pan-x только с обложкой: в текстах и комментариях вертикаль листает .panel, и touch-action предка
-   глушил бы его, даже если .panel объявит pan-y */
-.main.dragPane {
-  touch-action: pan-x;
 }
 
 .coverWrap {

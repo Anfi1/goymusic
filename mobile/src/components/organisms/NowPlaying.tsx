@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ChevronDown, ChevronRight, ChevronUp, CircleCheck, Download, Loader2, MessageSquare, MicVocal, MoreVertical,
   Plus, Radio, Repeat, Repeat1, Replace, Share2, Shuffle, SkipBack, SkipForward,
@@ -26,7 +26,7 @@ import { getPanelTrack, getRadio, isYandexId, resolveAlbum } from '../../api/sou
 import { downloadTrack, useDownloadState } from '../../api/offline'
 import { linkFor, share } from '../../utils/share'
 import type { Track } from '../../types'
-import { useVerticalDrag } from '../../hooks/gestures'
+import { shouldArmPlayerCloseDrag, useVerticalDrag } from '../../hooks/gestures'
 import { artistsOf, useGoToArtist, useNav } from '../../nav'
 import { t } from '../../i18n'
 import styles from './NowPlaying.module.css'
@@ -562,13 +562,13 @@ export function NowPlaying({ open, onClose, backRef }: Props) {
 
   // свайп вниз сворачивает плеер в мини-плеер, палец ведет морф за собой
   const armed = useRef(false)
-  const hasScroll = useRef(false)
   const endDrag = (close: boolean) => {
-    if (!armed.current) {
+    const wasArmed = armed.current
+    armed.current = false
+    if (!wasArmed || morph.from === null) {
       morph.from = null
       return
     }
-    armed.current = false
     if (close) {
       resetQueueScroll()
       animateMorph(1)
@@ -584,26 +584,47 @@ export function NowPlaying({ open, onClose, backRef }: Props) {
       if (dy > 0 && (progress.current > 0 || (scroller.current?.scrollTop ?? 0) > 0)) resetQueueScroll()
       if (dy > 0 || morph.from !== null) dragMorph(Math.max(0, dy))
     },
-    // жест кончается только закрытием или возвратом, прокрутка к очереди от него не стартует (pan-x на зонах жеста).
-    // Рывок вверх перед отпусканием читается как «передумал»: возврат, даже если палец успел уйти далеко вниз
+    // рывок вверх перед отпусканием читается как «передумал»: возврат, даже если палец успел уйти далеко вниз
     onEnd: (dy, v) => endDrag(v > 0.5 || (dy > 120 && v > -0.3)),
     onCancel: () => endDrag(false),
-    // в текстах и комментариях сдвиг вверх отдает жест прокрутке; на обложке микродрожание вверх не блокирует закрытие
+    // движение вверх отдает жест нативной прокрутке (очередь, тексты, комментарии) и разоружает закрытие
     owns: dy => {
-      if (hasScroll.current) armed.current &&= dy > 0
-      return armed.current && dy > 0
+      armed.current &&= dy > 0
+      return armed.current
     },
   })
-  // тексты и комментарии прокручиваются сами: закрывает только жест, начатый у самого их верха и не поверх открытой очереди
+  const { ref: dragRef, ...dragHandlers } = drag
+  const setPageRef = useCallback((el: HTMLElement | null) => {
+    page.current = el
+    morph.page = el
+    return dragRef?.(el)
+  }, [dragRef])
+  // свайп вниз работает по всему экрану плеера, кроме слайдера перемотки, порталов шторок, открытой очереди
+  // и прокрученных ниже верха панелей текстов/комментариев
   const closeDrag = {
-    ...drag,
-    onTouchStart(e: React.TouchEvent) {
+    ...dragHandlers,
+    onTouchStart(e: React.TouchEvent<HTMLElement>) {
       if (e.touches.length <= 1) {
-        const sc = e.currentTarget.querySelector('[data-scroll]')
-        hasScroll.current = !!sc
-        armed.current = !inQueueRef.current && (sc?.scrollTop ?? 0) < 1
+        const target = e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement ?? null
+        const insideContainer = !!target && e.currentTarget.contains(target)
+        if (!insideContainer) {
+          armed.current = false
+          return
+        }
+        const sc = target.closest<HTMLElement>('[data-scroll]')
+        const scrollEl = sc && e.currentTarget.contains(sc) ? sc : null
+        const blockedTarget = !!target.closest('input, textarea, select, [role="slider"]')
+        armed.current = shouldArmPlayerCloseDrag({
+          open: openRef.current,
+          closing: morph.target === 1,
+          inQueue: inQueueRef.current,
+          scrollerScrollTop: scroller.current?.scrollTop ?? 0,
+          insideContainer,
+          blockedTarget,
+          innerScrollTop: scrollEl?.scrollTop ?? 0,
+        })
       }
-      drag.onTouchStart(e)
+      dragHandlers.onTouchStart(e)
     },
   }
 
@@ -630,10 +651,10 @@ export function NowPlaying({ open, onClose, backRef }: Props) {
 
       <div ref={scroller} className={styles.scroller} onScroll={onScroll}>
         <div className={styles.snapTop} />
-        <section ref={el => { page.current = el; morph.page = el }} className={`${styles.page} ${styles.playerPage}`}>
+        <section ref={setPageRef} className={`${styles.page} ${styles.playerPage}`} {...closeDrag}>
           <QueueBar track={track} onOpen={() => scrollTo(0)} />
 
-          <div className={`${styles.top} ${styles.fade}`} {...closeDrag}>
+          <div className={`${styles.top} ${styles.fade}`}>
             <button className={styles.icon} aria-label={t('Close')} onClick={onClose}><ChevronDown size={26} /></button>
             <span className={styles.topSpacer} />
             <button className={`${styles.icon} ${styles.toggle} ${view === 'lyrics' ? styles.panelOn : ''}`} aria-label={t('Lyrics')} aria-pressed={view === 'lyrics'} onClick={() => togglePanel('lyrics')}>
@@ -648,9 +669,8 @@ export function NowPlaying({ open, onClose, backRef }: Props) {
           </div>
 
           <div
-            className={`${styles.main} ${view === 'cover' ? `${styles.morph} ${styles.dragPane}` : styles.fade}`}
+            className={`${styles.main} ${view === 'cover' ? styles.morph : styles.fade}`}
             data-morph={view === 'cover' ? 'cover' : undefined}
-            {...closeDrag}
           >
             {view === 'cover' && (
               <SwipeCover className={`${styles.coverWrap} ${loading ? styles.coverLoading : ''} ${playing || loading ? '' : styles.coverPaused}`} coverClassName={styles.bigCover} />

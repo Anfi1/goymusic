@@ -124,3 +124,48 @@ export type View =
   | { type: 'overrides' }
   | { type: 'spotify-import' }
   | { type: 'settings' }
+
+export type SearchFilter = 'all' | 'song' | 'video' | 'album' | 'artist' | 'playlist'
+
+/** Карточка лучшего результата вверху поиска (YouTube MusicCardShelf / Yandex best) */
+export interface SearchTopResult {
+  item: MediaItem
+  /** Тип сущности для бейджа (Song, Artist, Album, Single, EP, Playlist, Video) */
+  label?: string
+  /** Дополнительные метаданные без средних точек */
+  meta?: string
+  /** Плейлист для быстрого запуска воспроизведения или перемешивания */
+  playPlaylistId?: string
+  /** Плейлист радио (например, RDEM... у артиста) */
+  radioPlaylistId?: string
+  /** Связанные элементы из карточки YouTube MusicCardShelf */
+  related?: MediaItem[]
+}
+
+/** Секция выдачи во вкладке All (Songs, Artists, Albums, Playlists, Videos) */
+export interface SearchSection {
+  title: string
+  filter?: Exclude<SearchFilter, 'all'>
+  items: MediaItem[]
+}
+
+/** Результат расширенного поиска: лучший результат, исправление опечатки, секции и плоский список */
+export interface SearchResponse {
+  top?: SearchTopResult
+  correction?: string
+  items: MediaItem[]
+  sections?: SearchSection[]
+}
+
+/** Элемент подсказок поиска: текстовый запрос или сущность с обложкой */
+export type SearchSuggestionItem =
+  | {
+      kind: 'query'
+      text: string
+      fromHistory?: boolean
+    }
+  | {
+      kind: 'entity'
+      item: MediaItem
+      label?: string
+    }

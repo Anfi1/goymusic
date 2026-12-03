@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Check, ChevronRight, Eye, Headphones, Plus, Radio, Shuffle } from 'lucide-react'
+import { Check, ChevronRight, Eye, Headphones, Plus, Radio, Shuffle, Users } from 'lucide-react'
 import { PageHeader } from '../molecules/PageHeader'
 import { TrackRow } from '../molecules/ListRow'
 import { Shelf } from '../molecules/Shelf'
@@ -7,6 +7,7 @@ import { ErrorState, Spinner } from '../atoms/Status'
 import { StrictPlayIcon } from '../atoms/StrictPlayIcon'
 import { useLoad } from '../../hooks/useLoad'
 import { setSubscribed } from '../../api/music'
+import { isChannelPage } from '../../api/ytChannel'
 import { getArtist, getArtistRadio, getPlaylistQueue } from '../../api/source'
 import { playCollection, playList, setShuffle } from '../../api/player'
 import { useNav } from '../../nav'
@@ -57,6 +58,7 @@ export function ArtistView({ id }: { id: string }) {
   const nav = useNav()
   const artist = useLoad(`artist:${id}`, () => getArtist(id))
   const a = artist.data
+  const channel = isChannelPage(a)
   const hero = useRef<HTMLDivElement>(null)
   const solid = useScrolledPast(hero, !!a)
   const [expanded, setExpanded] = useState(false)
@@ -90,7 +92,7 @@ export function ArtistView({ id }: { id: string }) {
         <div className={styles.info}>
           {(a.subtitle || a.views) && (
             <div className={styles.stats}>
-              {a.subtitle && <span><Headphones size={15} /> {a.subtitle}</span>}
+              {a.subtitle && <span>{channel ? <Users size={15} /> : <Headphones size={15} />} {a.subtitle}</span>}
               {a.views && <span><Eye size={15} /> {shortViews(a.views)}</span>}
             </div>
           )}
@@ -116,10 +118,16 @@ export function ArtistView({ id }: { id: string }) {
           <section className={shelf.shelf}>
             <h2 className={shelf.heading}>
               {songs
-                ? <button className={shelf.headingLink} onClick={() => nav.push({ type: 'collection', id: songs, kind: 'playlist' })}>{t('Top songs')}<ChevronRight size={22} /></button>
-                : t('Top songs')}
+                ? <button className={shelf.headingLink} onClick={() => nav.push({ type: 'collection', id: songs, kind: 'playlist' })}>{channel ? t('Videos') : t('Top songs')}<ChevronRight size={22} /></button>
+                : channel ? t('Videos') : t('Top songs')}
             </h2>
             {a.topSongs.map((item, i) => <TrackRow key={item.id} track={item.track!} item={item} onClick={() => playTop(i)} />)}
+          </section>
+        )}
+        {channel && top.length === 0 && (
+          <section className={shelf.shelf}>
+            <h2 className={shelf.heading}>{t('Videos')}</h2>
+            <p className={styles.empty}>{t('Nothing here yet')}</p>
           </section>
         )}
         {a.shelves.map((s, i) => <Shelf key={i} shelf={s} />)}

@@ -153,3 +153,9 @@
 .expanded {
   -webkit-line-clamp: unset;
 }
+
+.empty {
+  padding: var(--space-xs) var(--space-md) var(--space-lg);
+  font-size: 14px;
+  color: var(--text-sub);
+}

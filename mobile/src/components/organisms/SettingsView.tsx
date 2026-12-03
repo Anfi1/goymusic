@@ -232,6 +232,15 @@ export function SettingsView() {
           onChange={normalize => updateSettings({ normalize })}
         />
       </div>
+      <h2 className={styles.section}>{t('Share')}</h2>
+      <div className={styles.group}>
+        <SwitchRow
+          title={t('GoyMusic share links')}
+          subtitle={t('Share tracks and albums via goymusic.vercel.app instead of YouTube Music or Yandex Music')}
+          on={s.shareLinks === 'goymusic'}
+          onChange={on => updateSettings({ shareLinks: on ? 'goymusic' : 'source' })}
+        />
+      </div>
       <h2 className={styles.section}>Yandex Music</h2>
       <div className={styles.group}><YandexAccount /></div>
       <h2 className={styles.section}>SoundCloud</h2>

@@ -1,9 +1,8 @@
 import { useCallback, useRef } from 'react'
-import { coverColors } from '../utils/trackColors'
 
 interface Sample { y: number; t: number }
 
-interface DragState {
+export interface VerticalDragState {
   id: number
   x: number
   y: number
@@ -14,32 +13,67 @@ interface DragState {
   owned: boolean
 }
 
-function findTouch<T extends { identifier: number }>(list: ArrayLike<T>, id: number): T | undefined {
+export function findTouch<T extends { identifier: number }>(list: ArrayLike<T>, id: number): T | undefined {
   for (let i = 0; i < list.length; i++) {
     if (list[i].identifier === id) return list[i]
   }
   return undefined
 }
 
+export interface PlayerCloseDragInput {
+  open: boolean
+  closing: boolean
+  inQueue: boolean
+  scrollerScrollTop: number
+  insideContainer: boolean
+  blockedTarget: boolean
+  innerScrollTop: number
+}
+
+/** Определяет, может ли касание в экране плеера запустить свайп вниз для сворачивания */
+export function shouldArmPlayerCloseDrag({
+  open,
+  closing,
+  inQueue,
+  scrollerScrollTop,
+  insideContainer,
+  blockedTarget,
+  innerScrollTop,
+}: PlayerCloseDragInput): boolean {
+  return (
+    open &&
+    !closing &&
+    !inQueue &&
+    insideContainer &&
+    !blockedTarget &&
+    scrollerScrollTop < 1 &&
+    innerScrollTop < 1
+  )
+}
+
 const VELOCITY_WINDOW = 100 // мс
 
 interface DragHandlers {
-  /** dy от точки касания, пока палец ведёт вертикально */
+  /** dy от точки касания, пока палец ведет вертикально */
   onMove?: (dy: number) => void
   /** dy: итоговое смещение, velocity: px/мс в момент отпускания (минус = вверх). Скорость мгновенная:
-   *  резкий рывок назад в конце жеста виден по знаку, даже если за весь жест палец ушёл далеко вниз */
+   *  резкий рывок назад в конце жеста виден по знаку, даже если за весь жест палец ушел далеко вниз */
   onEnd?: (dy: number, velocity: number) => void
-  /** жест перехватила система (шторка, навигация): touchend не придёт, потребителю надо сбросить своё состояние */
+  /** жест перехватила система (шторка, навигация): touchend не придет, потребителю надо сбросить свое состояние */
   onCancel?: () => void
   /** Жест целиком наш (шторка, плеер), а не прокрутка: спрашивается один раз, при первом вертикальном сдвиге (dy его знак).
    *  true гасит touchmove у браузера до конца касания. Без этого Chrome считает жест прокруткой и на отпускании запускает
    *  fling, даже где прокручивать нечего, а следующий тап лишь останавливает его, без click: первый тап после смахивания
-   *  плеера терялся. Хук тогда отдаёт ref, его надо повесить на элемент жеста */
+   *  плеера терялся. Хук тогда отдает ref, его надо повесить на элемент жеста */
   owns?: (dy: number) => boolean
 }
 
-/** Первый сдвиг дальше 8 px решает, вертикальный ли жест и чей он. Зовётся и нативным touchmove (он раньше React), и React */
-function decide(st: DragState, p: { clientX: number; clientY: number }, owns?: (dy: number) => boolean) {
+/** Первый сдвиг дальше 8 px решает, вертикальный ли жест и чей он. Зовется и нативным touchmove (он раньше React), и React */
+export function decideVertical(
+  st: Pick<VerticalDragState, 'x' | 'y' | 'active' | 'owned'>,
+  p: { clientX: number; clientY: number },
+  owns?: (dy: number) => boolean,
+) {
   const dx = p.clientX - st.x
   const dy = p.clientY - st.y
   if (st.active === null && Math.hypot(dx, dy) > 8) {
@@ -51,19 +85,19 @@ function decide(st: DragState, p: { clientX: number; clientY: number }, owns?: (
 
 /** Вертикальный свайп: включается, только если жест явно вертикальный, горизонтальный скролл не ломает */
 export function useVerticalDrag({ onMove, onEnd, onCancel, owns }: DragHandlers) {
-  const s = useRef<DragState | null>(null)
+  const s = useRef<VerticalDragState | null>(null)
   const ownsRef = useRef(owns)
   ownsRef.current = owns
   // React слушает touchmove пассивно, отменить прокрутку можно только своим слушателем. Он должен стоять до касания:
-  // добавленный в touchstart Chrome уже не ждёт, touchmove приходят неотменяемыми
+  // добавленный в touchstart Chrome уже не ждет, touchmove приходят неотменяемыми
   const ref = useCallback((el: HTMLElement | null) => {
     if (!el) return
     const block = (e: TouchEvent) => {
       const st = s.current
       if (!st || !e.cancelable) return
-      const p = findTouch(e.touches, st.id) ?? e.touches[0]
+      const p = findTouch(e.touches, st.id)
       if (!p) return
-      decide(st, p, ownsRef.current)
+      decideVertical(st, p, ownsRef.current)
       if (st.owned) e.preventDefault()
     }
     el.addEventListener('touchmove', block, { passive: false })
@@ -83,7 +117,7 @@ export function useVerticalDrag({ onMove, onEnd, onCancel, owns }: DragHandlers)
       if (!st) return
       const p = findTouch(e.touches, st.id)
       if (!p) return
-      const dy = decide(st, p, owns)
+      const dy = decideVertical(st, p, owns)
       if (!st.active) return
       st.samples.push({ y: p.clientY, t: e.timeStamp })
       while (st.samples.length > 2 && e.timeStamp - st.samples[0].t > VELOCITY_WINDOW) st.samples.shift()
@@ -113,7 +147,9 @@ export function useVerticalDrag({ onMove, onEnd, onCancel, owns }: DragHandlers)
 }
 
 /** Заранее читает цвет обложки (utils/trackColors кэширует): меню откроется уже подкрашенным */
-export const warmCover = (cover?: string) => { if (cover) coverColors(cover) }
+export const warmCover = (cover?: string) => {
+  if (cover) void import('../utils/trackColors.ts').then(m => m.coverColors(cover))
+}
 
 /** Долгий тап: Chrome на Android сам шлёт contextmenu, остаётся перехватить и дать отклик вибрацией */
 export function longPress(handler: () => void, cover?: string) {
@@ -138,10 +174,13 @@ interface SwipeHandlers {
   onCancel?: () => void
 }
 
-interface SwipeState { id: number; x: number; y: number; samples: { x: number; t: number }[]; h: boolean | null }
+export interface HorizontalSwipeState { id: number; x: number; y: number; samples: { x: number; t: number }[]; h: boolean | null }
 
-/** Первый сдвиг дальше 8 px решает, горизонтальный ли жест. Зовётся и нативным touchmove (он раньше React), и React */
-function lockHorizontal(st: SwipeState, p: { clientX: number; clientY: number }) {
+/** Первый сдвиг дальше 8 px решает, горизонтальный ли жест. Зовется и нативным touchmove (он раньше React), и React */
+export function lockHorizontal(
+  st: Pick<HorizontalSwipeState, 'x' | 'y' | 'h'>,
+  p: { clientX: number; clientY: number },
+) {
   const dx = p.clientX - st.x
   if (st.h === null && Math.hypot(dx, p.clientY - st.y) > 8) st.h = Math.abs(dx) > Math.abs(p.clientY - st.y)
   return dx
@@ -152,14 +191,14 @@ function lockHorizontal(st: SwipeState, p: { clientX: number; clientY: number })
  *  ref вешается на элемент жеста: горизонтальный жест гасит touchmove у браузера, как owns в useVerticalDrag,
  *  иначе бросок оставляет fling и следующий тап (play, строка) теряется */
 export function useHorizontalSwipe({ onMove, onEnd, onCancel }: SwipeHandlers) {
-  const s = useRef<SwipeState | null>(null)
+  const s = useRef<HorizontalSwipeState | null>(null)
   const moved = useRef(false)
   const ref = useCallback((el: HTMLElement | null) => {
     if (!el) return
     const block = (e: TouchEvent) => {
       const st = s.current
       if (!st || !e.cancelable) return
-      const p = findTouch(e.touches, st.id) ?? e.touches[0]
+      const p = findTouch(e.touches, st.id)
       if (!p) return
       lockHorizontal(st, p)
       if (st.h) e.preventDefault()
