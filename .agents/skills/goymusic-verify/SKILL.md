@@ -26,10 +26,16 @@ if ($LASTEXITCODE -eq 0) { npm run build }
 ```powershell
 $py = if (Test-Path .\python\bin\python.exe) { (Resolve-Path .\python\bin\python.exe).Path } else { "d:\CSharpProjects\goymusic\python\bin\python.exe" }
 Push-Location python
-& $py -m unittest test_backend_contract test_liked_songs test_home_sections test_youtube_channel -v
+# Embedded python313._pth игнорирует CWD в git worktree, поэтому запускаем через discover -s . -t .
+$rc = 0
+foreach ($pat in @("test_backend_contract.py", "test_liked_songs.py", "test_home_sections.py", "test_youtube_channel.py")) {
+  & $py -m unittest discover -s . -t . -p $pat -v
+  if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE; break }
+}
 Pop-Location
-if ($LASTEXITCODE -eq 0) {
+if ($rc -eq 0) {
   & $py .github\workflows\check-backend.py $py .\python\api.py
+  Remove-Item -LiteralPath .\botguard_server.js, .\ejs_server.js -ErrorAction SilentlyContinue
 }
 ```
 

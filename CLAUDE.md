@@ -86,6 +86,7 @@ React (src/) ──window.bridge.pyCall──▶ preload ──ipc 'py:call'─�
 
 - **localStorage** (`ytm-*`): громкость, shuffle/repeat, autoplay, очередь+индекс, last-track, EQ, флаги истории/RPC/нормализации — см. `src/api/player.ts`.
 - **IndexedDB**: кэш стримов (`cache.ts`), история (`history.ts`).
+- **Синхронизация YT-лайков на ПК (`App.tsx`, `likedIndex.ts`, `formatting.py`, `player.ts`)**: `likedManager.sync()` запускается фоном при старте/`Ctrl+R`/F5 (с быстрым early-exit по fingerprint за 1 запрос); `python/backend/formatting.py` (`track_to_dict`) переносит `counterpart.videoId` в `likeTargetId` и `counterpart.likeStatus == 'LIKE'` в `likeStatus`; живые ответы `getAlbum`/`getPlaylistTracks` подмешивают подтвержденные `'LIKE'` в `likedIndex` через `observeServerLikedTracks()` (не перебивая явный unlike); `player.ts` сбрасывает `localStorage` немедленно при `track-like-updated` и матчит `likeTargetId`.
 - **Файл**: `{userData}/window-config.json` (границы окна, путь к songs) — `electron/main.ts`.
 - **Auth**: `browser.json` (куки Google) + ytmusicapi oauth.
 
