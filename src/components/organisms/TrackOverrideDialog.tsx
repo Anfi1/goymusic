@@ -46,6 +46,7 @@ interface SearchResult {
 
 interface PreviewInfo {
   streamUrl: string;
+  isHls?: boolean;
   title: string;
   artist: string;
   duration: number | null;
@@ -203,16 +204,22 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
     setStatusText('Fetching stream URL...');
     setDialogState('searching');
     try {
-      const res = await (window as any).bridge.pyCall('get_preview_url', { url: urlInput.trim() });
+      const targetUrl = urlInput.trim();
+      const scToken = targetUrl.includes('soundcloud.com') ? (localStorage.getItem('sc-oauth-token') || '') : '';
+      const res = await (window as any).bridge.pyCall('get_preview_url', {
+        url: targetUrl,
+        token: scToken || undefined,
+      });
       if (res.status !== 'ok') throw new Error(res.message);
-      const sourceType = detectSourceType(urlInput.trim());
+      const sourceType = detectSourceType(targetUrl);
       setPreviewInfo({
         streamUrl: res.streamUrl,
+        isHls: Boolean(res.isHls),
         title: res.title,
         artist: res.artist,
         duration: res.duration,
         thumbUrl: res.thumbUrl,
-        sourceUrl: urlInput.trim(),
+        sourceUrl: targetUrl,
         sourceType,
       });
       setDialogState('previewing');
@@ -229,12 +236,17 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
     setDialogState('searching');
     try {
       console.log('[override] get_preview_url for:', result.url);
-      const res = await (window as any).bridge.pyCall('get_preview_url', { url: result.url });
+      const scToken = result.url.includes('soundcloud.com') ? (localStorage.getItem('sc-oauth-token') || '') : '';
+      const res = await (window as any).bridge.pyCall('get_preview_url', {
+        url: result.url,
+        token: scToken || undefined,
+      });
       console.log('[override] get_preview_url result:', res);
       if (res.status !== 'ok') throw new Error(res.message);
       const sourceType = detectSourceType(result.url);
       setPreviewInfo({
         streamUrl: res.streamUrl,
+        isHls: Boolean(res.isHls),
         title: res.title || result.title,
         artist: res.artist || result.artist,
         duration: res.duration || result.duration,
@@ -474,6 +486,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
                       </div>
                       <MiniPreviewPlayer
                         streamUrl={previewInfo.streamUrl}
+                        isHls={previewInfo.isHls}
                         onClose={() => { setPreviewInfo(null); setSelectedResult(null); setDialogState('results'); }}
                       />
                     </>
@@ -505,6 +518,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
                       </div>
                       <MiniPreviewPlayer
                         streamUrl={previewInfo.streamUrl}
+                        isHls={previewInfo.isHls}
                         onClose={() => { setPreviewInfo(null); setDialogState('idle'); }}
                       />
                     </>

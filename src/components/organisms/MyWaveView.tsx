@@ -309,21 +309,39 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
 
   // Курируемые станции: SoundCloud (жанры) + YouTube супермиксы + Yandex (дашборд радио).
   useEffect(() => {
-    if (stationsCache) return;
-    Promise.all([
-      getScWaveStations().catch(() => []),
-      getMixedForYou().catch(() => []),
-      getYandexWaveStations().catch(() => []),
-    ]).then(([sc, yt, yandex]) => {
-      const scSt: WaveStation[] = sc.map(s => ({ id: s.id, title: s.title, thumbUrl: s.thumbUrl, kind: 'sc' }));
-      const ytSt: WaveStation[] = (yt || [])
-        .filter(m => m.playlistId && m.title)
-        .map(m => ({ id: m.playlistId, title: m.title, thumbUrl: m.thumbUrl, kind: 'yt' }));
-      const yandexSt: WaveStation[] = yandex.map(s => ({ id: s.id, title: s.title, thumbUrl: s.thumbUrl, kind: 'yandex' }));
-      const combined = [...scSt, ...ytSt, ...yandexSt];
-      stationsCache = combined;
-      setStations(combined);
-    }).catch(() => {}).finally(() => setLoading(false));
+    let cancelled = false;
+    const loadStations = (forceReload = false) => {
+      const missingSc = isSoundCloudEnabled() && !!stationsCache && !stationsCache.some(s => s.kind === 'sc');
+      if (stationsCache && !forceReload && !missingSc) return;
+      Promise.all([
+        getScWaveStations().catch(() => []),
+        getMixedForYou().catch(() => []),
+        getYandexWaveStations().catch(() => []),
+      ]).then(([sc, yt, yandex]) => {
+        if (cancelled) return;
+        const scSt: WaveStation[] = sc.map(s => ({ id: s.id, title: s.title, thumbUrl: s.thumbUrl, kind: 'sc' }));
+        const ytSt: WaveStation[] = (yt || [])
+          .filter(m => m.playlistId && m.title)
+          .map(m => ({ id: m.playlistId, title: m.title, thumbUrl: m.thumbUrl, kind: 'yt' }));
+        const yandexSt: WaveStation[] = yandex.map(s => ({ id: s.id, title: s.title, thumbUrl: s.thumbUrl, kind: 'yandex' }));
+        const combined = [...scSt, ...ytSt, ...yandexSt];
+        stationsCache = combined;
+        setStations(combined);
+      }).catch(() => {}).finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    };
+
+    loadStations();
+    const onScChanged = () => {
+      stationsCache = null;
+      loadStations(true);
+    };
+    window.addEventListener('sc-enabled-changed', onScChanged);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('sc-enabled-changed', onScChanged);
+    };
   }, []);
 
   // Перерисовка при смене трека / play-pause / лайке.

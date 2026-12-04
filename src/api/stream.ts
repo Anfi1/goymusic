@@ -1,6 +1,7 @@
 import { streamCache, CacheEntry } from './cache';
 import { getOverride, isOverrideGainMeasured, setOverride, updateOverrideGain, type LocalOverride } from './localOverrides';
 import { createCallId } from './callId';
+import { isHlsStreamUrl } from '../utils/hlsAudio';
 
 /**
  * Карта активных запросов к Python. 
@@ -79,13 +80,19 @@ async function fetchSoundCloudStream(id: string, scUrl: string): Promise<CacheEn
     const callId = createCallId();
     const requestPromise = (async () => {
         try {
-            const res = await (window as any).bridge.pyCall('get_preview_url', { url: scUrl, callId });
+            const token = typeof localStorage !== 'undefined' ? (localStorage.getItem('sc-oauth-token') || '') : '';
+            const res = await (window as any).bridge.pyCall('get_preview_url', {
+                url: scUrl,
+                token: token || undefined,
+                callId,
+            });
             if (res.status === 'ok' && res.streamUrl) {
                 const expires = getExpirationFromUrl(res.streamUrl);
                 const loudness = res.loudness ?? null;
-                await streamCache.set(id, res.streamUrl, expires, loudness);
-                console.log(`[stream] SoundCloud fetch: ${id} -> Done (loudness: ${loudness})`);
-                return { url: res.streamUrl, expires, loudness };
+                const isHls = Boolean(res.isHls) || isHlsStreamUrl(res.streamUrl);
+                await streamCache.set(id, res.streamUrl, expires, loudness, undefined, undefined, isHls);
+                console.log(`[stream] SoundCloud fetch: ${id} -> Done (hls: ${isHls}, loudness: ${loudness})`);
+                return { url: res.streamUrl, expires, loudness, isHls };
             }
             console.warn(`[stream] SoundCloud fetch: ${id} -> Failed`, res);
         } catch (e) {
@@ -220,8 +227,13 @@ let prefetchTimeout: any = null;
 export function getExpirationFromUrl(url: string): number {
     try {
         const urlObj = new URL(url);
-        const expire = urlObj.searchParams.get('expire');
-        if (expire) return parseInt(expire, 10);
+        const expire = urlObj.searchParams.get('expire')
+            || urlObj.searchParams.get('expires')
+            || urlObj.searchParams.get('exp');
+        if (expire) {
+            const parsedExpire = parseInt(expire, 10);
+            if (Number.isFinite(parsedExpire) && parsedExpire > 0) return parsedExpire;
+        }
 
         const policy = urlObj.searchParams.get('Policy');
         if (policy) {

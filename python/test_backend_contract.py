@@ -495,7 +495,7 @@ class YouTubeDownloadContract(unittest.TestCase):
             'callId': 'prev-yt',
         }])
 
-        # SoundCloud URL продолжает идти через yt-dlp без fast-path YouTube
+        # SoundCloud URL идет через yt-dlp фолбэк (если прямой api-v2 вернул None) без fast-path YouTube
         sc_ydl = MagicMock()
         sc_ydl.__enter__.return_value.extract_info.return_value = {
             'url': 'https://cf-media.sndcdn.com/audio.mp3',
@@ -507,6 +507,7 @@ class YouTubeDownloadContract(unittest.TestCase):
             'thumbnails': [{'url': 'https://i1.sndcdn.com/art.jpg'}],
         }
         with patch.object(api, '_resolve_youtube_audio_stream') as mock_resolve_sc, \
+                patch.object(api._soundcloud, 'resolve_stream', return_value=None), \
                 patch.object(api, 'get_sc_client_id', return_value='cid123'), \
                 patch.object(api.yt_dlp, 'YoutubeDL', return_value=sc_ydl) as mock_ydl_sc, \
                 contextlib.redirect_stdout(io.StringIO()) as out_sc:
@@ -521,6 +522,7 @@ class YouTubeDownloadContract(unittest.TestCase):
         self.assertEqual(replies_sc, [{
             'status': 'ok',
             'streamUrl': 'https://cf-media.sndcdn.com/audio.mp3',
+            'isHls': False,
             'loudness': None,
             'title': 'SC Track',
             'artist': 'SC Artist',
@@ -1268,6 +1270,132 @@ class SoundCloudAuthContract(unittest.TestCase):
         self.assertEqual(run_cmd(sc_net_err, sc_net_err.sc_liked_meta, {'token': 'tok'})['status'], 'error')
         self.assertEqual(run_cmd(sc_net_err, sc_net_err.sc_liked_tracks, {'token': 'tok'})['status'], 'error')
 
+    def test_sc_wave_stations_supports_system_playlists_and_fallback(self):
+        def run_cmd(sc, fn, req):
+            emitted = []
+            ctx = CommandContext('sc-wave', emitted.append, lambda: None, lambda: None, lambda: False)
+            fn(req, ctx)
+            return emitted[-1]
+
+        mixed_payload = {
+            'collection': [
+                {
+                    'urn': 'soundcloud:selections:buzzing',
+                    'items': {'collection': [
+                        {'id': 999, 'title': 'Buzzing Mix', 'track_count': 50, 'artwork_url': 'https://i1.sndcdn.com/art-large.jpg'},
+                    ]},
+                },
+                {
+                    'urn': 'soundcloud:selections:trending-by-genre-playlists',
+                    'items': {'collection': [
+                        {
+                            'id': 'soundcloud:system-playlists:trending-by-genre:trap',
+                            'urn': 'soundcloud:system-playlists:trending-by-genre:trap',
+                            'kind': 'system-playlist',
+                            'title': 'Trap',
+                            'artwork_url': None,
+                            'calculated_artwork_url': 'https://i1.sndcdn.com/artworks-trap-large.jpg',
+                            'tracks': [{'id': 101}, {'id': 102}],
+                        },
+                        {
+                            'id': 'soundcloud:system-playlists:trending-by-genre:empty',
+                            'kind': 'system-playlist',
+                            'title': 'No Cover',
+                            'artwork_url': None,
+                            'calculated_artwork_url': None,
+                            'tracks': [],
+                        },
+                    ]},
+                },
+            ]
+        }
+        sc = soundcloud.SoundCloudCommands(lambda p, *a, **kw: mixed_payload if p == '/mixed-selections' else None, lambda tok=None: {}, lambda: 'cid')
+        res = run_cmd(sc, sc.sc_wave_stations, {})
+        self.assertEqual(res['status'], 'ok')
+        self.assertEqual(len(res['stations']), 1)
+        self.assertEqual(res['stations'][0]['id'], 'soundcloud:system-playlists:trending-by-genre:trap')
+        self.assertEqual(res['stations'][0]['title'], 'Trap')
+        self.assertIn('-t500x500.', res['stations'][0]['thumbUrl'])
+
+        # Если trending-by-genre пуст, подхватываем остальные подборки из mixed-selections
+        fallback_payload = {
+            'collection': [
+                {
+                    'urn': 'soundcloud:selections:buzzing',
+                    'items': {'collection': [
+                        {'id': 777, 'title': 'Buzzing Electronic', 'track_count': 50, 'artwork_url': 'https://i1.sndcdn.com/buzz-large.jpg'},
+                    ]},
+                },
+            ]
+        }
+        sc_fb = soundcloud.SoundCloudCommands(lambda p, *a, **kw: fallback_payload, lambda tok=None: {}, lambda: 'cid')
+        res_fb = run_cmd(sc_fb, sc_fb.sc_wave_stations, {})
+        self.assertEqual(res_fb['status'], 'ok')
+        self.assertEqual([s['id'] for s in res_fb['stations']], ['777'])
+
+    def test_sc_station_tracks_routes_system_playlist_urn(self):
+        seen_paths = []
+
+        def fake_get(path, params=None, oauth_token=None):
+            seen_paths.append(path)
+            if path == '/system-playlists/soundcloud:system-playlists:trending-by-genre:trap':
+                return {'tracks': [{'id': 20}, {'id': 10}]}
+            if path == '/tracks':
+                return [
+                    {'id': 10, 'title': 'Second', 'permalink_url': 'https://soundcloud.com/a/second', 'duration': 180000, 'user': {'username': 'ArtistA'}},
+                    {'id': 20, 'title': 'First', 'permalink_url': 'https://soundcloud.com/b/first', 'duration': 120000, 'user': {'username': 'ArtistB'}},
+                ]
+            return None
+
+        sc = soundcloud.SoundCloudCommands(fake_get, lambda tok=None: {}, lambda: 'cid')
+        emitted = []
+        ctx = CommandContext('sc-st', emitted.append, lambda: None, lambda: None, lambda: False)
+        sc.sc_station_tracks({'id': 'soundcloud:system-playlists:trending-by-genre:trap'}, ctx)
+        res = emitted[-1]
+        self.assertEqual(res['status'], 'ok')
+        self.assertEqual(seen_paths[0], '/system-playlists/soundcloud:system-playlists:trending-by-genre:trap')
+        self.assertEqual([t['title'] for t in res['results']], ['First', 'Second'])
+
+    def test_sc_transcoding_priority_and_resolve_stream_hls(self):
+        picked = soundcloud._pick_sc_transcodings([
+            {'url': 'https://api/abr', 'preset': 'abr_sq', 'snipped': False, 'format': {'protocol': 'hls', 'mime_type': 'audio/mpegurl'}},
+            {'url': 'https://api/aac96', 'preset': 'aac_96k', 'snipped': False, 'format': {'protocol': 'hls', 'mime_type': 'audio/mp4; codecs="mp4a.40.2"'}},
+            {'url': 'https://api/snipped-mp3', 'preset': 'mp3_0_1', 'snipped': True, 'format': {'protocol': 'progressive', 'mime_type': 'audio/mpeg'}},
+            {'url': 'https://api/aac160', 'preset': 'aac_160k', 'snipped': False, 'format': {'protocol': 'hls', 'mime_type': 'audio/mp4; codecs="mp4a.40.2"'}},
+        ])
+        self.assertEqual([t['preset'] for t in picked], ['aac_160k', 'aac_96k', 'abr_sq', 'mp3_0_1'])
+
+        # resolve_stream: при 401 с протухшим токеном повторяет анонимно и отдает isHls=True
+        calls = []
+
+        def fake_get(path, params=None, oauth_token=None):
+            calls.append((path, oauth_token))
+            if oauth_token:
+                raise soundcloud.ScUnauthorizedError('HTTP 401')
+            return {
+                'title': 'Pozornik',
+                'duration': 155000,
+                'user': {'username': 'polmateri'},
+                'track_authorization': 'ta123',
+                'media': {
+                    'transcodings': [
+                        {'url': 'https://api/tc-160', 'preset': 'aac_160k', 'snipped': False, 'format': {'protocol': 'hls', 'mime_type': 'audio/mp4'}},
+                    ]
+                },
+            }
+
+        sc = soundcloud.SoundCloudCommands(fake_get, lambda tok=None: {}, lambda: 'cid')
+        fake_resp = MagicMock(ok=True, status_code=200)
+        fake_resp.json.return_value = {'url': 'https://playback.media-streaming.soundcloud.cloud/x/playlist.m3u8?expires=1796382405'}
+        with patch.object(soundcloud.requests, 'get', return_value=fake_resp):
+            resolved = sc.resolve_stream('https://soundcloud.com/polmateri-sc/pozornik', oauth_token='expired-tok')
+
+        self.assertIsNotNone(resolved)
+        self.assertTrue(resolved['isHls'])
+        self.assertEqual(resolved['preset'], 'aac_160k')
+        self.assertEqual(resolved['artist'], 'polmateri')
+        self.assertEqual(calls, [('/resolve', 'expired-tok'), ('/resolve', None)])
+
 
 class StreamFastPathContract(unittest.TestCase):
     def test_ensure_node_header_limit_appends_without_duplicating(self):
@@ -1348,7 +1476,7 @@ class StreamFastPathContract(unittest.TestCase):
         self.assertEqual(reply['watchtimeUrl'], 'https://music.youtube.com/api/stats/watchtime?v=1')
         self.assertEqual(reply['playbackUrl'], 'https://music.youtube.com/api/stats/playback?v=1')
 
-    def test_get_preview_url_returns_error_on_hls_only_soundcloud_track(self):
+    def test_get_preview_url_returns_best_aac_hls_on_hls_only_soundcloud_track(self):
         hls_info = {
             'url': 'https://cf-hls-media.sndcdn.com/playlist/track.m3u8',
             'protocol': 'm3u8_native',
@@ -1356,8 +1484,9 @@ class StreamFastPathContract(unittest.TestCase):
             'title': 'Претендент На Убийство',
             'uploader': 'VILLIAN',
             'formats': [
-                {'url': 'https://cf-hls-media.sndcdn.com/playlist/aac.m3u8', 'protocol': 'm3u8_native', 'ext': 'm4a'},
-                {'url': 'https://cf-hls-media.sndcdn.com/playlist/mp3.m3u8', 'protocol': 'm3u8_native', 'ext': 'mp3'},
+                {'url': 'https://cf-hls-media.sndcdn.com/playlist/mp3.m3u8', 'protocol': 'm3u8_native', 'ext': 'mp3', 'abr': 128},
+                {'url': 'https://cf-hls-media.sndcdn.com/playlist/aac96.m3u8', 'protocol': 'm3u8_native', 'ext': 'm4a', 'format_id': 'hls_aac_96k', 'abr': 96},
+                {'url': 'https://cf-hls-media.sndcdn.com/playlist/aac160.m3u8', 'protocol': 'm3u8_native', 'ext': 'm4a', 'format_id': 'hls_aac_160k', 'abr': 160},
             ],
         }
         fake_ydl = MagicMock()
@@ -1366,14 +1495,16 @@ class StreamFastPathContract(unittest.TestCase):
 
         emitted = []
         ctx = CommandContext('sc-hls-1', emitted.append, MagicMock(), lambda: None, lambda: False)
-        with patch.object(api, 'get_sc_client_id', return_value='cid'), \
+        with patch.object(api._soundcloud, 'resolve_stream', return_value=None), \
+                patch.object(api, 'get_sc_client_id', return_value='cid'), \
                 patch.object(api.yt_dlp, 'YoutubeDL', return_value=fake_ydl), \
                 patch.object(api, 'safe_print', side_effect=emitted.append):
             api.get_preview_url({'url': 'https://soundcloud.com/villian/pretendent'}, ctx)
 
         self.assertEqual(len(emitted), 1)
-        self.assertEqual(emitted[0]['status'], 'error')
-        self.assertIn('HLS-only', emitted[0]['message'])
+        self.assertEqual(emitted[0]['status'], 'ok')
+        self.assertTrue(emitted[0]['isHls'])
+        self.assertEqual(emitted[0]['streamUrl'], 'https://cf-hls-media.sndcdn.com/playlist/aac160.m3u8')
 
     def test_get_preview_url_picks_progressive_http_over_hls_primary(self):
         mixed_info = {
@@ -1393,13 +1524,15 @@ class StreamFastPathContract(unittest.TestCase):
 
         emitted = []
         ctx = CommandContext('sc-http-1', emitted.append, MagicMock(), lambda: None, lambda: False)
-        with patch.object(api, 'get_sc_client_id', return_value='cid'), \
+        with patch.object(api._soundcloud, 'resolve_stream', return_value=None), \
+                patch.object(api, 'get_sc_client_id', return_value='cid'), \
                 patch.object(api.yt_dlp, 'YoutubeDL', return_value=fake_ydl), \
                 patch.object(api, 'safe_print', side_effect=emitted.append):
             api.get_preview_url({'url': 'https://soundcloud.com/artist/sample'}, ctx)
 
         self.assertEqual(len(emitted), 1)
         self.assertEqual(emitted[0]['status'], 'ok')
+        self.assertFalse(emitted[0]['isHls'])
         self.assertEqual(emitted[0]['streamUrl'], 'https://cf-media.sndcdn.com/audio.mp3')
 
     def test_find_atv_twin_matches_translit_artist_and_rejects_foreign_artist(self):

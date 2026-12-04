@@ -9,6 +9,7 @@ import { searchSoundCloud, isSoundCloudEnabled, interleaveMany, pickBestScMatch,
 import { searchYandex, isYandexEnabled, getYandexRecommendations, getYandexWaveTracks, yandexRotorFeedback, yandexPlayAudio } from './yandex';
 import { DEFAULT_Q, type Band } from '../utils/equalizer';
 import { EQ_SELECTION_KEY, FLAT_PRESET, SAVED_EQ_KEY, readEqualizerState, savedPreset, type EqualizerPreset, type EqualizerState } from '../utils/equalizerPresets';
+import { attachAudioSource, detachAudioSource, getLogicalAudioSrc, hasAudioSource } from '../utils/hlsAudio';
 
 // id станции rotor: "<тип>:<тег>" (user:onyourwave, genre:rap, activity:wake-up).
 // Явный список типов, чтобы не спутать с route-id альбома Яндекса ("yandex:123").
@@ -134,10 +135,8 @@ class PlayerStore {
                 this.preloadedTrackId = null;
                 this.preloadedEntry = null;
                 const idle = this.idleAudio;
-                if (idle.src) {
-                    idle.pause();
-                    idle.removeAttribute('src');
-                    idle.load();
+                if (hasAudioSource(idle)) {
+                    detachAudioSource(idle);
                 }
             }
             if (e.detail?.action === 'reset') {
@@ -609,7 +608,7 @@ class PlayerStore {
                 this.wtUrl = null;
                 this.yaFinish('trackFinished');
                 if (this.repeat === 'one') {
-                    const currentUrl = audio.src;
+                    const currentUrl = getLogicalAudioSrc(audio);
                     const isExpired = currentUrl &&
                         getExpirationFromUrl(currentUrl) < Math.floor(Date.now() / 1000) + 30;
                     if (isExpired) {
@@ -838,8 +837,15 @@ class PlayerStore {
             }
             if (entry && rev === this.preloadRevision && playbackId === this.playbackId) {
                 const idle = this.idleAudio;
-                idle.src = entry.url;
-                idle.load();
+                attachAudioSource(idle, entry.url, {
+                    isHls: entry.isHls,
+                    load: true,
+                    onFatalError: () => {
+                        if (this.activeAudio === idle && !this.isStreamLoading) {
+                            this.recoverStream(idle);
+                        }
+                    },
+                });
                 this.preloadedTrackId = nextTrack.id;
                 this.preloadedEntry = entry;
             }
@@ -1131,12 +1137,8 @@ class PlayerStore {
         this._seekedToEnd = false;
 
         this.stopTimer();
-        this.audioA.pause();
-        this.audioB.pause();
-        this.audioA.removeAttribute('src');
-        this.audioB.removeAttribute('src');
-        this.audioA.load();
-        this.audioB.load();
+        detachAudioSource(this.audioA);
+        detachAudioSource(this.audioB);
 
         this.activePlayer = 'A';
         this.preloadedTrackId = null;
@@ -1292,7 +1294,18 @@ class PlayerStore {
 
                 this.audioA.addEventListener('error', onMediaError);
                 this.audioA.addEventListener('canplay', onCanPlay);
-                this.audioA.src = entry.url;
+                attachAudioSource(this.audioA, entry.url, {
+                    isHls: entry.isHls,
+                    startTime,
+                    onFatalError: () => {
+                        if (currentPlaybackId !== this.playbackId) return;
+                        if (this.isStreamLoading) {
+                            void onMediaError();
+                        } else if (this.activeAudio === this.audioA) {
+                            this.recoverStream(this.audioA);
+                        }
+                    },
+                });
                 return;
             }
         } catch (error) {
@@ -1866,14 +1879,14 @@ class PlayerStore {
             return;
         }
 
-        const currentUrl = this.activeAudio.src;
+        const currentUrl = getLogicalAudioSrc(this.activeAudio);
         // Check if URL is expired or close to it (within 30 seconds)
         // Local files (file:///) don't expire.
         const isExpired = currentUrl && 
                          !this.isCurrentTrackLocal && 
                          getExpirationFromUrl(currentUrl) < Math.floor(Date.now() / 1000) + 30;
 
-        if (this.hasStreamError || (!this.audioA.src && !this.audioB.src) || isExpired) { 
+        if (this.hasStreamError || (!hasAudioSource(this.audioA) && !hasAudioSource(this.audioB)) || isExpired) { 
             const savedTime = this.activeAudio.currentTime;
             await this.startPlayback(this.currentTrack, false, isExpired ? savedTime : 0); 
             return; 
@@ -1955,9 +1968,7 @@ class PlayerStore {
             try {
                 await nextAudio.play();
                 this.initWatchtime(entry ?? {});
-                prevAudio.pause();
-                prevAudio.removeAttribute('src');
-                prevAudio.load();
+                detachAudioSource(prevAudio);
 
                 this.saveState();
                 this.notify('state');
@@ -2117,12 +2128,8 @@ class PlayerStore {
         this.playbackId++;
         this.playingYouTubeAlternate = false;
         this.isStreamLoading = false;
-        this.audioA.pause();
-        this.audioB.pause();
-        this.audioA.removeAttribute('src');
-        this.audioB.removeAttribute('src');
-        this.audioA.load();
-        this.audioB.load();
+        detachAudioSource(this.audioA);
+        detachAudioSource(this.audioB);
         
         if (this.audioContext?.state === 'running') this.audioContext.suspend();
         this.currentTrack = null;

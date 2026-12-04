@@ -1,14 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Play, Pause, X, Volume2 } from 'lucide-react';
 import { player } from '../../api/player';
+import { attachAudioSource, detachAudioSource } from '../../utils/hlsAudio';
 import styles from './MiniPreviewPlayer.module.css';
 
 interface Props {
   streamUrl: string;
+  isHls?: boolean;
   onClose?: () => void;
 }
 
-export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, onClose }) => {
+export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, isHls, onClose }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -33,7 +35,6 @@ export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, onClose }) => {
 
     const audio = new Audio();
     audio.crossOrigin = 'anonymous';
-    audio.src = streamUrl;
     audio.volume = player.volume / 100;
     audioRef.current = audio;
     setErrorMsg(null);
@@ -76,8 +77,12 @@ export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, onClose }) => {
     audio.addEventListener('ended', handleEnded);
     audio.addEventListener('error', handleError);
 
-    // Принудительная загрузка
-    audio.load();
+    // Принудительная загрузка (с поддержкой HLS m3u8 для SoundCloud)
+    attachAudioSource(audio, streamUrl, {
+      isHls,
+      load: true,
+      onFatalError: () => setErrorMsg('Ошибка загрузки HLS-потока'),
+    });
 
     if (player.isPlaying) player.togglePlay();
 
@@ -88,11 +93,9 @@ export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, onClose }) => {
       audio.removeEventListener('pause', handlePause);
       audio.removeEventListener('ended', handleEnded);
       audio.removeEventListener('error', handleError);
-      audio.pause();
-      audio.src = '';
-      audio.load();
+      detachAudioSource(audio);
     };
-  }, [streamUrl]);
+  }, [streamUrl, isHls]);
 
   const togglePlay = () => {
     const audio = audioRef.current;

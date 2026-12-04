@@ -3,11 +3,104 @@ import concurrent.futures
 import re
 import sys
 
+from urllib.parse import urlparse, urlunparse
 import requests
 
 
 class ScUnauthorizedError(Exception):
     """api-v2 вернул 401 на запрос с oauth_token."""
+
+
+def _fix_sc_policy_url(stream_url):
+    """Исправляет CloudFront URL, если перед Policy= пропал разделитель '?'."""
+    if stream_url and 'Policy=' in stream_url and '?' not in stream_url:
+        parsed = urlparse(stream_url)
+        idx = parsed.path.find('Policy=')
+        if idx >= 0:
+            return urlunparse((
+                parsed.scheme,
+                parsed.netloc,
+                parsed.path[:idx],
+                parsed.params,
+                parsed.path[idx:],
+                parsed.fragment,
+            ))
+    return stream_url
+
+
+def _pick_sc_transcodings(transcodings):
+    """Сортирует доступные транскодинги SC от лучшего к запасному.
+
+    Приоритет: полные дорожки (не snipped) выше превью; progressive HTTP выше HLS;
+    внутри HLS сначала fMP4 AAC (aac_160k -> aac_96k), затем MPEG, затем Ogg.
+    Адаптивный abr_sq/audio/mpegurl откладываем в самый конец (на api-v2 часто дает 404).
+    """
+    scored = []
+    for idx, tc in enumerate(transcodings or []):
+        if not isinstance(tc, dict):
+            continue
+        url = tc.get('url') or ''
+        if not url:
+            continue
+        fmt = tc.get('format') or {}
+        proto = (fmt.get('protocol') or '').lower()
+        mime = (fmt.get('mime_type') or '').lower()
+        preset = (tc.get('preset') or '').lower()
+        snipped = 1 if tc.get('snipped') else 0
+
+        if mime == 'audio/mpegurl' or preset.startswith('abr_'):
+            rank = 7
+        elif proto == 'progressive':
+            rank = 0 if 'mpeg' in mime else 1
+        elif proto == 'hls':
+            if 'mp4' in mime or 'aac' in preset:
+                rank = 2 if '160' in preset else 3
+            elif 'mpeg' in mime or 'mp3' in preset:
+                rank = 4
+            elif 'ogg' in mime or 'opus' in preset:
+                rank = 5
+            else:
+                rank = 6
+        else:
+            rank = 6
+        scored.append(((snipped, rank, idx), tc))
+    scored.sort(key=lambda pair: pair[0])
+    return [tc for _, tc in scored]
+
+
+def _collect_wave_stations(collections):
+    """Извлекает валидные станции из списка секций /mixed-selections.
+
+    Поддерживает как обычные плейлисты (с track_count и artwork_url), так и
+    system-playlist (где track_count отсутствует, а обложка в calculated_artwork_url).
+    """
+    stations = []
+    seen = set()
+    for sel in collections:
+        for pl in ((sel.get('items') or {}).get('collection') or []):
+            if not isinstance(pl, dict):
+                continue
+            title = pl.get('title') or ''
+            pid = pl.get('id') if pl.get('id') is not None else pl.get('urn')
+            art = pl.get('artwork_url') or pl.get('calculated_artwork_url')
+            kind = pl.get('kind') or ''
+            is_playlist = (
+                kind in ('playlist', 'system-playlist')
+                or pl.get('track_count') is not None
+                or isinstance(pl.get('tracks'), list)
+            )
+            if not title or pid is None or not is_playlist or not art:
+                continue
+            sid = str(pid)
+            if sid in seen:
+                continue
+            seen.add(sid)
+            stations.append({
+                'id': sid,
+                'title': title,
+                'thumbUrl': _sc_pick_thumb(art),
+            })
+    return stations
 
 
 def _sc_pick_thumb(url):
@@ -377,34 +470,79 @@ class SoundCloudCommands:
             print(f"[error] sc_liked_meta: {e}", file=sys.stderr)
             ctx.emit({'status': 'error', 'message': str(e)})
 
+    def resolve_stream(self, url, oauth_token=None):
+        """Резолвит играбельный URL стрима (progressive или HLS m3u8) напрямую через api-v2.
+
+        Если oauth_token протух (401), мягко повторяет запрос анонимно, чтобы
+        воспроизведение не ломалось из-за истекшей сессии.
+        """
+        if not url:
+            return None
+        effective_token = oauth_token or None
+        try:
+            track = self.get('/resolve', {'url': url}, oauth_token=effective_token)
+        except ScUnauthorizedError:
+            effective_token = None
+            track = self.get('/resolve', {'url': url}, oauth_token=None)
+        if not isinstance(track, dict):
+            return None
+
+        transcodings = ((track.get('media') or {}).get('transcodings') or [])
+        candidates = _pick_sc_transcodings(transcodings)
+        if not candidates:
+            return None
+
+        cid = self.client_id()
+        if not cid:
+            return None
+        track_auth = track.get('track_authorization') or ''
+
+        for tc in candidates:
+            tc_url = tc.get('url') or ''
+            proto = ((tc.get('format') or {}).get('protocol') or '').lower()
+            params = {'client_id': cid}
+            if track_auth:
+                params['track_authorization'] = track_auth
+            try:
+                r = requests.get(tc_url, params=params, headers=self.headers(effective_token), timeout=10)
+                if r.status_code == 401 and effective_token:
+                    effective_token = None
+                    r = requests.get(tc_url, params=params, headers=self.headers(None), timeout=10)
+                if not r.ok:
+                    continue
+                stream_url = _fix_sc_policy_url((r.json() or {}).get('url') or '')
+                if not stream_url:
+                    continue
+                is_hls = (proto == 'hls') or ('m3u8' in stream_url.lower())
+                user = track.get('user') or {}
+                dur_ms = track.get('duration') or 0
+                return {
+                    'streamUrl': stream_url,
+                    'isHls': is_hls,
+                    'protocol': 'm3u8' if is_hls else (proto or 'https'),
+                    'preset': tc.get('preset') or '',
+                    'title': track.get('title', ''),
+                    'artist': user.get('username', '') if isinstance(user, dict) else '',
+                    'duration': int(dur_ms / 1000) if dur_ms else None,
+                    'thumbUrl': _sc_pick_track_thumb(track),
+                }
+            except Exception:
+                continue
+        return None
+
     def sc_wave_stations(self, request, ctx):
         # Курируемые станции SoundCloud (жанровые подборки из mixed-selections).
         # С токеном - региональные/персональные подборки как в залогиненном вебе.
         token = request.get('token', '')
         try:
             data = self.get('/mixed-selections', {'limit': 6}, oauth_token=token or None)
-            stations = []
-            seen = set()
-            for sel in ((data or {}).get('collection') or []):
-                urn = sel.get('urn') or ''
-                # Только «Trending by genre» - там подборки лучше, чем editorial/charts.
-                if 'trending-by-genre' not in urn:
-                    continue
-                for pl in ((sel.get('items') or {}).get('collection') or []):
-                    title = pl.get('title') or ''
-                    pid = pl.get('id')
-                    art = pl.get('artwork_url')
-                    # Только плейлисты (у них есть track_count и обложка), пропускаем артистов.
-                    if not title or pid is None or pl.get('track_count') is None or not art:
-                        continue
-                    if pid in seen:
-                        continue
-                    seen.add(pid)
-                    stations.append({
-                        'id': str(pid),
-                        'title': title,
-                        'thumbUrl': _sc_pick_thumb(art),
-                    })
+            collections = (data or {}).get('collection') or []
+            # Сначала берем «Trending by genre» (включая новый формат system-playlist).
+            trending = [sel for sel in collections if 'trending-by-genre' in (sel.get('urn') or '')]
+            stations = _collect_wave_stations(trending)
+            # Если SC сменил URN или убрал trending-by-genre в регионе, берем остальные подборки.
+            if not stations:
+                stations = _collect_wave_stations(collections)
             ctx.emit({'status': 'ok', 'stations': stations})
         except ScUnauthorizedError:
             ctx.emit({'status': 'unauthorized', 'message': 'HTTP 401'})
@@ -413,17 +551,30 @@ class SoundCloudCommands:
             ctx.emit({'status': 'error', 'message': str(e)})
 
     def sc_station_tracks(self, request, ctx):
-        # Треки станции (плейлиста) через api-v2: /playlists/{id} -> ids -> /tracks?ids (быстро).
+        # Треки станции через api-v2: /system-playlists/{urn} или /playlists/{id} -> /tracks?ids.
         sid = request.get('id', '')
         token = request.get('token', '')
         try:
             results = []
             if sid:
-                pl = self.get(f'/playlists/{sid}', {'representation': 'full'}, oauth_token=token or None)
-                ids = [str(t.get('id')) for t in ((pl or {}).get('tracks') or []) if t.get('id')][:50]
-                full = self.get('/tracks', {'ids': ','.join(ids)}, oauth_token=token or None) if ids else []
+                if ':' in str(sid):
+                    pl = self.get(f'/system-playlists/{sid}', {}, oauth_token=token or None)
+                else:
+                    pl = self.get(f'/playlists/{sid}', {'representation': 'full'}, oauth_token=token or None)
+                raw_tracks = (pl or {}).get('tracks') or []
+                ids = [str(t.get('id')) for t in raw_tracks if isinstance(t, dict) and t.get('id')][:50]
+                embedded = {
+                    str(t.get('id')): t
+                    for t in raw_tracks
+                    if isinstance(t, dict) and t.get('id') is not None and t.get('permalink_url')
+                }
+                missing_ids = [tid for tid in ids if tid not in embedded]
+                full = self.get('/tracks', {'ids': ','.join(missing_ids)}, oauth_token=token or None) if missing_ids else []
                 # /tracks?ids отдает в произвольном порядке - восстанавливаем порядок плейлиста.
-                by_id = {str(t.get('id')): t for t in (full or []) if t and t.get('id') is not None}
+                by_id = dict(embedded)
+                for t in (full or []):
+                    if isinstance(t, dict) and t.get('id') is not None:
+                        by_id[str(t.get('id'))] = t
                 for tid in ids:
                     t = by_id.get(tid)
                     if not t or not t.get('permalink_url'):

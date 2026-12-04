@@ -2554,12 +2554,35 @@ def get_preview_url(request, ctx):
                 print(f"[warn] get_preview_url fast path failed for {yt_vid}: {e}", file=sys.stderr)
 
         # SoundCloud и прочие домены (а также фолбэк при отказе быстрого пути YouTube)
-        is_sc = url and 'soundcloud.com' in url
+        is_sc = bool(url and 'soundcloud.com' in url)
+        sc_token = (request.get('token') or '').strip() if is_sc else ''
+
+        if is_sc:
+            direct = _soundcloud.resolve_stream(url, oauth_token=sc_token or None)
+            if direct and direct.get('streamUrl'):
+                print(
+                    f"[debug] get_preview_url (sc api-v2): url={url[:60]} proto={direct.get('protocol')} "
+                    f"preset={direct.get('preset')} hls={direct.get('isHls')} stream={direct['streamUrl'][:120]}",
+                    file=sys.stderr,
+                )
+                safe_print({
+                    'status': 'ok',
+                    'streamUrl': direct['streamUrl'],
+                    'isHls': bool(direct.get('isHls')),
+                    'loudness': None,
+                    'title': direct.get('title', ''),
+                    'artist': direct.get('artist', ''),
+                    'duration': direct.get('duration'),
+                    'thumbUrl': direct.get('thumbUrl', ''),
+                    'callId': call_id,
+                })
+                return
 
         ydl_opts = {
             'format': (
                 'bestaudio[protocol=https][ext!=m3u8]'
                 '/bestaudio[protocol=http][ext!=m3u8]'
+                '/bestaudio[ext=m4a]'
                 '/bestaudio[protocol^=http]'
                 '/bestaudio'
             ),
@@ -2583,22 +2606,48 @@ def get_preview_url(request, ctx):
         stream_url = info.get('url', '')
         protocol = info.get('protocol', '')
         ext = info.get('ext', '')
+        is_hls = False
 
         if not stream_url or 'm3u8' in stream_url or protocol in ('m3u8', 'm3u8_native'):
-            # HTML5 <audio> в Electron не воспроизводит HLS-плейлисты: очищаем stream_url
-            # до поиска progressive HTTP-формата, чтобы при HLS-only треке вернуть ошибку.
-            stream_url = ''
-            protocol = ''
-            ext = ''
+            # Сначала ищем progressive HTTP-формат; если трек HLS-only (SoundCloud 2026+),
+            # отдаем лучший HLS m3u8 (предпочитая m4a/aac) для воспроизведения через hls.js.
             formats = info.get('formats') or []
+            prog_url = ''
+            prog_proto = ''
+            prog_ext = ''
             for fmt in reversed(formats):
                 p = fmt.get('protocol', '')
                 u = fmt.get('url', '')
                 if u and p in ('https', 'http') and 'm3u8' not in u:
-                    stream_url = u
-                    protocol = p
-                    ext = fmt.get('ext', '')
+                    prog_url = u
+                    prog_proto = p
+                    prog_ext = fmt.get('ext', '')
                     break
+            if prog_url:
+                stream_url = prog_url
+                protocol = prog_proto
+                ext = prog_ext
+                is_hls = False
+            else:
+                hls_candidates = []
+                for idx, fmt in enumerate(formats):
+                    u = fmt.get('url', '')
+                    p = fmt.get('protocol', '')
+                    if not u:
+                        continue
+                    if p in ('m3u8', 'm3u8_native') or 'm3u8' in u:
+                        fext = (fmt.get('ext') or '').lower()
+                        fid = (fmt.get('format_id') or '').lower()
+                        abr = float(fmt.get('abr') or fmt.get('tbr') or 0)
+                        # fMP4 AAC (m4a) надежнее всего играет в Chromium MSE через hls.js
+                        codec_rank = 0 if (fext in ('m4a', 'mp4') or 'aac' in fid) else (1 if fext == 'mp3' else 2)
+                        hls_candidates.append(((codec_rank, -abr, -idx), u, p, fext))
+                if hls_candidates:
+                    hls_candidates.sort(key=lambda item: item[0])
+                    _, stream_url, protocol, ext = hls_candidates[0]
+                    is_hls = True
+                elif stream_url:
+                    is_hls = True
 
         if stream_url and 'Policy=' in stream_url and '?' not in stream_url:
             parsed = urlparse(stream_url)
@@ -2609,10 +2658,10 @@ def get_preview_url(request, ctx):
                 new_query = path[idx:]
                 stream_url = urlunparse((parsed.scheme, parsed.netloc, new_path, parsed.params, new_query, parsed.fragment))
 
-        print(f"[debug] get_preview_url: url={url[:60]} proto={protocol} ext={ext} stream={stream_url[:120] if stream_url else 'NONE'}", file=sys.stderr)
+        print(f"[debug] get_preview_url: url={url[:60]} proto={protocol} ext={ext} hls={is_hls} stream={stream_url[:120] if stream_url else 'NONE'}", file=sys.stderr)
 
         if not stream_url:
-            safe_print({'status': 'error', 'message': 'No playable HTTP stream found (track may be HLS-only)', 'callId': call_id})
+            safe_print({'status': 'error', 'message': 'No playable stream found', 'callId': call_id})
             return
 
         thumbs = info.get('thumbnails') or []
@@ -2621,6 +2670,7 @@ def get_preview_url(request, ctx):
         safe_print({
             'status': 'ok',
             'streamUrl': stream_url,
+            'isHls': is_hls,
             'loudness': None,
             'title': info.get('title', ''),
             'artist': info.get('uploader') or info.get('artist', ''),
@@ -2734,6 +2784,7 @@ def download_track(request, ctx):
             'outtmpl': output_template,
             'noplaylist': True,
             'progress_hooks': [progress_hook],
+            'ffmpeg_location': get_ffmpeg_exe(),
             **_yt_dlp_js_runtime_opts(),
         }
         if is_sc:
@@ -2924,6 +2975,7 @@ def download_direct(request, ctx):
     ydl_opts = {
         'format': 'bestaudio/best', 'quiet': True, 'no_warnings': True, 'noprogress': True,
         'outtmpl': output_template, 'noplaylist': True,
+        'ffmpeg_location': get_ffmpeg_exe(),
         **_yt_dlp_js_runtime_opts(),
     }
     if is_sc:
