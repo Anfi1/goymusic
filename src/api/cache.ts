@@ -18,7 +18,7 @@ class DbCache {
     async init() {
         if (this.db) return;
         return new Promise<void>((resolve, reject) => {
-            const request = indexedDB.open(this.dbName, 7); // Increased version
+            const request = indexedDB.open(this.dbName, 8); // Increased version: drop stale SC streams cached with +2h expires instead of Policy TTL
             request.onupgradeneeded = () => {
                 const db = request.result;
                 if (db.objectStoreNames.contains(this.storeName)) {
@@ -90,14 +90,14 @@ class DbCache {
         transaction.objectStore(this.storeName).put({ url, expires, loudness, watchtimeUrl, playbackUrl, isHls }, id);
     }
 
-    async isFresh(id: string): Promise<boolean> {
+    async isFresh(id: string, minTtlSec: number = 600): Promise<boolean> {
         if (!this.db) return false;
         return new Promise((resolve) => {
             const request = this.db!.transaction(this.storeName, 'readonly').objectStore(this.storeName).get(id);
             request.onsuccess = () => {
                 const entry: CacheEntry = request.result;
                 const now = Math.floor(Date.now() / 1000);
-                resolve(!!(entry && entry.expires > now + 600)); // 10 min
+                resolve(!!(entry && entry.expires > now + minTtlSec));
             };
             request.onerror = () => resolve(false);
         });

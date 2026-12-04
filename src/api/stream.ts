@@ -222,17 +222,22 @@ let prefetchTimeout: any = null;
 /**
  * Извлекает UNIX-время истечения ссылки из URL.
  * YouTube: параметр expire.
- * SoundCloud (CloudFront): декодируем Policy (base64 → JSON → DateLessThan).
+ * SoundCloud (CloudFront): у playlist.m3u8 одновременно есть ?expires= (+2ч для сегментов)
+ * и Policy AWS:EpochTime (~4.5 мин для самого плейлиста) -- берем минимум из доступных.
  */
 export function getExpirationFromUrl(url: string): number {
     try {
         const urlObj = new URL(url);
+        const candidates: number[] = [];
+
         const expire = urlObj.searchParams.get('expire')
             || urlObj.searchParams.get('expires')
             || urlObj.searchParams.get('exp');
         if (expire) {
             const parsedExpire = parseInt(expire, 10);
-            if (Number.isFinite(parsedExpire) && parsedExpire > 0) return parsedExpire;
+            if (Number.isFinite(parsedExpire) && parsedExpire > 0) {
+                candidates.push(parsedExpire);
+            }
         }
 
         const policy = urlObj.searchParams.get('Policy');
@@ -241,8 +246,14 @@ export function getExpirationFromUrl(url: string): number {
                 const decoded = atob(policy.replace(/-/g, '+').replace(/_/g, '/'));
                 const parsed = JSON.parse(decoded);
                 const epochTime = parsed?.Statement?.[0]?.Condition?.DateLessThan?.['AWS:EpochTime'];
-                if (epochTime) return epochTime;
+                if (typeof epochTime === 'number' && Number.isFinite(epochTime) && epochTime > 0) {
+                    candidates.push(epochTime);
+                }
             } catch {}
+        }
+
+        if (candidates.length > 0) {
+            return Math.min(...candidates);
         }
 
         return Math.floor(Date.now() / 1000) + 600;
@@ -468,9 +479,10 @@ export async function prefetchStreamUrl(videoId: string, expectedSec?: number) {
 
     const scUrlPrefetch = scRegistry.get(videoId);
     if (scUrlPrefetch) {
-        const isFreshSc = await streamCache.isFresh(videoId);
+        // SoundCloud playlist.m3u8 живет ~4.5 мин по CloudFront Policy, порог свежести 60с.
+        const isFreshSc = await streamCache.isFresh(videoId, 60);
         if (!isFreshSc && !pendingRequests.has(videoId)) {
-            fetchSoundCloudStream(videoId, scUrlPrefetch);
+            await fetchSoundCloudStream(videoId, scUrlPrefetch);
         }
         return;
     }

@@ -843,6 +843,9 @@ class PlayerStore {
                     onFatalError: () => {
                         if (this.activeAudio === idle && !this.isStreamLoading) {
                             this.recoverStream(idle);
+                        } else if (this.preloadedTrackId === nextTrack.id) {
+                            this.preloadedTrackId = null;
+                            this.preloadedEntry = null;
                         }
                     },
                 });
