@@ -8,6 +8,7 @@ import { Sparkles, RefreshCw } from 'lucide-react';
 import { isYandexEnabled, getYandexNewReleases, getYandexAlbumTracks, yandexAlbumRouteId } from '../../api/yandex';
 import { getHomeSource, setHomeSource, HomeSource } from '../../api/homeSource';
 import { HomeSourceToggle } from '../atoms/HomeSourceToggle';
+import { useT } from '../../i18n';
 import styles from './NewReleasesView.module.css';
 
 interface NewReleasesViewProps {
@@ -19,6 +20,7 @@ interface NewReleasesViewProps {
 export const NewReleasesView: React.FC<NewReleasesViewProps> = ({ 
   onSelectAlbum, onSelectPlaylist, onSelectArtist 
 }) => {
+  const t = useT();
   const [homeSource, setHomeSourceState] = useState<HomeSource>(getHomeSource());
   const yandexMode = homeSource === 'yandex';
   const handleSourceChange = useCallback((v: HomeSource) => { setHomeSource(v); setHomeSourceState(v); }, []);
@@ -113,13 +115,13 @@ export const NewReleasesView: React.FC<NewReleasesViewProps> = ({
       <div className={styles.titleInfo}>
         <div className={styles.titleWrapper}>
           <Sparkles size={28} className={styles.icon} />
-          <h1>New Releases</h1>
+          <h1>{t('New Releases')}</h1>
           {yandexToggle}
         </div>
         {!yandexMode && isFetching && (
           <div className={styles.updatingBadge}>
             <RefreshCw size={10} className="animate-spin" />
-            Updating
+            {t('Updating')}
           </div>
         )}
       </div>

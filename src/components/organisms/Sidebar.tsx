@@ -12,6 +12,7 @@ import { useToast } from '../atoms/Toast';
 import { useQueryClient } from '@tanstack/react-query';
 import { PlaylistContextMenu, PlaylistContextMenuRef } from './PlaylistContextMenu';
 import { InputDialog } from '../molecules/InputDialog';
+import { useI18n, useT } from '../../i18n';
 import sidebarStyles from './Sidebar.module.css';
 
 interface SidebarProps {
@@ -96,6 +97,7 @@ const SidebarHeader = memo(({
   onSelectView: SidebarProps['onSelectView'];
   activeViewType?: string;
 }) => {
+  const t = useT();
   const onLogoClick = useHomeLogoAction(onSelectView, activeViewType);
   return (
     <div className={sidebarStyles.header}>
@@ -103,9 +105,9 @@ const SidebarHeader = memo(({
         type="button"
         className={sidebarStyles.toggleBtn}
         onClick={onToggleCollapse}
-        aria-label={collapsed ? 'Expand Sidebar' : 'Collapse Sidebar'}
+        aria-label={collapsed ? t('Expand Sidebar') : t('Collapse Sidebar')}
         aria-expanded={!collapsed}
-        data-tooltip={collapsed ? 'Expand Sidebar' : 'Collapse Sidebar'}
+        data-tooltip={collapsed ? t('Expand Sidebar') : t('Collapse Sidebar')}
       >
         {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
       </button>
@@ -136,6 +138,7 @@ const UserProfileSection = memo(({
   onSelectView?: (view: ActiveView) => void, 
   onLogout?: () => void 
 }) => {
+  const t = useT();
   const [showUserMenu, setShowUserMenu] = useState(false);
   const userMenuRef = useRef<HTMLDivElement>(null);
 
@@ -149,19 +152,21 @@ const UserProfileSection = memo(({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const displayName = !user?.name || user.name === 'Account' ? t('Account') : user.name;
+
   return (
     <div className={`${sidebarStyles.userProfile} ${collapsed ? sidebarStyles.userProfileCollapsed : ''}`} ref={userMenuRef}>
       <button
         type="button"
         className={sidebarStyles.userTrigger}
-        aria-label={user?.name || 'Account'}
+        aria-label={displayName}
         aria-expanded={showUserMenu}
         onClick={() => setShowUserMenu(!showUserMenu)}
       >
         {user?.thumbUrl ? (
           <LazyImage 
             src={user.thumbUrl} 
-            alt="Avatar" 
+            alt={t('Avatar')} 
             className={sidebarStyles.avatar}
           />
         ) : (
@@ -171,7 +176,7 @@ const UserProfileSection = memo(({
         )}
         {!collapsed && (
           <>
-            <span className={sidebarStyles.userName}>{user?.name || 'Account'}</span>
+            <span className={sidebarStyles.userName}>{displayName}</span>
             <ChevronDown size={14} className={`${sidebarStyles.chevron} ${showUserMenu ? sidebarStyles.chevronOpen : ''}`} />
           </>
         )}
@@ -187,12 +192,12 @@ const UserProfileSection = memo(({
             }}
           >
             <Settings size={14} />
-            Settings
+            {t('Settings')}
           </button>
           <div className={sidebarStyles.menuDivider} />
           <button onClick={onLogout} className={`${sidebarStyles.menuItem} ${sidebarStyles.logoutBtn}`}>
             <LogOut size={14} />
-            Sign Out
+            {t('Sign Out')}
           </button>
         </div>
       )}
@@ -297,6 +302,7 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
   className,
   activeViewType
 }) => {
+  const { lang, t } = useI18n();
   const { showToast } = useToast();
   const queryClient = useQueryClient();
   const playlistMenuRef = useRef<PlaylistContextMenuRef>(null);
@@ -313,10 +319,10 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
     if (title.trim()) {
       const newId = await createPlaylist(title);
       if (newId) {
-        showToast(`Playlist "${title}" created`, 'success');
+        showToast(t('Playlist "{title}" created', { title }), 'success');
         queryClient.invalidateQueries({ queryKey: ['library-playlists'] });
       } else {
-        showToast('Failed to create playlist', 'error');
+        showToast(t('Failed to create playlist'), 'error');
       }
     }
   };
@@ -334,8 +340,8 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
   }, [onSelectView]);
 
   const handleNavigateLiked = useCallback(() => {
-    onSelectView?.({ type: 'playlist', playlistId: 'LM', playlistTitle: 'Liked Songs' });
-  }, [onSelectView]);
+    onSelectView?.({ type: 'playlist', playlistId: 'LM', playlistTitle: t('Liked Songs') });
+  }, [onSelectView, t]);
 
   const handleNavigateHistory = useCallback(() => {
     onSelectView?.({ type: 'history' });
@@ -355,6 +361,7 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
 
   // Check if Liked Songs is active (either via dedicated type or via playlistId LM)
   const isLikedActive = activeViewType === 'liked' || activePlaylistId === 'LM';
+  const likedLabel = lang === 'ru' ? t('Liked') : t('Liked Songs');
   const account = isAuthenticated && (
     <UserProfileSection user={user} collapsed={collapsed} onSelectView={onSelectView} onLogout={onLogout} />
   );
@@ -371,56 +378,56 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
 
       {!deck && account}
 
-      <nav aria-label="Browse" className={sidebarStyles.mainNav}>
+      <nav aria-label={t('Browse')} className={sidebarStyles.mainNav}>
         <NavLink
           icon={Home}
-          label={collapsed ? '' : 'Home'}
+          label={collapsed ? '' : t('Home')}
           active={activeViewType === 'home'}
           onClick={handleNavigateHome}
-          tooltip={collapsed ? 'Home' : undefined}
+          tooltip={collapsed ? t('Home') : undefined}
         />
         <NavLink
           icon={Zap}
-          label={collapsed ? '' : 'New Releases'}
+          label={collapsed ? '' : t('New Releases')}
           active={activeViewType === 'new-releases'}
           onClick={handleNavigateNewReleases}
-          tooltip={collapsed ? 'New Releases' : undefined}
+          tooltip={collapsed ? t('New Releases') : undefined}
         />
         <NavLink
           icon={Heart}
-          label={collapsed ? '' : 'Liked Songs'}
+          label={collapsed ? '' : likedLabel}
           active={isLikedActive}
           onClick={handleNavigateLiked}
-          tooltip={collapsed ? 'Liked Songs' : undefined}
+          tooltip={collapsed ? likedLabel : undefined}
         />
         <NavLink
           icon={HardDrive}
-          label={collapsed ? '' : 'Local'}
+          label={collapsed ? '' : t('Local')}
           active={activePlaylistId === LOCAL_PLAYLIST_ID}
-          onClick={() => onSelectView?.({ type: 'playlist', playlistId: LOCAL_PLAYLIST_ID, playlistTitle: 'Local' })}
-          tooltip={collapsed ? 'Local' : undefined}
+          onClick={() => onSelectView?.({ type: 'playlist', playlistId: LOCAL_PLAYLIST_ID, playlistTitle: t('Local') })}
+          tooltip={collapsed ? t('Local') : undefined}
         />
         <NavLink
           icon={AudioLines}
-          label={collapsed ? '' : 'My Wave'}
+          label={collapsed ? '' : t('My Wave')}
           active={activeViewType === 'my-wave'}
           onClick={handleNavigateMyWave}
-          tooltip={collapsed ? 'My Wave' : undefined}
+          tooltip={collapsed ? t('My Wave') : undefined}
         />
         <NavLink
           icon={Radio}
-          label={collapsed ? '' : 'Radio'}
+          label={collapsed ? '' : t('Radio')}
           active={activeViewType === 'radio'}
           onClick={handleNavigateRadio}
-          tooltip={collapsed ? 'Radio' : undefined}
+          tooltip={collapsed ? t('Radio') : undefined}
           hidden
         />
         <NavLink
           icon={History}
-          label={collapsed ? '' : 'History'}
+          label={collapsed ? '' : t('History')}
           active={activeViewType === 'history'}
           onClick={handleNavigateHistory}
-          tooltip={collapsed ? 'History' : undefined}
+          tooltip={collapsed ? t('History') : undefined}
         />
       </nav>
 
@@ -431,11 +438,11 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
               type="button"
               className={sidebarStyles.collectionButton}
               onClick={() => onSelectView?.({ type: 'library' })}
-              aria-label="Open Library"
+              aria-label={t('Open Library')}
               aria-current={activeViewType === 'library' ? 'page' : undefined}
-              title="Open Library"
+              title={t('Open Library')}
             >
-              {collapsed ? <Library size={16} className={sidebarStyles.collectionIcon} /> : 'Collection'}
+              {collapsed ? <Library size={16} className={sidebarStyles.collectionIcon} /> : t('Collection')}
             </button>
           </h3>
           {!collapsed && (
@@ -444,7 +451,7 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
               size={24} 
               iconSize={14} 
               onClick={handleCreatePlaylist} 
-              title="Create Playlist"
+              title={t('Create Playlist')}
               className={sidebarStyles.addPlaylistBtn}
             />
           )}
@@ -452,7 +459,7 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
         
         {(!deck || !collapsed) && (
           <div className={sidebarStyles.scrollArea}>
-            <nav aria-label="Playlists" className={sidebarStyles.nav}>
+            <nav aria-label={t('Playlists')} className={sidebarStyles.nav}>
               <PlaylistList
                 playlists={playlists}
                 activePlaylistId={activePlaylistId}
@@ -475,8 +482,8 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
       
       <InputDialog
         isOpen={isPromptOpen}
-        title="Create New Playlist"
-        placeholder="Enter playlist title..."
+        title={t('Create New Playlist')}
+        placeholder={t('Enter playlist title...')}
         onConfirm={onConfirmCreate}
         onCancel={() => setIsPromptOpen(false)}
       />

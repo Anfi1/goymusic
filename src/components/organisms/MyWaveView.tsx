@@ -24,14 +24,15 @@ import { CuratePanel } from '../molecules/CuratePanel';
 import { EmojiText } from '../atoms/EmojiText';
 import { MOOD_CATEGORIES, assignCategory, groupKey, MoodCategory } from '../../utils/moodCategories';
 import { blendTracks, pickMixesForMoods, moodTagCategories } from '../../utils/curatedMix';
+import { useT } from '../../i18n';
 import styles from './MyWaveView.module.css';
 
 const WAVE_SOURCE_ID = 'my-wave';
 const WAVE_ACTIVE_ID_KEY = 'goymusic-my-wave-active-id';
 
 interface WaveStation { id: string; title: string; thumbUrl: string; kind: 'foryou' | 'sc' | 'yt' | 'curated' | 'yandex'; }
-const FORYOU: WaveStation = { id: 'foryou', title: 'Для тебя', thumbUrl: '', kind: 'foryou' };
-const CURATED: WaveStation = { id: 'curated', title: 'Мой подбор', thumbUrl: '', kind: 'curated' };
+const FORYOU: WaveStation = { id: 'foryou', title: 'For You', thumbUrl: '', kind: 'foryou' };
+const CURATED: WaveStation = { id: 'curated', title: 'Custom Mix', thumbUrl: '', kind: 'curated' };
 const WAVE_CURATED_MOODS_KEY = 'ytm-curated-moods';
 const MOOD_TAG_CATS = moodTagCategories();
 
@@ -84,6 +85,7 @@ function shuffle<T>(arr: T[]): T[] {
 }
 
 const WaveVolumeControl: React.FC = () => {
+  const t = useT();
   const [showInput, setShowInput] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const inputValueRef = useRef(player.volume.toString());
@@ -167,19 +169,19 @@ const WaveVolumeControl: React.FC = () => {
       onWheel={(e) => player.setVolume(player.volume + (-Math.sign(e.deltaY) * 5))}
       onContextMenu={handleContextMenu}
     >
-      <button className={styles.volumeBtn} onClick={() => player.toggleMute()} title="Громкость">
+      <button className={styles.volumeBtn} onClick={() => player.toggleMute()} title={t('Volume')}>
         <div ref={iconContainerRef} />
       </button>
       <ProgressBar
         ref={volumeBarRef}
-        label="Volume"
+        label={t('Volume')}
         onSeek={handleSeek}
         showThumb={true}
         className={styles.volumeBar}
       />
       {showInput && (
         <div className={styles.volumeInputPopover}>
-          <div className={styles.volumeLabel}>Volume %</div>
+          <div className={styles.volumeLabel}>{t('Volume %')}</div>
           <input
             ref={inputRef}
             type="text"
@@ -196,6 +198,7 @@ const WaveVolumeControl: React.FC = () => {
 
 // Прогресс-бар с обновлением через ref'ы - нулевое количество ре-рендеров на tick.
 const WaveProgressBar = React.memo(({ onSeek, active }: { onSeek: (pct: number) => void; active: boolean }) => {
+  const t = useT();
   const currentRef = useRef<HTMLSpanElement>(null);
   const durationRef = useRef<HTMLSpanElement>(null);
   const progressBarRef = useRef<ProgressBarRef>(null);
@@ -223,7 +226,7 @@ const WaveProgressBar = React.memo(({ onSeek, active }: { onSeek: (pct: number) 
     <div className={styles.waveProgress}>
       <ProgressBar
         ref={progressBarRef}
-        label="Playback position"
+        label={t('Playback position')}
         buffered={player.buffered}
         onSeek={onSeek}
         className={styles.progressBar}
@@ -255,6 +258,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
   launchNonce,
   onCollapseLyrics,
 }) => {
+  const t = useT();
   const [stations, setStations] = useState<WaveStation[]>(stationsCache || []);
   const [activeId, setActiveId] = useState<string>(getSavedActiveId());
   const [selectedFilter, setSelectedFilter] = useState<string>(
@@ -597,7 +601,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
     setError(null);
     try {
       if (st.kind === 'curated') {
-        if (curatedTracks.length === 0) { setError('Сначала собери микс в «Подобрать».'); return; }
+        if (curatedTracks.length === 0) { setError(t('Build a mix in Curate first.')); return; }
         await player.playTrackList(curatedTracks, 0, WAVE_SOURCE_ID);
         return;
       }
@@ -624,8 +628,8 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
 
       if (seeds.length === 0) {
         setError(st.kind === 'foryou'
-          ? 'Лайкни пару треков или послушай музыку — и волна заведётся под тебя.'
-          : 'Не удалось загрузить станцию, попробуй другую.');
+          ? t('Like a few tracks or listen to some music and your wave will start.')
+          : t('Could not load station, try another one.'));
         return;
       }
       if (!player.autoplay) player.toggleAutoplay();
@@ -645,11 +649,11 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
       await player.playTrackList(seeds, 0, WAVE_SOURCE_ID, undefined, recId);
     } catch (e) {
       console.error('[my-wave] start failed', e);
-      setError('Не удалось запустить волну, попробуй ещё раз.');
+      setError(t('Could not start the wave, please try again.'));
     } finally {
       setLoadingId(null);
     }
-  }, [buildPersonalizedSeeds, centerStation, curatedTracks]);
+  }, [buildPersonalizedSeeds, centerStation, curatedTracks, t]);
 
   const startStationRef = useRef(startStation);
   useEffect(() => { startStationRef.current = startStation; });
@@ -663,7 +667,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
       const groups = pickMixesForMoods(moodIds, stations);
       const chosen: WaveStation[] = [];
       for (const id of moodIds) chosen.push(...(groups[id] || []).slice(0, 2)); // 1–2 микса на настроение
-      if (chosen.length === 0) { setError('Нет миксов под эти настроения.'); return; }
+      if (chosen.length === 0) { setError(t('No mixes found for these moods.')); return; }
 
       const settled = await Promise.allSettled(chosen.map(m => getPlaylistTracks(m.id, 30)));
       const lists: YTMTrack[][] = settled
@@ -671,7 +675,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
         .map(shuffle)                       // лёгкая вариативность между сборками
         .filter(l => l.length > 0);
       const blended = blendTracks(lists, 60);
-      if (blended.length === 0) { setError('Не удалось собрать микс, попробуй другие настроения.'); return; }
+      if (blended.length === 0) { setError(t('Could not build mix, try different moods.')); return; }
 
       setCuratedTracks(blended);
       setBuiltMoods(moodIds);
@@ -685,7 +689,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
     } finally {
       setCurateBuilding(false);
     }
-  }, [stations]);
+  }, [stations, t]);
 
   const activeStation = allStations.find(s => s.id === activeId) || FORYOU;
   const waveActive = player.queueSourceId === WAVE_SOURCE_ID;
@@ -751,13 +755,13 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
       const ok = await likedManager.toggleLike(track, likeStatus || 'INDIFFERENT');
       if (ok === false && track.source === 'soundcloud' && !isScAuthed()) {
         window.dispatchEvent(new CustomEvent('app-toast', {
-          detail: { message: 'Для лайков SoundCloud войдите в настройках', type: 'info' }
+          detail: { message: t('Sign in to SoundCloud in Settings to like tracks'), type: 'info' }
         }));
       }
     } finally {
       setLikeAction(null);
     }
-  }, [track, likeStatus, likeAction]);
+  }, [track, likeStatus, likeAction, t]);
 
   const onDislike = useCallback(async () => {
     if (!track || noDislike || likeAction) return;
@@ -777,9 +781,12 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
     player.toggleRepeat();
   }, []);
 
+  const stationTitle = (st: WaveStation) => (st.kind === 'foryou' || st.kind === 'curated') ? t(st.title) : st.title;
+
   const renderStation = (st: WaveStation, key: string, ref?: React.Ref<HTMLButtonElement>) => {
     const isActive = waveActive && activeId === st.id;
     const playingHere = isActive && isPlaying;
+    const label = stationTitle(st);
     return (
       <button
         key={key}
@@ -792,7 +799,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
         <span className={styles.stationThumb}>
           {st.kind === 'foryou' || st.kind === 'curated'
             ? <span className={styles.forYouIcon}><AudioLines size={20} /></span>
-            : <LazyImage src={st.thumbUrl} alt={st.title} className={styles.stationThumbImg} />}
+            : <LazyImage src={st.thumbUrl} alt={label} className={styles.stationThumbImg} />}
           {loadingId === st.id
             ? <span className={styles.thumbOverlay}><Loader2 size={18} className={styles.spin} /></span>
             : playingHere && (
@@ -802,11 +809,19 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
             )}
         </span>
         <span className={styles.stationText}>
-          <span className={styles.stationLabel}>{st.title}</span>
+          <span className={styles.stationLabel}>{label}</span>
           <span className={styles.stationKind}>{
             st.kind === 'curated'
-              ? `Подбор: ${builtMoods.map(id => MOOD_TAG_CATS.find(c => c.id === id)?.label).filter(Boolean).join(', ')}`
-              : st.kind === 'foryou' ? 'Персональная'
+              ? t('Curated: {moods}', {
+                moods: builtMoods
+                  .map(id => {
+                    const moodLabel = MOOD_TAG_CATS.find(c => c.id === id)?.label;
+                    return moodLabel ? t(moodLabel) : undefined;
+                  })
+                  .filter(Boolean)
+                  .join(', '),
+              })
+              : st.kind === 'foryou' ? t('Personal')
               : st.kind === 'sc' ? 'SoundCloud'
               : st.kind === 'yandex' ? 'Yandex Music'
               : 'YouTube Mix'
@@ -830,7 +845,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
       <div className={`${styles.filterStrip} ${curateOpen ? styles.filterStripOpen : ''}`}>
         <div className={styles.filterScrollArea}>
           {canScrollLeft && (
-            <button className={styles.filterArrow} onClick={() => scrollFilters(-1)} aria-label="Назад" type="button">
+            <button className={styles.filterArrow} onClick={() => scrollFilters(-1)} aria-label={t('Scroll left')} type="button">
               <ChevronLeft size={16} />
             </button>
           )}
@@ -846,15 +861,15 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
                 className={`${styles.filterPill} ${selectedFilter === cat.id ? styles.filterPillActive : ''}`}
                 style={{ '--mood-color': cat.color } as React.CSSProperties}
                 onClick={() => { if (!filterDrag.current.moved) setSelectedFilter(cat.id); }}
-                title={cat.label}
+                title={t(cat.label)}
               >
                 <EmojiText emoji={cat.emoji} className={styles.filterEmoji} />
-                <span className={styles.filterLabel}>{cat.label}</span>
+                <span className={styles.filterLabel}>{t(cat.label)}</span>
               </button>
             ))}
           </div>
           {canScrollRight && (
-            <button className={`${styles.filterArrow} ${styles.filterArrowRight}`} onClick={() => scrollFilters(1)} aria-label="Вперёд" type="button">
+            <button className={`${styles.filterArrow} ${styles.filterArrowRight}`} onClick={() => scrollFilters(1)} aria-label={t('Scroll right')} type="button">
               <ChevronRight size={16} />
             </button>
           )}
@@ -864,11 +879,11 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
             type="button"
             className={`${styles.curateChip} ${curateOpen ? styles.curateChipOn : ''}`}
             onClick={() => setCurateOpen(v => !v)}
-            title="Собрать свой микс по настроениям"
+            title={t('Build your own mood mix')}
             aria-expanded={curateOpen}
             aria-haspopup="dialog"
           >
-            + Подобрать
+            + {t('Curate')}
           </button>
           {curateOpen && (
             <CuratePanel
@@ -907,7 +922,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
                 i === 0 ? firstItemRef : i === allStations.length ? secondItemRef : undefined,
               ))}
               {stations.length === 0 && (
-                <p className={styles.listHint}>Включи SoundCloud в настройках — добавятся жанровые станции.</p>
+                <p className={styles.listHint}>{t('Enable SoundCloud in Settings to add genre stations.')}</p>
               )}
             </>
           )}
@@ -916,7 +931,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
 
       <main className={`${styles.stage} ${showLyrics ? styles.stageLyricsFocus : showQueue ? styles.stageLyrics : ''}`}>
         <div className={styles.stageInner}>
-          <div className={styles.stationBadge}>{useCurrentQueue ? 'Сейчас играет' : activeStation.title}</div>
+          <div className={styles.stationBadge}>{useCurrentQueue ? t('Now Playing') : stationTitle(activeStation)}</div>
 
           {track ? (
             <>
@@ -948,13 +963,13 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
                   {shuffleOn && (
                     <span className={styles.progressChip}>
                       <Shuffle size={11} />
-                      <span>SHUF</span>
+                      <span>{t('SHUF')}</span>
                     </span>
                   )}
                   {repeatState !== 'off' && (
                     <span className={`${styles.progressChip} ${styles.progressChipRepeat}`}>
                       {repeatState === 'one' ? <Repeat1 size={11} /> : <Repeat size={11} />}
-                      <span>{repeatState === 'one' ? 'ONE' : 'ALL'}</span>
+                      <span>{repeatState === 'one' ? t('ONE') : t('ALL')}</span>
                     </span>
                   )}
                 </div>
@@ -966,22 +981,22 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
                 <button
                   className={`${styles.ctrl} ${shuffleOn ? styles.ctrlActiveGood : ''}`}
                   onClick={onShuffle}
-                  title={shuffleOn ? 'Перемешивание включено' : 'Перемешать'}
+                  title={shuffleOn ? t('Shuffle on') : t('Shuffle')}
                 >
                   <Shuffle size={18} />
                 </button>
                 {/* Prev */}
-                <button className={styles.ctrl} onClick={() => player.prev()} title="Назад">
+                <button className={styles.ctrl} onClick={() => player.prev()} title={t('Previous')}>
                   <SkipBack size={20} fill="currentColor" />
                 </button>
                 {/* Play */}
-                <button className={styles.ctrlMain} onClick={onPrimary} title={isPlaying ? 'Пауза' : 'Играть'}>
+                <button className={styles.ctrlMain} onClick={onPrimary} title={isPlaying ? t('Pause') : t('Play')}>
                   {loadingId ? <Loader2 className={styles.spin} size={28} />
                     : isPlaying ? <Pause size={28} fill="currentColor" />
                     : <Play size={28} fill="currentColor" />}
                 </button>
                 {/* Next */}
-                <button className={styles.ctrl} onClick={() => player.next()} title="Вперёд">
+                <button className={styles.ctrl} onClick={() => player.next()} title={t('Next')}>
                   <SkipForward size={20} fill="currentColor" />
                 </button>
                 {/* Like */}
@@ -989,7 +1004,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
                   className={`${styles.ctrl} ${likeStatus === 'LIKE' ? styles.ctrlActiveGood : ''}`}
                   onClick={onLike}
                   disabled={likeAction !== null}
-                  title="Нравится"
+                  title={t('Like')}
                 >
                   {likeAction === 'like' ? <Loader2 size={18} className={styles.spin} /> : <Heart size={18} fill={likeStatus === 'LIKE' ? 'currentColor' : 'none'} />}
                 </button>
@@ -997,7 +1012,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
                 <button
                   className={`${styles.ctrl} ${repeatState !== 'off' ? styles.ctrlActiveGood : ''}`}
                   onClick={onRepeat}
-                  title={repeatState === 'off' ? 'Повтор выключен' : repeatState === 'all' ? 'Повтор всех' : 'Повтор одного'}
+                  title={repeatState === 'off' ? t('Repeat off') : repeatState === 'all' ? t('Repeat all') : t('Repeat one')}
                 >
                   {repeatState === 'all' ? <Repeat size={18} /> : repeatState === 'one' ? <Repeat1 size={18} /> : <Repeat size={18} strokeWidth={2.5} />}
                 </button>
@@ -1009,7 +1024,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
                   className={`${styles.ctrl} ${likeStatus === 'DISLIKE' && !noDislike ? styles.ctrlActiveBad : ''}`}
                   onClick={onDislike}
                   disabled={noDislike || likeAction !== null}
-                  title={noDislike ? `${isSc ? 'SoundCloud' : 'Yandex Music'} не поддерживает дизлайк` : 'Не нравится'}
+                  title={noDislike ? t('{source} does not support dislikes', { source: isSc ? 'SoundCloud' : 'Yandex Music' }) : t('Dislike')}
                 >
                   {likeAction === 'dislike' ? <Loader2 size={18} className={styles.spin} /> : <HeartCrack size={18} color={likeStatus === 'DISLIKE' && !noDislike ? 'var(--warning)' : noDislike ? 'rgba(255,255,255,0.25)' : undefined} />}
                 </button>
@@ -1020,7 +1035,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
                     setShowQueue(v => !v);
                     setShowLyrics(false);
                   }}
-                  title={showQueue ? 'Скрыть очередь' : 'Очередь воспроизведения'}
+                  title={showQueue ? t('Hide queue') : t('Playback queue')}
                 >
                   <ListMusic size={18} />
                 </button>
@@ -1031,7 +1046,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
                     setShowLyrics(v => !v);
                     setShowQueue(false);
                   }}
-                  title={showLyrics ? 'Скрыть текст' : 'Текст песни'}
+                  title={showLyrics ? t('Hide lyrics') : t('Track lyrics')}
                 >
                   <Mic2 size={18} />
                 </button>
@@ -1039,7 +1054,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
                 <button
                   className={styles.ctrl}
                   onClick={() => track && setOverrideTrack(track)}
-                  title="Скачать / заменить источник"
+                  title={t('Download / replace source')}
                 >
                   <HardDriveDownload size={18} />
                 </button>
@@ -1053,7 +1068,7 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
                 {loadingId ? <Loader2 className={styles.spin} size={30} /> : <Play size={30} fill="currentColor" />}
               </button>
               <p className={styles.emptyHint}>
-                {error || 'Выбери станцию слева — и поехали. Бесконечный поток под твой вкус.'}
+                {error || t('Pick a station on the left and go. Endless stream tailored to your taste.')}
               </p>
             </div>
           )}

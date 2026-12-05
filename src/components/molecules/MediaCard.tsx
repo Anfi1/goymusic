@@ -4,6 +4,7 @@ import { LazyImage } from '../atoms/LazyImage';
 import { Visualizer } from '../atoms/Visualizer';
 import { player } from '../../api/player';
 import { requestPrefetch, cancelPrefetchRequest } from '../../api/stream';
+import { useT } from '../../i18n';
 import styles from './MediaCard.module.css';
 
 export interface MediaCardProps {
@@ -59,6 +60,7 @@ export const MediaCard: React.FC<MediaCardProps> = React.memo(({
   artistPro,
   verified
 }) => {
+  const t = useT();
   const isArtist = type === 'artist' || round;
   const [isLocalLoading, setIsLocalLoading] = useState(false);
   const [isActiveState, setIsActiveState] = useState(false);
@@ -180,13 +182,13 @@ export const MediaCard: React.FC<MediaCardProps> = React.memo(({
           placeholder={<div className={styles.thumbPlaceholder} />}
         />
         {isPinned && (
-          <div className={styles.pinnedBadge} data-tooltip="Pinned">
+          <div className={styles.pinnedBadge} data-tooltip={t('Pinned')}>
             <Pin size={14} fill="currentColor" />
           </div>
         )}
         
         {isArtist && verified && (
-          <CheckCircle size={18} className={`verified-badge ${styles.verifiedBadge}`} data-tooltip="Verified" />
+          <CheckCircle size={18} className={`verified-badge ${styles.verifiedBadge}`} data-tooltip={t('Verified')} />
         )}
         
         
@@ -197,7 +199,7 @@ export const MediaCard: React.FC<MediaCardProps> = React.memo(({
         )}
 
         {!isArtist && onPlayClick && (
-          <button type="button" aria-label={`Play ${title}`}
+          <button type="button" aria-label={t('Play {title}', { title })}
             className={`${styles.playOverlay} ${isLoading ? styles.isLoading : ''}`} 
             onClick={handlePlayAction}
           >

@@ -4,6 +4,7 @@ import { IconButton } from '../atoms/IconButton';
 import { EqualizerMenu } from '../molecules/EqualizerMenu';
 import { getSearchSuggestions } from '../../api/yt';
 import { getSearchHistory, addToSearchHistory, removeFromSearchHistory } from '../../utils/searchHistory';
+import { useT } from '../../i18n';
 import styles from './TitleBar.module.css';
 
 interface TitleBarProps {
@@ -20,6 +21,7 @@ interface TitleBarProps {
 const NO_DRAG_STYLE = { 'WebkitAppRegion': 'no-drag' } as any;
 
 const WindowMaximizeButton = memo(() => {
+  const t = useT();
   const [isMaximized, setIsMaximized] = useState(false);
 
   useEffect(() => {
@@ -35,7 +37,7 @@ const WindowMaximizeButton = memo(() => {
       iconSize={isMaximized ? 10 : 12} 
       onClick={() => window.bridge.winMaximize()} 
       className={styles.controlBtn} 
-      title={isMaximized ? "Restore" : "Maximize"} 
+      title={isMaximized ? t('Restore') : t('Maximize')} 
     />
   );
 });
@@ -50,6 +52,7 @@ export const TitleBar: React.FC<TitleBarProps> = memo(({
   activeSearchQuery = '',
   isInitializing = false
 }) => {
+  const t = useT();
   const [searchQuery, setSearchQuery] = useState('');
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -171,7 +174,7 @@ export const TitleBar: React.FC<TitleBarProps> = memo(({
             iconSize={16} 
             onClick={onBack}
             disabled={!canGoBack}
-            title="Go Back"
+            title={t('Go Back')}
           />
         )}
         {!isInitializing && onRefresh && (
@@ -180,7 +183,7 @@ export const TitleBar: React.FC<TitleBarProps> = memo(({
             size={24} 
             iconSize={14} 
             onClick={onRefresh}
-            title="Refresh View"
+            title={t('Refresh View')}
           />
         )}
       </div>
@@ -201,8 +204,8 @@ export const TitleBar: React.FC<TitleBarProps> = memo(({
                   onFocus={handleFocus}
                   onChange={(e) => { setSearchQuery(e.target.value); setShowSuggestions(true); }}
                   onKeyDown={handleKeyDown}
-                  aria-label="Search songs and artists"
-                  placeholder="Search songs, artists..."
+                  aria-label={t('Search songs and artists')}
+                  placeholder={t('Search songs, artists...')}
                   className={styles.searchInput}
                 />
               </div>
@@ -213,7 +216,7 @@ export const TitleBar: React.FC<TitleBarProps> = memo(({
                 {isLoadingSuggestions && displayItems.length === 0 ? (
                   <div className={styles.suggestionLoading}>
                     <Loader2 size={12} className={styles.searchIconSpinner} />
-                    <span>Searching...</span>
+                    <span>{t('Searching...')}</span>
                   </div>
                 ) : displayItems.map((s, i) => {
                   const isHistory = history.includes(s);
@@ -233,7 +236,7 @@ export const TitleBar: React.FC<TitleBarProps> = memo(({
                           className={styles.suggestionDelete}
                           onClick={(e) => handleDeleteHistory(s, e)}
                           onMouseDown={(e) => e.stopPropagation()}
-                          aria-label="Удалить из истории"
+                          aria-label={t('Remove from history')}
                           type="button"
                         >
                           <X size={11} />
@@ -257,21 +260,21 @@ export const TitleBar: React.FC<TitleBarProps> = memo(({
           iconSize={14}
           onClick={onToggleTheme}
           className={styles.themeToggle}
-          title="Toggle Theme"
+          title={t('Toggle Theme')}
         />
         <div className={styles.divider} />
         <IconButton 
           icon={Minus} size={28} iconSize={14} 
           onClick={() => window.bridge.winMinimize()} 
           className={styles.controlBtn} 
-          title="Minimize" 
+          title={t('Minimize')} 
         />
         <WindowMaximizeButton />
         <IconButton 
           icon={X} size={28} iconSize={14} 
           onClick={() => window.bridge.winClose()} 
           className={`${styles.controlBtn} ${styles.closeBtn}`} 
-          title="Close" 
+          title={t('Close')} 
         />
       </div>
     </header>

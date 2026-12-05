@@ -1,4 +1,5 @@
 import { player } from './player';
+import { subscribeLang, t } from '../i18n';
 
 let initialized = false;
 let lastTrackId: string | null = null;
@@ -15,8 +16,8 @@ function updateMetadata() {
     if (track.id === lastTrackId) return;
     lastTrackId = track.id;
 
-    const artist = track.artists?.join(', ') || 'Неизвестный исполнитель';
-    const title = track.title || 'Без названия';
+    const artist = track.artists?.join(', ') || t('Unknown Artist');
+    const title = track.title || t('Untitled');
 
     const artwork: MediaImage[] = [];
     if (track.thumbUrl) {
@@ -109,6 +110,13 @@ export function initMediaSession() {
         if (event === 'state') handleStateEvent();
         else if (event === 'tick') handleTickEvent();
     }, { tick: true });
+
+    subscribeLang(() => {
+        if (player.currentTrack) {
+            lastTrackId = null;
+            updateMetadata();
+        }
+    });
 
     // Sync initial state
     handleStateEvent();

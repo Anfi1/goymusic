@@ -6,6 +6,7 @@ import { useToast } from '../atoms/Toast';
 import { useQueryClient } from '@tanstack/react-query';
 import { InputDialog } from '../molecules/InputDialog';
 import { ConfirmDialog } from '../molecules/ConfirmDialog';
+import { useT } from '../../i18n';
 
 interface PlaylistContextMenuProps {
   onSelect?: (playlist: YTMPlaylist) => void;
@@ -25,6 +26,7 @@ export interface PlaylistContextMenuRef {
  * </summary>
  */
 export const PlaylistContextMenu = forwardRef<PlaylistContextMenuRef, PlaylistContextMenuProps>(({ onSelect, onNavigateHome }, ref) => {
+  const t = useT();
   const [menuState, setMenuState] = useState<{
     x: number;
     y: number;
@@ -60,14 +62,14 @@ export const PlaylistContextMenu = forwardRef<PlaylistContextMenuRef, PlaylistCo
     if (newTitle && newTitle !== playlist.title) {
       const success = await editPlaylist(playlist.id, { title: newTitle });
       if (success) {
-        showToast('Playlist renamed', 'success');
+        showToast(t('Playlist renamed'), 'success');
         queryClient.invalidateQueries({ queryKey: ['library-playlists'] });
       } else {
-        showToast('Failed to rename playlist', 'error');
+        showToast(t('Failed to rename playlist'), 'error');
       }
     }
     handleClose();
-  }, [menuState, showToast, queryClient, handleClose]);
+  }, [menuState, showToast, queryClient, handleClose, t]);
 
   const handleDelete = useCallback(async () => {
     setIsDeleteOpen(false);
@@ -76,20 +78,20 @@ export const PlaylistContextMenu = forwardRef<PlaylistContextMenuRef, PlaylistCo
     
     const success = await deletePlaylist(playlist.id);
     if (success) {
-      showToast('Playlist deleted', 'success');
+      showToast(t('Playlist deleted'), 'success');
       queryClient.invalidateQueries({ queryKey: ['library-playlists'] });
       onNavigateHome?.();
     } else {
-      showToast('Failed to delete playlist', 'error');
+      showToast(t('Failed to delete playlist'), 'error');
     }
     handleClose();
-  }, [menuState, showToast, queryClient, handleClose, onNavigateHome]);
+  }, [menuState, showToast, queryClient, handleClose, onNavigateHome, t]);
 
   if (!menuState && !isRenameOpen && !isDeleteOpen) return null;
 
   const menuItems: ContextMenuItem[] = menuState ? [
     {
-      label: 'Play Now',
+      label: t('Play Now'),
       icon: Play,
       onClick: () => {
         onSelect?.(menuState.playlist);
@@ -97,12 +99,12 @@ export const PlaylistContextMenu = forwardRef<PlaylistContextMenuRef, PlaylistCo
       }
     },
     {
-      label: 'Rename',
+      label: t('Rename'),
       icon: Pencil,
       onClick: () => setIsRenameOpen(true)
     },
     {
-      label: 'Delete',
+      label: t('Delete'),
       icon: Trash2,
       isDanger: true,
       onClick: () => setIsDeleteOpen(true)
@@ -121,16 +123,16 @@ export const PlaylistContextMenu = forwardRef<PlaylistContextMenuRef, PlaylistCo
       )}
       <InputDialog
         isOpen={isRenameOpen}
-        title="Rename Playlist"
+        title={t('Rename Playlist')}
         defaultValue={menuState?.playlist.title}
         onConfirm={handleRename}
         onCancel={() => { setIsRenameOpen(false); handleClose(); }}
       />
       <ConfirmDialog
         isOpen={isDeleteOpen}
-        title="Delete Playlist"
-        message={`Are you sure you want to delete "${menuState?.playlist.title}"? This action cannot be undone.`}
-        confirmLabel="Delete"
+        title={t('Delete Playlist')}
+        message={t('Are you sure you want to delete "{title}"? This action cannot be undone.', { title: menuState?.playlist.title ?? '' })}
+        confirmLabel={t('Delete')}
         isDanger={true}
         onConfirm={handleDelete}
         onCancel={() => { setIsDeleteOpen(false); handleClose(); }}

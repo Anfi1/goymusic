@@ -1,5 +1,6 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
+import { useT } from '../../i18n';
 import styles from './ConfirmDialog.module.css';
 
 interface ConfirmDialogProps {
@@ -14,8 +15,9 @@ interface ConfirmDialogProps {
 }
 
 export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
-  isOpen, title, message, confirmLabel = 'Confirm', cancelLabel = 'Cancel', isDanger = false, onConfirm, onCancel
+  isOpen, title, message, confirmLabel, cancelLabel, isDanger = false, onConfirm, onCancel
 }) => {
+  const t = useT();
   if (!isOpen) return null;
 
   return createPortal(
@@ -24,13 +26,13 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         <h3 className={styles.title}>{title}</h3>
         <p className={styles.message}>{message}</p>
         <div className={styles.actions}>
-          <button className={styles.cancelBtn} onClick={onCancel}>{cancelLabel}</button>
+          <button className={styles.cancelBtn} onClick={onCancel}>{cancelLabel ?? t('Cancel')}</button>
           <button 
             className={`${styles.confirmBtn} ${isDanger ? styles.danger : ''}`} 
             onClick={onConfirm}
             autoFocus
           >
-            {confirmLabel}
+            {confirmLabel ?? t('Confirm')}
           </button>
         </div>
       </div>

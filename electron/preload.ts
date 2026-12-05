@@ -22,6 +22,17 @@ contextBridge.exposeInMainWorld('bridge', {
   winMaximize: () => ipcRenderer.send('win:maximize'),
   winFullscreen: () => ipcRenderer.send('win:fullscreen'),
   winClose: () => ipcRenderer.send('win:close'),
+  getCloseBehavior: () => ipcRenderer.invoke('win:get-close-behavior'),
+  setCloseBehavior: (closeImmediately: boolean) => ipcRenderer.invoke('win:set-close-behavior', closeImmediately),
+  setTrayLocale: (locale: 'en' | 'ru') => ipcRenderer.send('tray:set-locale', locale),
+  setTrayPlaybackState: (state: { isPlaying: boolean; hasTrack: boolean; title?: string; artist?: string }) =>
+    ipcRenderer.send('tray:set-playback-state', state),
+  onTrayAction: (callback: (action: 'toggle-play' | 'prev' | 'next') => void) => {
+    const listener = (_e: any, action: 'toggle-play' | 'prev' | 'next') => callback(action);
+    ipcRenderer.on('tray:action', listener);
+    return () => ipcRenderer.removeListener('tray:action', listener);
+  },
+  quitApp: () => ipcRenderer.send('app:quit'),
   winSetBackgroundMaterial: (material: 'mica' | 'acrylic') => ipcRenderer.send('win:set-background-material', material),
   setInterfaceScale: (percent: number) => {
     if (isInterfaceScale(percent)) webFrame.setZoomFactor(percent / 100)

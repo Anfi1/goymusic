@@ -7,6 +7,7 @@ import { LazyImage } from '../atoms/LazyImage';
 import { Skeleton } from '../atoms/Skeleton';
 import { MOOD_CATEGORIES, assignCategory, groupKey, MoodCategory } from '../../utils/moodCategories';
 import { EmojiText } from '../atoms/EmojiText';
+import { useT } from '../../i18n';
 import styles from './RadioView.module.css';
 
 // ─── Grouping ────────────────────────────────────────────────────────────────
@@ -53,6 +54,7 @@ function usePlayerIsPlaying() {
 interface GroupCardProps { groupName: string; mixes: YTMMix[]; activePlaylistId: string | null }
 
 const GroupCard: React.FC<GroupCardProps> = ({ groupName, mixes, activePlaylistId }) => {
+    const t = useT();
     const [expanded, setExpanded] = useState(false);
     const [loading, setLoading] = useState(false);
     const supermix = mixes.find(m => /супер|super/i.test(m.title)) ?? mixes[0];
@@ -85,7 +87,7 @@ const GroupCard: React.FC<GroupCardProps> = ({ groupName, mixes, activePlaylistI
                 </div>
                 <div className={styles.cardInfo}>
                     <span className={styles.cardTitle}>{groupName}</span>
-                    <span className={styles.cardSub}>{mixes.length > 1 ? `${mixes.length} варианта` : supermix.title}</span>
+                    <span className={styles.cardSub}>{mixes.length > 1 ? t('{n} option|{n} options', { n: mixes.length }) : supermix.title}</span>
                 </div>
             </div>
             {expanded && mixes.length > 1 && (
@@ -160,6 +162,7 @@ interface SimpleModeProps {
 }
 
 const SimpleMode: React.FC<SimpleModeProps> = ({ moodGroups, activePlaylistId }) => {
+    const t = useT();
     const [selectedCat, setSelectedCat] = useState<string>(() => {
         if (activePlaylistId) {
             for (const { category, mixes } of moodGroups) {
@@ -201,7 +204,7 @@ const SimpleMode: React.FC<SimpleModeProps> = ({ moodGroups, activePlaylistId })
                             onClick={() => setSelectedCat(category.id)}
                         >
                             <EmojiText emoji={category.emoji} className={styles.genreEmoji} />
-                            <span className={styles.genreLabel}>{category.label}</span>
+                            <span className={styles.genreLabel}>{t(category.label)}</span>
                             {isPlaying && <span className={styles.genrePlaying}><Volume2 size={11} /></span>}
                         </button>
                     );
@@ -237,31 +240,34 @@ const GroupCardSkeleton: React.FC = () => (
     </div>
 );
 
-const SimpleSkeleton: React.FC = () => (
-    <div className={styles.simpleLayout}>
-        <div className={styles.genreList}>
-            {MOOD_CATEGORIES.map((cat) => (
-                <button
-                    key={cat.id}
-                    className={styles.genrePill}
-                    style={{ '--mood-color': cat.color, opacity: 0.45, cursor: 'default', pointerEvents: 'none' } as React.CSSProperties}
-                    disabled
-                >
-                    <EmojiText emoji={cat.emoji} className={styles.genreEmoji} />
-                    <span className={styles.genreLabel}>{cat.label}</span>
-                </button>
-            ))}
+const SimpleSkeleton: React.FC = () => {
+    const t = useT();
+    return (
+        <div className={styles.simpleLayout}>
+            <div className={styles.genreList}>
+                {MOOD_CATEGORIES.map((cat) => (
+                    <button
+                        key={cat.id}
+                        className={styles.genrePill}
+                        style={{ '--mood-color': cat.color, opacity: 0.45, cursor: 'default', pointerEvents: 'none' } as React.CSSProperties}
+                        disabled
+                    >
+                        <EmojiText emoji={cat.emoji} className={styles.genreEmoji} />
+                        <span className={styles.genreLabel}>{t(cat.label)}</span>
+                    </button>
+                ))}
+            </div>
+            <div className={styles.mixGrid}>
+                {Array.from({ length: 6 }).map((_, i) => (
+                    <div key={i} className={styles.mixRow} style={{ cursor: 'default' }}>
+                        <Skeleton width={56} height={56} borderRadius={8} />
+                        <div style={{ flex: 1, marginLeft: 10 }}><Skeleton width="65%" height={13} borderRadius={4} /></div>
+                    </div>
+                ))}
+            </div>
         </div>
-        <div className={styles.mixGrid}>
-            {Array.from({ length: 6 }).map((_, i) => (
-                <div key={i} className={styles.mixRow} style={{ cursor: 'default' }}>
-                    <Skeleton width={56} height={56} borderRadius={8} />
-                    <div style={{ flex: 1, marginLeft: 10 }}><Skeleton width="65%" height={13} borderRadius={4} /></div>
-                </div>
-            ))}
-        </div>
-    </div>
-);
+    );
+};
 
 // ─── Main view ────────────────────────────────────────────────────────────────
 
@@ -272,6 +278,7 @@ function loadMode(): DisplayMode {
 }
 
 export const RadioView: React.FC = () => {
+    const t = useT();
     const [mode, setMode] = useState<DisplayMode>(loadMode);
     const activePlaylistId = useActivePlaylistId();
 
@@ -310,12 +317,12 @@ export const RadioView: React.FC = () => {
             <div className={styles.header}>
                 <div className={styles.headerIcon}><Radio size={28} /></div>
                 <div style={{ flex: 1 }}>
-                    <h2 className={styles.heading}>Миксы</h2>
-                    <p className={styles.subheading}>Персональные подборки на основе твоего вкуса</p>
+                    <h2 className={styles.heading}>{t('Mixes')}</h2>
+                    <p className={styles.subheading}>{t('Personal picks based on your taste')}</p>
                 </div>
-                <button className={styles.modeToggle} onClick={toggleMode} data-tooltip={mode === 'simple' ? 'Подробный вид' : 'Простой вид'}>
+                <button className={styles.modeToggle} onClick={toggleMode} data-tooltip={mode === 'simple' ? t('Detailed view') : t('Simple view')}>
                     {mode === 'simple' ? <LayoutGrid size={16} /> : <Sparkles size={16} />}
-                    <span>{mode === 'simple' ? 'Подробнее' : 'Просто'}</span>
+                    <span>{mode === 'simple' ? t('Detailed') : t('Simple')}</span>
                 </button>
             </div>
 
@@ -324,7 +331,7 @@ export const RadioView: React.FC = () => {
                     {Array.from({ length: 12 }).map((_, i) => <GroupCardSkeleton key={i} />)}
                 </div>
             ))}
-            {isError && <p className={styles.error}>Failed to load mixes.</p>}
+            {isError && <p className={styles.error}>{t('Failed to load mixes.')}</p>}
 
             {mode === 'simple' && moodGroups && (
                 <SimpleMode moodGroups={moodGroups} activePlaylistId={activePlaylistId} />

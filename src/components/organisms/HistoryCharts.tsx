@@ -6,6 +6,7 @@ import { getArtistDetail } from '../../api/yt';
 import { player } from '../../api/player';
 import { CoverPlaceholder } from '../atoms/CoverPlaceholder';
 import { X, Clock, Users, Music2, Disc } from 'lucide-react';
+import { useI18n, type TranslateFn } from '../../i18n';
 
 const CHART_COLORS = [
   'rgba(96,165,250,0.95)',
@@ -30,31 +31,31 @@ interface ChartDataItem {
   albumId?: string;
 }
 
-function formatSeconds(s: number) {
-  if (!s) return '0s';
+function formatSeconds(s: number, t: TranslateFn) {
+  if (!s) return t('{s}s', { s: 0 });
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const sec = Math.floor(s % 60);
-  if (h) return `${h}h ${m}m`;
-  if (m) return `${m}m ${sec}s`;
-  return `${sec}s`;
+  if (h) return t('{h}h {m}m', { h, m });
+  if (m) return t('{m}m {s}s', { m, s: sec });
+  return t('{s}s', { s: sec });
 }
 
-function formatTotalTime(total: number) {
+function formatTotalTime(total: number, t: TranslateFn) {
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   if (h >= 24) {
     const days = Math.floor(h / 24);
     const remainingHours = h % 24;
-    if (remainingHours > 0) return `${days}d ${remainingHours}h`;
-    return `${days}d`;
+    if (remainingHours > 0) return t('{d}d {h}h', { d: days, h: remainingHours });
+    return t('{d}d', { d: days });
   }
   if (h > 0) {
-    if (m > 0) return `${h}h ${m}m`;
-    return `${h}h`;
+    if (m > 0) return t('{h}h {m}m', { h, m });
+    return t('{h}h', { h });
   }
-  if (m > 0) return `${m}m`;
-  return `${Math.floor(total)}s`;
+  if (m > 0) return t('{m}m', { m });
+  return t('{s}s', { s: Math.floor(total) });
 }
 
 function makeShadowColor(color: string, alpha = 0.28) {
@@ -172,6 +173,7 @@ export default function HistoryCharts({
   onSelectAlbum?: (id: string) => void;
   onPlayTrack?: (track: YTMTrack) => void;
 }) {
+  const { t, lang } = useI18n();
   const [period, setPeriod] = useState('all');
   const [metric, setMetric] = useState<'artist' | 'tracks' | 'albums'>(
     'artist'
@@ -199,7 +201,7 @@ export default function HistoryCharts({
         width: btn.offsetWidth,
       });
     }
-  }, [period]);
+  }, [period, lang]);
 
   useEffect(() => {
     updateIndicator();
@@ -228,7 +230,7 @@ export default function HistoryCharts({
         const artistName =
           Array.isArray(h.track.artists) && h.track.artists.length
             ? h.track.artists[0]
-            : 'Unknown';
+            : t('Unknown');
         const artistId = h.track.artistIds?.[0];
         const key = artistId ? `artist:${artistId}` : `artist-label:${artistName}`;
         const title = artistName;
@@ -249,12 +251,15 @@ export default function HistoryCharts({
           });
         }
       } else if (metric === 'albums') {
-        const albumTitle = h.track.album || 'Unknown album';
-        const albumArtist = h.track.artists?.[0] || 'Unknown';
+        const rawAlbumTitle = h.track.album || '';
+        if (!rawAlbumTitle || rawAlbumTitle === 'Unknown album' || rawAlbumTitle === 'Unknown') {
+          return;
+        }
+        const albumArtist = h.track.artists?.[0] || t('Unknown');
         // Группируем по альбому + артист, чтобы не смешивать разных исполнителей
-        const albumId = h.track.albumId || `${albumTitle} - ${albumArtist}`;
+        const albumId = h.track.albumId || `${rawAlbumTitle} - ${albumArtist}`;
         const key = `album:${albumId}`;
-        const title = albumTitle;
+        const title = rawAlbumTitle;
         const subtitle = h.track.artists?.join(', ') || '';
         const existing = map.get(key);
         if (existing) {
@@ -272,7 +277,7 @@ export default function HistoryCharts({
           });
         }
       } else {
-        const title = h.track.title || 'Unknown';
+        const title = h.track.title || t('Unknown');
         const artists = h.track.artists?.join(', ') || '';
         const key = `track:${h.track.id}`;
         const subtitle = artists;
@@ -294,10 +299,7 @@ export default function HistoryCharts({
     });
 
     const arr = Array.from(map.values());
-    // Фильтруем "Unknown album" для графиков альбомов
-    const filteredArr = metric === 'albums' 
-      ? arr.filter(item => item.title !== 'Unknown album' && item.title !== 'Unknown')
-      : arr;
+    const filteredArr = arr;
     filteredArr.sort((a, b) => b.value - a.value);
     const totalValue = filteredArr.reduce((sum, item) => sum + item.value, 0) || 1;
     const maxSlices = 12;
@@ -318,16 +320,16 @@ export default function HistoryCharts({
     const other = totalValue - usedValue;
     if (other > 0) {
       const hiddenCount = filteredArr.length - top.length;
-      const itemLabel =
+      const moreKey =
         metric === 'artist'
-          ? 'artists'
+          ? '{n} more artist|{n} more artists'
           : metric === 'albums'
-            ? 'albums'
-            : 'tracks';
+            ? '{n} more album|{n} more albums'
+            : '{n} more track|{n} more tracks';
       top.push({
         key: 'other',
-        title: 'Other',
-        subtitle: `${hiddenCount} more ${itemLabel}`,
+        title: t('Other'),
+        subtitle: t(moreKey, { n: hiddenCount }),
         value: other,
         type:
           metric === 'tracks'
@@ -338,7 +340,7 @@ export default function HistoryCharts({
       });
     }
     return top;
-  }, [rawHistory, startTime, metric]);
+  }, [rawHistory, startTime, metric, t]);
 
   const total = useMemo(
     () => agg.reduce((s, a) => s + a.value, 0) || 1,
@@ -444,13 +446,13 @@ export default function HistoryCharts({
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="Listening Charts"
+      aria-label={t('Listening Charts')}
     >
       <div className={styles.chartsModal} onClick={(e) => e.stopPropagation()}>
         {/* Header with period picker */}
         <div className={styles.chartsHeader}>
           <div className={styles.chartsHeaderLeft}>
-            <h3>Listening Charts</h3>
+            <h3>{t('Listening Charts')}</h3>
             <div className={styles.periodPicker}>
               <div
                 className={styles.periodIndicator}
@@ -466,7 +468,7 @@ export default function HistoryCharts({
                   className={`${styles.periodBtn} ${period === p.value ? styles.periodBtnActive : ''}`}
                   onClick={() => setPeriod(p.value)}
                 >
-                  {p.label}
+                  {t(p.label)}
                 </button>
               ))}
             </div>
@@ -474,7 +476,7 @@ export default function HistoryCharts({
           <button
             className={styles.btnClose}
             onClick={onClose}
-            aria-label="Close"
+            aria-label={t('Close')}
           >
             <X size={18} />
           </button>
@@ -502,8 +504,8 @@ export default function HistoryCharts({
                   <Icon size={20} />
                 </div>
                 <div className={styles.metricInfo}>
-                  <div className={styles.metricLabel}>{m.label}</div>
-                  <div className={styles.metricDesc}>{m.description}</div>
+                  <div className={styles.metricLabel}>{t(m.label)}</div>
+                  <div className={styles.metricDesc}>{t(m.description)}</div>
                 </div>
               </button>
             );
@@ -565,7 +567,8 @@ export default function HistoryCharts({
                   const pct = Math.round((slice.value / total) * 100);
                   const showLabel = pct >= 5;
                   const tooltipText = `${slice.title} - ${pct}% ${formatSeconds(
-                    slice.value
+                    slice.value,
+                    t
                   )}`;
                   const sliceFill =
                     slice.key === 'other' ? 'rgba(145, 155, 190, 0.32)' : color;
@@ -677,7 +680,7 @@ export default function HistoryCharts({
                 fontSize={18}
                 fontWeight={700}
               >
-                {formatTotalTime(total)}
+                {formatTotalTime(total, t)}
               </text>
               <text
                 x={160}
@@ -687,7 +690,7 @@ export default function HistoryCharts({
                 fontSize={11}
                 opacity={0.6}
               >
-                {totalTracks} tracks
+                {t('{n} track|{n} tracks', { n: totalTracks })}
               </text>
             </svg>
           </div>
@@ -705,13 +708,13 @@ export default function HistoryCharts({
                 metric === 'tracks' &&
                 s.track?.id === currentTrackId &&
                 isPlaying
-                  ? 'Now playing'
+                  ? t('Now playing')
                   : metric === 'tracks' && s.track?.id === currentTrackId
-                    ? 'Current'
+                    ? t('Current')
                     : metric === 'albums' &&
                         s.albumId &&
                         s.albumId === currentAlbumId
-                      ? 'Current'
+                      ? t('Current')
                       : undefined;
               return (
                 <button
@@ -754,10 +757,10 @@ export default function HistoryCharts({
                     )}
                     <div className={styles.legendMeta}>
                       <Clock size={10} className={styles.legendClock} />
-                      {formatSeconds(s.value)} · {pct}%
+                      {formatSeconds(s.value, t)} - {pct}%
                       {statusText && (
                         <span className={styles.legendStatus}>
-                          · {statusText}
+                          - {statusText}
                         </span>
                       )}
                     </div>

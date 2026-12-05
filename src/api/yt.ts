@@ -1,6 +1,7 @@
 import { createCallId } from './callId';
 import type { TrackSource } from './source';
 import { markPopularTracks } from '../utils/popularTracks';
+import { t } from '../i18n';
 
 export interface YTMTrack {
     id: string;
@@ -181,7 +182,7 @@ async function pyCall(command: string, args: any = {}, signal?: AbortSignal) {
     let onAbort: (() => void) | null = null;
 
     if (signal) {
-        if (signal.aborted) return { status: 'error', message: 'Aborted' };
+        if (signal.aborted) return { status: 'error', message: t('Aborted') };
         onAbort = () => {
             (window as any).bridge.pyCancel(callId);
         };
@@ -192,7 +193,7 @@ async function pyCall(command: string, args: any = {}, signal?: AbortSignal) {
         const res = await (window as any).bridge.pyCall(command, { ...args, callId });
         
         if (!res) {
-            return { status: 'error', message: 'No response from bridge' };
+            return { status: 'error', message: t('No response from bridge') };
         }
 
         if (res.status === 'error') {
@@ -294,7 +295,7 @@ export async function getPlaylistTracks(
     const res = await pyCall('get_playlist_tracks', { playlistId, limit, continuation }, sig);
     const liked = playlistId === 'LM' || playlistId === 'VLLM';
     if (liked && (res.status !== 'ok' || !Array.isArray(res.tracks))) {
-        throw new Error(res.message || 'Liked Songs unavailable');
+        throw new Error(res.message || t('Liked Songs unavailable'));
     }
     if (res.status === 'ok') {
         return { 
@@ -392,7 +393,7 @@ export async function getArtistSongs(browseId: string, params?: string, signal?:
             continuation: res.continuation || null
         };
     }
-    return { tracks: [], continuation: null, error: res.message || 'Could not load this page' };
+    return { tracks: [], continuation: null, error: res.message || t('Could not load this page') };
 }
 
 export async function subscribeArtist(channelId: string): Promise<boolean> {
@@ -527,7 +528,7 @@ export interface TrackComment { author: string; text: string; likes: string; pub
 export async function getComments(track: YTMTrack, continuation?: string | null): Promise<{ description: string, comments: TrackComment[], continuation: string | null }> {
     const args = track.source === 'soundcloud' ? { scUrl: track.scUrl || track.id } : { videoId: track.id };
     const res = await pyCall('get_comments', { ...args, continuation });
-    if (res.status !== 'ok') throw new Error(res.message || 'Could not load comments');
+    if (res.status !== 'ok') throw new Error(res.message || t('Could not load comments'));
     return { description: res.description || '', comments: res.comments || [], continuation: res.continuation || null };
 }
 
@@ -592,7 +593,7 @@ export async function getContinuation(token: string, liked = false): Promise<{ t
         const hasCursor = res.continuation === null || (typeof res.continuation === 'string' && res.continuation.length > 0);
         const explicitPage = hasCursor && Number.isSafeInteger(res.unavailableCount) && res.unavailableCount >= 0;
         if (res.status !== 'ok' || !Array.isArray(res.tracks) || (!res.tracks.length && !explicitPage)) {
-            throw new Error(res.message || 'Liked Songs continuation unavailable');
+            throw new Error(res.message || t('Liked Songs continuation unavailable'));
         }
     }
     if (res.status === 'ok') {
@@ -620,7 +621,7 @@ export async function getMixedForYou(): Promise<YTMMix[]> {
 export async function yandexImportStreaming(token: string, startIndex: number = 0, signal?: AbortSignal): Promise<{ matched: number; notFound: number }> {
     const res = await pyCall('yandex_import_streaming', { token, startIndex }, signal);
     if (res.status === 'ok') return { matched: res.matched, notFound: res.notFound };
-    const err = new Error(res.message || 'Import failed');
+    const err = new Error(res.message || t('Import failed'));
     (err as any).processedCount = res.processedCount ?? startIndex;
     throw err;
 }
@@ -628,7 +629,7 @@ export async function yandexImportStreaming(token: string, startIndex: number = 
 export async function spotifyImportStreaming(token: string, startIndex: number = 0, signal?: AbortSignal): Promise<{ matched: number; notFound: number }> {
     const res = await pyCall('spotify_import_streaming', { token, startIndex }, signal);
     if (res.status === 'ok') return { matched: res.matched, notFound: res.notFound };
-    const err = new Error(res.message || 'Import failed');
+    const err = new Error(res.message || t('Import failed'));
     (err as any).processedCount = res.processedCount ?? startIndex;
     throw err;
 }

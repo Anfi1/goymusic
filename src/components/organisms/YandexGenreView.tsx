@@ -4,6 +4,7 @@ import { MediaCard } from '../molecules/MediaCard';
 import { MediaCardSkeleton } from '../molecules/MediaCardSkeleton';
 import { getYandexGenreStations, getYandexWaveTracks, YandexGenreStation } from '../../api/yandex';
 import { player } from '../../api/player';
+import { useT } from '../../i18n';
 import styles from './YandexGenreView.module.css';
 
 interface YandexGenreViewProps {
@@ -13,6 +14,7 @@ interface YandexGenreViewProps {
 }
 
 export const YandexGenreView: React.FC<YandexGenreViewProps> = ({ genreId, genreTitle, onBack }) => {
+  const t = useT();
   const [stations, setStations] = useState<YandexGenreStation[] | null>(null);
 
   useEffect(() => {
@@ -36,7 +38,7 @@ export const YandexGenreView: React.FC<YandexGenreViewProps> = ({ genreId, genre
           </button>
         )}
         <Disc size={24} className={styles.icon} />
-        <h1>{genreTitle || 'Genre'}</h1>
+        <h1>{genreTitle || t('Genre')}</h1>
       </div>
 
       {stations === null ? (
@@ -45,7 +47,7 @@ export const YandexGenreView: React.FC<YandexGenreViewProps> = ({ genreId, genre
         </div>
       ) : stations.length === 0 ? (
         <div className={styles.emptyState}>
-          <div className={styles.emptyText}>Станции не найдены</div>
+          <div className={styles.emptyText}>{t('No stations found')}</div>
         </div>
       ) : (
         <div className={styles.grid}>

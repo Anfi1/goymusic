@@ -3,6 +3,7 @@ import { LazyImage } from '../atoms/LazyImage';
 import { SourceBadge } from '../atoms/SourceBadge';
 import { CheckCircle } from 'lucide-react';
 import { resolveSource } from '../../api/source';
+import { useT } from '../../i18n';
 import styles from './ArtistCard.module.css';
 
 interface ArtistCardProps {
@@ -21,6 +22,7 @@ interface ArtistCardProps {
  * Adheres to the glassmorphic theme.
  */
 export const ArtistCard: React.FC<ArtistCardProps> = ({ id, name, thumbUrl, source, artistPro, verified, onClick }) => {
+  const t = useT();
   const isSc = resolveSource(source) === 'soundcloud';
   return (
     <button type="button" className={styles.card} onClick={onClick}>
@@ -32,8 +34,8 @@ export const ArtistCard: React.FC<ArtistCardProps> = ({ id, name, thumbUrl, sour
           placeholder={<div className={styles.thumbnailPlaceholder} />}
         />
         <div className={styles.badgesOverlay}>
-          {artistPro && <span className="pro-badge pro-badge--md" data-tooltip="Artist PRO"><span>★</span></span>}
-          {verified && <CheckCircle className={`verified-badge verified-badge--sm`} data-tooltip="Verified" />}
+          {artistPro && <span className="pro-badge pro-badge--md" data-tooltip={t('Artist PRO')}><span>★</span></span>}
+          {verified && <CheckCircle className={`verified-badge verified-badge--sm`} data-tooltip={t('Verified')} />}
         </div>
         {isSc && (
           <div

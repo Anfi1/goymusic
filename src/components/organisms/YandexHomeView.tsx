@@ -11,6 +11,7 @@ import {
   getYandexHomeGenres, getYandexNewPlaylists, YandexHomeGenre,
 } from '../../api/yandex';
 import { YTMTrack } from '../../api/yt';
+import { useT } from '../../i18n';
 import styles from './HomeView.module.css';
 
 interface ShelfProps<T> {
@@ -56,6 +57,7 @@ export const YandexHomeView: React.FC<{
   onSelectGenre: (genreId: string, title: string) => void;
   sourceToggle: React.ReactNode;
 }> = ({ onSelectAlbum, onSelectPlaylist, onSelectArtist, onSelectGenre, sourceToggle }) => {
+  const t = useT();
   const [waveTracks, setWaveTracks] = useState<YTMTrack[] | null>(null);
   const [releases, setReleases] = useState<YandexAlbumResult[] | null>(null);
   const [playlists, setPlaylists] = useState<YandexPlaylistResult[] | null>(null);
@@ -115,17 +117,17 @@ export const YandexHomeView: React.FC<{
     <div className={`${styles.container} ${styles.knownShelves} deck-scroll`}>
       {sourceToggle}
       <Shelf
-        title="Моя волна"
+        title={t('My Wave')}
         icon={AudioLines}
         items={waveTracks?.slice(0, 20) ?? waveTracks}
-        emptyText="Не удалось загрузить волну."
+        emptyText={t('Could not load My Wave.')}
         renderCard={songCards(playWave)}
       />
       <Shelf
-        title="Новинки"
+        title={t('New Releases')}
         icon={Sparkles}
         items={releases}
-        emptyText="Не удалось загрузить новинки."
+        emptyText={t('Could not load new releases.')}
         renderCard={(a) => (
           <MediaCard key={a.albumId} id={a.albumId} title={a.title} thumbUrl={a.thumbUrl}
             artists={a.artists?.length ? a.artists : (a.artist ? [a.artist] : [])}
@@ -135,26 +137,26 @@ export const YandexHomeView: React.FC<{
         )}
       />
       <Shelf
-        title="Мои плейлисты"
+        title={t('My Playlists')}
         icon={Library}
         items={playlists}
-        emptyText="Плейлистов пока нет."
+        emptyText={t('No playlists yet.')}
         renderCard={(pl) => (
           <MediaCard key={pl.id} id={pl.id} title={pl.title} thumbUrl={pl.thumbUrl}
-            description={pl.trackCount ? `${pl.trackCount} tracks` : undefined}
+            description={pl.trackCount ? t('{n} track|{n} tracks', { n: pl.trackCount }) : undefined}
             type="playlist" className={styles.card} onClick={() => onSelectPlaylist(yandexPlaylistRouteId('', pl.id), pl.title)} onPlayClick={() => playPlaylist(pl.id)} />
         )}
       />
       <Shelf
-        title="Любимые треки"
+        title={t('Liked Tracks')}
         icon={Heart}
         items={likedTracks?.slice(0, 20) ?? likedTracks}
-        emptyText="Лайков пока нет."
+        emptyText={t('No liked tracks yet.')}
         renderCard={songCards(playLiked)}
       />
       {(genres === null || genres.length > 0) && (
         <Shelf
-          title="Жанры и настроения"
+          title={t('Genres & Moods')}
           icon={Disc}
           items={genres}
           emptyText=""
@@ -166,7 +168,7 @@ export const YandexHomeView: React.FC<{
       )}
       {(newPlaylists === null || newPlaylists.length > 0) && (
         <Shelf
-          title="Новые плейлисты"
+          title={t('New Playlists')}
           icon={ListMusic}
           items={newPlaylists}
           emptyText=""

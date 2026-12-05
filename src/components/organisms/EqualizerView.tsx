@@ -5,6 +5,7 @@ import { EqualizerPresets } from '../molecules/EqualizerPresets';
 import styles from './EqualizerView.module.css';
 import { DEFAULT_Q } from '../../utils/equalizer';
 import { EqualizerCanvas } from '../molecules/EqualizerCanvas';
+import { useT } from '../../i18n';
 
 const FILTER_TYPES: BiquadFilterType[] = ['lowshelf', 'peaking', 'highshelf'];
 
@@ -12,6 +13,7 @@ const FILTER_TYPES: BiquadFilterType[] = ['lowshelf', 'peaking', 'highshelf'];
 // ── EqualizerView (full-screen page) ──
 
 export const EqualizerView: React.FC<{ onBack: () => void }> = () => {
+    const t = useT();
     const {
         state, bands, selectedBand, handleBandSelect, handleBandDrag, handleBandAdd, handleBandDelete,
         handleCurveAdjust, applyPreset, updateType, handleAddBand, handleReset,
@@ -20,7 +22,7 @@ export const EqualizerView: React.FC<{ onBack: () => void }> = () => {
     return (
         <div className={styles.container}>
             <div className={styles.header}>
-                <h1 className={styles.title}>Equalizer</h1>
+                <h1 className={styles.title}>{t('Equalizer')}</h1>
                 <div className={styles.spacer} />
                 <EqualizerPresets state={state} onApply={applyPreset} />
             </div>
@@ -41,8 +43,8 @@ export const EqualizerView: React.FC<{ onBack: () => void }> = () => {
                 {selectedBand !== null && selectedBand < bands.length ? (
                     <div className={styles.bandEditor}>
                         <div className={styles.info}>
-                            <span>Band {selectedBand + 1}</span>
-                            <span>{bands[selectedBand].gain.toFixed(1)}dB</span>
+                            <span>{t('Band {n}', { n: selectedBand + 1 })}</span>
+                            <span>{t('{gain} dB', { gain: bands[selectedBand].gain.toFixed(1) })}</span>
                         </div>
                         <div className={styles.qControl}>
                             <span>Q</span>
@@ -57,19 +59,19 @@ export const EqualizerView: React.FC<{ onBack: () => void }> = () => {
                             <span>{(bands[selectedBand].Q ?? DEFAULT_Q).toFixed(2)}</span>
                         </div>
                         <div className={styles.typeGrid}>
-                            {FILTER_TYPES.map(t => (
-                                <button key={t} className={`${styles.typeBtn} ${bands[selectedBand].type === t ? styles.typeActive : ''}`} onClick={() => updateType(t)}>
-                                    {t}
+                            {FILTER_TYPES.map(filterType => (
+                                <button key={filterType} className={`${styles.typeBtn} ${bands[selectedBand].type === filterType ? styles.typeActive : ''}`} onClick={() => updateType(filterType)}>
+                                    {t(filterType)}
                                 </button>
                             ))}
                         </div>
                     </div>
                 ) : (
-                    <p className={styles.hint}>Drag to move · Double-click to add a band · Scroll to adjust Q · Spectrum shown on background</p>
+                    <p className={styles.hint}>{t('Drag to move. Double-click to add a band. Scroll to adjust Q. Spectrum shown on background.')}</p>
                 )}
                 <div className={styles.bottomBar}>
-                    <button className={styles.addBandBtn} onClick={handleAddBand}><Plus size={14} /> Add band</button>
-                    <button className={styles.resetBtn} onClick={handleReset}><RotateCcw size={14} /> Reset</button>
+                    <button className={styles.addBandBtn} onClick={handleAddBand}><Plus size={14} /> {t('Add band')}</button>
+                    <button className={styles.resetBtn} onClick={handleReset}><RotateCcw size={14} /> {t('Reset')}</button>
                 </div>
             </div>
         </div>

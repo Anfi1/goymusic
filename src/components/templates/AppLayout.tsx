@@ -3,6 +3,7 @@ import { player } from '../../api/player';
 import { ChevronLeft } from 'lucide-react';
 import { IconButton } from '../atoms/IconButton';
 import { ErrorBoundary } from '../atoms/ErrorBoundary';
+import { useT } from '../../i18n';
 import styles from './AppLayout.module.css';
 
 interface AppLayoutProps {
@@ -75,6 +76,7 @@ export const AppLayout: React.FC<AppLayoutProps> = memo(({
   onBack,
   canGoBack = false
 }) => {
+  const t = useT();
   const thumb = useSyncExternalStore(subscribeToTrack, currentCover);
 
   return (
@@ -101,7 +103,7 @@ export const AppLayout: React.FC<AppLayoutProps> = memo(({
                   size={40}
                   iconSize={24}
                   variant="solid"
-                  title="Go Back"
+                  title={t('Go Back')}
                 />
               </div>
             )}
@@ -112,7 +114,7 @@ export const AppLayout: React.FC<AppLayoutProps> = memo(({
           
           <aside
             className={`${styles.rightSidebar} ${isQueueVisible && !hideRightPanel ? styles.visible : ''} ${hideRightPanel ? styles.hiddenPanel : ''}`}
-            aria-label="Playback panel"
+            aria-label={t('Playback panel')}
             inert={!isQueueVisible || hideRightPanel}
           >
             {rightPanel}

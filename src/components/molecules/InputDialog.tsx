@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
+import { useT } from '../../i18n';
 import styles from './InputDialog.module.css';
 
 interface InputDialogProps {
@@ -14,6 +15,7 @@ interface InputDialogProps {
 export const InputDialog: React.FC<InputDialogProps> = ({
   isOpen, title, defaultValue = '', placeholder, onConfirm, onCancel
 }) => {
+  const t = useT();
   const [value, setValue] = useState(defaultValue);
 
   useEffect(() => {
@@ -44,9 +46,9 @@ export const InputDialog: React.FC<InputDialogProps> = ({
           placeholder={placeholder}
         />
         <div className={styles.actions}>
-          <button className={styles.cancelBtn} onClick={onCancel}>Cancel</button>
+          <button className={styles.cancelBtn} onClick={onCancel}>{t('Cancel')}</button>
           <button className={styles.confirmBtn} onClick={handleConfirm} disabled={!value.trim()}>
-            OK
+            {t('OK')}
           </button>
         </div>
       </div>

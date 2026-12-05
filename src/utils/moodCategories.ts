@@ -7,20 +7,20 @@ export interface MoodCategory {
 }
 
 export const MOOD_CATEGORIES: MoodCategory[] = [
-  { id: 'all',       label: 'Все',               emoji: '✨', keywords: [],                                                      color: '#89b4fa' },
-  { id: 'personal',  label: 'Мой микс',          emoji: '🎵', keywords: ['мой микс', 'my mix'],                                  color: '#89b4fa' },
-  { id: 'happy',     label: 'Хорошее настроение', emoji: '😊', keywords: ['хорошего настроен', 'good mood'],                      color: '#a6e3a1' },
-  { id: 'sad',       label: 'Грустное',            emoji: '🌧', keywords: ['грустн', 'sad'],                                       color: '#89dceb' },
-  { id: 'sleep',     label: 'Сон',                 emoji: '🌙', keywords: ['для сна', 'sleep'],                                    color: '#b4befe' },
-  { id: 'chill',     label: 'Отдых',               emoji: '🌊', keywords: ['отдых', 'chill', 'романтич', 'romantic'],              color: '#94e2d5' },
-  { id: 'energy',    label: 'Энергия',             emoji: '⚡', keywords: ['фитнес', 'бодрост', 'fitness', 'energy'],             color: '#f9e2af' },
-  { id: 'party',     label: 'Вечеринка',           emoji: '🎉', keywords: ['вечеринк', 'party', 'коачелл'],                       color: '#f38ba8' },
-  { id: 'focus',     label: 'Концентрация',        emoji: '🎯', keywords: ['концентрац', 'focus'],                                 color: '#fab387' },
-  { id: 'throwback', label: 'Ностальгия',          emoji: '📼', keywords: ['архивн', 'риплей', 'replay', 'archiv'],               color: '#cba6f7' },
-  { id: 'discovery', label: 'Открытия',            emoji: '✨', keywords: ['рекоменд', 'новых релизов', 'new release', 'discover'], color: '#f5c2e7' },
-  { id: 'genre',     label: 'Жанровое',            emoji: '🎸', keywords: [],                                                      color: '#f2cdcd' },
-  { id: 'soundcloud',label: 'SoundCloud',          emoji: '☁️', keywords: [],                                                      color: '#ff7700' },
-  { id: 'yandex',    label: 'Yandex Music',        emoji: '🟡', keywords: [],                                                      color: '#ffcc00' },
+  { id: 'all',       label: 'All',          emoji: '✨', keywords: [],                                                      color: '#89b4fa' },
+  { id: 'personal',  label: 'My Mix',       emoji: '🎵', keywords: ['мой микс', 'my mix'],                                  color: '#89b4fa' },
+  { id: 'happy',     label: 'Good Mood',    emoji: '😊', keywords: ['хорошего настроен', 'good mood'],                      color: '#a6e3a1' },
+  { id: 'sad',       label: 'Sad',          emoji: '🌧', keywords: ['грустн', 'sad'],                                       color: '#89dceb' },
+  { id: 'sleep',     label: 'Sleep',        emoji: '🌙', keywords: ['для сна', 'sleep'],                                    color: '#b4befe' },
+  { id: 'chill',     label: 'Chill',        emoji: '🌊', keywords: ['отдых', 'chill', 'романтич', 'romantic'],              color: '#94e2d5' },
+  { id: 'energy',    label: 'Energy',       emoji: '⚡', keywords: ['фитнес', 'бодрост', 'fitness', 'energy'],             color: '#f9e2af' },
+  { id: 'party',     label: 'Party',        emoji: '🎉', keywords: ['вечеринк', 'party', 'коачелл'],                       color: '#f38ba8' },
+  { id: 'focus',     label: 'Focus',        emoji: '🎯', keywords: ['концентрац', 'focus'],                                 color: '#fab387' },
+  { id: 'throwback', label: 'Throwback',    emoji: '📼', keywords: ['архивн', 'риплей', 'replay', 'archiv'],               color: '#cba6f7' },
+  { id: 'discovery', label: 'Discovery',    emoji: '✨', keywords: ['рекоменд', 'новых релизов', 'new release', 'discover'], color: '#f5c2e7' },
+  { id: 'genre',     label: 'Genres',       emoji: '🎸', keywords: [],                                                      color: '#f2cdcd' },
+  { id: 'soundcloud',label: 'SoundCloud',   emoji: '☁️', keywords: [],                                                      color: '#ff7700' },
+  { id: 'yandex',    label: 'Yandex Music', emoji: '🟡', keywords: [],                                                      color: '#ffcc00' },
 ];
 
 export function groupKey(title: string): string {

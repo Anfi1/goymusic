@@ -60,9 +60,20 @@ function Wait-Until($description, [scriptblock]$condition, $seconds = 30) {
     } while ($clock.Elapsed.TotalSeconds -lt $seconds)
     throw "Timed out: $description"
 }
-function Start-App($label) {
+function Start-App($label, [string[]]$Arguments = @()) {
     # The installed exe and all its launches use the same default profile on this clean runner.
-    Start-Process $exe -PassThru -RedirectStandardError "$logs/$label.err" -RedirectStandardOutput "$logs/$label.out"
+    if ($Arguments.Count -gt 0) {
+        Start-Process $exe -ArgumentList $Arguments -PassThru -RedirectStandardError "$logs/$label.err" -RedirectStandardOutput "$logs/$label.out"
+    } else {
+        Start-Process $exe -PassThru -RedirectStandardError "$logs/$label.err" -RedirectStandardOutput "$logs/$label.out"
+    }
+}
+function Get-AppDataDir {
+    $match = Select-String -Path "$InstallDir/resources/app.log" -Pattern 'AppData:\s*(.+)$' -ErrorAction SilentlyContinue | Select-Object -Last 1
+    if ($match) {
+        return $match.Matches[0].Groups[1].Value.Trim()
+    }
+    return Join-Path $env:APPDATA 'GoyMusic'
 }
 function Get-Primaries {
     Get-CimInstance Win32_Process -Filter "Name='GoyMusic.exe'" | Where-Object {
@@ -86,6 +97,9 @@ function Close-App($primary) {
 }
 
 $marker = $null
+$configPath = $null
+$hadConfig = $false
+$originalConfig = $null
 try {
     $shell = New-Object -ComObject Shell.Application
     $links = @(foreach ($folder in 'Programs','CommonPrograms') {
@@ -136,6 +150,41 @@ try {
     if ($roots.Count -ne 1 -or $roots[0].ProcessId -ne $primary.Id -or $windows.Length -ne 1 -or $windows[0] -ne $hwnd) { throw 'Primary PID or main HWND changed after duplicate launches' }
     if ($backends.Count -ne 1 -or $backends[0].ParentProcessId -ne $primary.Id) { throw 'Expected one installed Python backend owned by the primary' }
     Write-Output "Primary PID $($primary.Id), HWND $hwnd, backend PID $($backends[0].ProcessId), AppUserModelID $appId"
+
+    # (a) Default WM_CLOSE hides window to tray while primary and Python backend stay alive,
+    # and a second-instance launch restores the same visible window.
+    $null = $primary.Handle
+    $primary.Refresh()
+    if (!$primary.CloseMainWindow()) { throw "WM_CLOSE (hide to tray) failed for primary $($primary.Id)" }
+    Wait-Until 'main window hidden to tray after default WM_CLOSE' { [GoyWindow]::Visible($primary.Id).Length -eq 0 }
+    $primary.Refresh()
+    if ($primary.HasExited) { throw "Primary $($primary.Id) exited on default WM_CLOSE instead of hiding to tray" }
+    $roots = @(Get-Primaries)
+    $backends = @(Get-Backends)
+    if ($roots.Count -ne 1 -or $roots[0].ProcessId -ne $primary.Id) { throw 'Primary process missing while hidden in tray' }
+    if ($backends.Count -ne 1 -or $backends[0].ParentProcessId -ne $primary.Id) { throw 'Python backend exited while hidden in tray' }
+
+    $trayRestore = Start-App 'tray-restore'
+    if (!$trayRestore.WaitForExit(15000) -or $trayRestore.ExitCode -ne 0) { throw "Tray-restore duplicate $($trayRestore.Id) did not exit cleanly" }
+    Wait-Until 'hidden window restored by second instance' { [GoyWindow]::Visible($primary.Id).Length -eq 1 }
+    $restoredWindows = [GoyWindow]::Visible($primary.Id)
+    if ($restoredWindows[0] -ne $hwnd) { throw 'Primary HWND changed after restoring from tray' }
+
+    # (b) With closeImmediately: true, WM_CLOSE exits GoyMusic.exe and python.exe cleanly.
+    $appDataDir = Get-AppDataDir
+    if (!(Test-Path $appDataDir)) { $null = New-Item -ItemType Directory -Force $appDataDir }
+    $configPath = Join-Path $appDataDir 'window-config.json'
+    $hadConfig = Test-Path $configPath
+    if ($hadConfig) {
+        $originalConfig = [IO.File]::ReadAllText($configPath)
+        $cfg = ($originalConfig -replace '^\uFEFF', '') | ConvertFrom-Json
+    } else {
+        $cfg = [pscustomobject]@{}
+    }
+    $cfg | Add-Member -NotePropertyName 'closeImmediately' -NotePropertyValue $true -Force
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($configPath, ($cfg | ConvertTo-Json -Compress), $utf8NoBom)
+
     Close-App $primary
 
     if (!$RelaunchedPid) {
@@ -152,4 +201,12 @@ try {
     throw
 } finally {
     if ($marker -and (Test-Path $marker)) { Remove-Item $marker }
+    if ($configPath) {
+        if ($hadConfig) {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [IO.File]::WriteAllText($configPath, $originalConfig, $utf8NoBom)
+        } elseif (Test-Path $configPath) {
+            Remove-Item $configPath -Force -ErrorAction SilentlyContinue
+        }
+    }
 }

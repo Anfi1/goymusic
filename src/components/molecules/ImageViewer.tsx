@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Copy } from 'lucide-react';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
+import { useT } from '../../i18n';
 import styles from './ImageViewer.module.css';
 
 export let globalOpenImageViewer: (url: string, title: string) => void = () => {};
 
 export const ImageViewer: React.FC = () => {
+  const t = useT();
   const [imgData, setImgData] = useState<{ url: string, title: string } | null>(null);
   const [isVisible, setIsVisible] = useState(false);
   const [ctxPos, setCtxPos] = useState<{ x: number; y: number } | null>(null);
@@ -70,7 +72,7 @@ export const ImageViewer: React.FC = () => {
   };
 
   const ctxItems: ContextMenuItem[] = [
-    { label: 'Copy Image', icon: Copy, onClick: handleCopyImage }
+    { label: t('Copy Image'), icon: Copy, onClick: handleCopyImage }
   ];
 
   return (

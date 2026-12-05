@@ -19,6 +19,7 @@ import { ScEnableModal } from './ScEnableModal';
 import styles from './SettingsView.module.css';
 import { deckDim, deckDimming, deckSpeed, deckSpeeds, deckTime, deckTimes, isDeckLayout, isDeckNyanEnabled, setDeckLayout, setDeckNyanEnabled, sidebarButtons, sidebarStyles, sidebarWidth, subscribeDesktopLayout } from '../../utils/desktopLayout';
 import { interfaceScales, isInterfaceScale, readInterfaceScale, setInterfaceScale } from '../../utils/interfaceScale';
+import { Lang, useI18n } from '../../i18n';
 import { Trash2, ShieldCheck, FolderOpen } from 'lucide-react';
 
 interface SettingsViewProps {
@@ -26,6 +27,8 @@ interface SettingsViewProps {
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
+    const { lang, setLang, t } = useI18n();
+    const [closeImmediately, setCloseImmediately] = useState(false);
     const deckEnabled = useSyncExternalStore(subscribeDesktopLayout, isDeckLayout);
     const nyanEnabled = useSyncExternalStore(subscribeDesktopLayout, isDeckNyanEnabled);
     const speed = useSyncExternalStore(subscribeDesktopLayout, deckSpeed.read);
@@ -78,6 +81,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
         (window as any).bridge.getSongsPath().then(setSongsPath);
     }, []);
 
+    useEffect(() => {
+        let alive = true;
+        (window as any).bridge?.getCloseBehavior?.()?.then((res: any) => {
+            if (!alive) return;
+            setCloseImmediately(typeof res === 'boolean' ? res : Boolean(res?.closeImmediately));
+        })?.catch(() => { /* ignore */ });
+        return () => { alive = false; };
+    }, []);
+
+    const handleToggleCloseBehavior = (checked: boolean) => {
+        setCloseImmediately(checked);
+        (window as any).bridge?.setCloseBehavior?.(checked)?.then((res: any) => {
+            if (res && typeof res.closeImmediately === 'boolean') {
+                setCloseImmediately(res.closeImmediately);
+            }
+        })?.catch(() => { /* ignore */ });
+    };
+
     const handleChangeSongsFolder = async () => {
         const picked = await (window as any).bridge.pickSongsFolder();
         if (!picked) return;
@@ -100,7 +121,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
         // и сброс, и обновление приложения.
         await streamCache.clearStreams();
         await (window as any).bridge.clearCache();
-        alert('Local player cache, stream links and logs cleared.');
+        alert(t('Local player cache, stream links and logs cleared.'));
     };
 
     const handleToggleRPC = () => {
@@ -227,7 +248,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                 }
             }
             window.dispatchEvent(new CustomEvent('app-toast', {
-                detail: { message: `Synced ${done}/${localOnly.length} local likes to SoundCloud`, type: done === localOnly.length ? 'success' : 'info' },
+                detail: { message: t('Synced {done}/{total} local likes to SoundCloud', { done, total: localOnly.length }), type: done === localOnly.length ? 'success' : 'info' },
             }));
             await loadScLocalOnlyIds();
             setScLocalCount(getScLocalOnlyCount());
@@ -264,7 +285,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
         setYandexError('');
         const code = await yandexAuthStart();
         if (!code) {
-            setYandexError('Failed to start device login.');
+            setYandexError(t('Failed to start device login.'));
             setYandexConnecting(false);
             return;
         }
@@ -275,7 +296,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
         const poll = async () => {
             if (yandexPollCancelled.current) return;
             if (Date.now() > deadline) {
-                setYandexError('Code expired — try again.');
+                setYandexError(t('Code expired - try again.'));
                 setYandexDeviceCode(null);
                 setYandexConnecting(false);
                 return;
@@ -339,24 +360,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
     };
 
     const clearLikedData = async () => {
-        if (confirm('This will delete all locally mirrored liked tracks. Metadata and sorting by album for Liked Songs will be unavailable until next sync. Continue?')) {
+        if (confirm(t('This will delete all locally mirrored liked tracks. Metadata and sorting by album for Liked Songs will be unavailable until next sync. Continue?'))) {
             await likedStore.clearAllTracks();
             await likedStore.clearYtImport();
             await likedStore.setVirtualCount(0);
-            alert('Liked songs cache cleared.');
+            alert(t('Liked songs cache cleared.'));
         }
     };
 
     const handleRestoreOverrides = async () => {
-        setRestoreProgress('Scanning...');
+        setRestoreProgress(t('Scanning...'));
         try {
             const count = await restoreOverridesFromFolder(
                 await tracksStore.getAllIds(),
                 (done, total) => setRestoreProgress(`${done}/${total}`),
             );
-            alert(count > 0 ? `Restored ${count} overrides.` : 'Nothing to restore: all files in the folder are already bound.');
+            alert(count > 0 ? t('Restored {count} overrides.', { count }) : t('Nothing to restore: all files in the folder are already bound.'));
         } catch (e: any) {
-            alert(`Restore failed: ${e?.message || e}`);
+            alert(t('Restore failed: {error}', { error: String(e?.message || e) }));
         } finally {
             setRestoreProgress(null);
         }
@@ -364,77 +385,109 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
 
     const handleResetOverrides = async () => {
         const ok = confirm(
-            'This will RESET all local track overrides (bindings).\n\n' +
-            'Only the links will be removed (files in Songs folder are NOT deleted).\n\n' +
-            'Press OK only if you understand why you need this.'
+            t('This will RESET all local track overrides (bindings).\n\nOnly the links will be removed (files in Songs folder are NOT deleted).\n\nPress OK only if you understand why you need this.')
         );
         if (!ok) return;
         await clearAllOverrides();
-        alert('Local overrides reset.');
+        alert(t('Local overrides reset.'));
     };
 
     return (
         <>
         <div className={styles.container}>
-            <h2 className={styles.title}>Settings</h2>
+            <h2 className={styles.title}>{t('Settings')}</h2>
 
-            <section className={styles.section} aria-labelledby="appearance-title">
-                <h3 id="appearance-title" className={styles.sectionTitle}>Appearance</h3>
-                <button type="button" className={styles.layoutButton} aria-pressed={deckEnabled}
-                    aria-describedby="layout-description" onClick={() => setDeckLayout(!deckEnabled)}>
-                    new Experement Layout
-                    <span aria-hidden="true">{deckEnabled ? 'On' : 'Off'}</span>
-                </button>
-                <p id="layout-description" className={styles.subtitle}>
-                    Use the Deck player layout. Switch off to return to the classic player.
-                </p>
+            <section className={styles.section} aria-labelledby="general-title">
+                <h3 id="general-title" className={styles.sectionTitle}>{t('General')}</h3>
                 <div className={styles.row}>
-                    <label htmlFor="sidebar-buttons">Sidebar buttons</label>
-                    <select className={styles.select} id="sidebar-buttons" value={buttons} onChange={e => sidebarButtons.set(e.target.value)}>
-                        {Object.entries(sidebarStyles).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                    <div className={styles.col}>
+                        <label htmlFor="app-language">{t('Language')}</label>
+                        <span id="language-description" className={styles.subtitle}>{t('Choose the application display language.')}</span>
+                    </div>
+                    <select
+                        id="app-language"
+                        aria-describedby="language-description"
+                        className={styles.select}
+                        value={lang}
+                        onChange={(e) => setLang(e.target.value as Lang)}
+                    >
+                        <option value="en">English</option>
+                        <option value="ru">Русский</option>
                     </select>
                 </div>
                 <div className={styles.row}>
-                    <label htmlFor="sidebar-width">Sidebar width</label>
+                    <div className={styles.col}>
+                        <span>{t('Close app immediately on window close')}</span>
+                        <span className={styles.subtitle}>{t('When off, closing the window hides GoyMusic to the system tray and keeps music playing.')}</span>
+                    </div>
+                    <label className={styles.switch}>
+                        <input
+                            type="checkbox"
+                            checked={closeImmediately}
+                            onChange={(e) => handleToggleCloseBehavior(e.target.checked)}
+                        />
+                        <span className={styles.slider}></span>
+                    </label>
+                </div>
+            </section>
+
+            <section className={styles.section} aria-labelledby="appearance-title">
+                <h3 id="appearance-title" className={styles.sectionTitle}>{t('Appearance')}</h3>
+                <button type="button" className={styles.layoutButton} aria-pressed={deckEnabled}
+                    aria-describedby="layout-description" onClick={() => setDeckLayout(!deckEnabled)}>
+                    {t('Experimental Deck Layout')}
+                    <span aria-hidden="true">{deckEnabled ? t('On') : t('Off')}</span>
+                </button>
+                <p id="layout-description" className={styles.subtitle}>
+                    {t('Use the Deck player layout. Switch off to return to the classic player.')}
+                </p>
+                <div className={styles.row}>
+                    <label htmlFor="sidebar-buttons">{t('Sidebar buttons')}</label>
+                    <select className={styles.select} id="sidebar-buttons" value={buttons} onChange={e => sidebarButtons.set(e.target.value)}>
+                        {Object.entries(sidebarStyles).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
+                    </select>
+                </div>
+                <div className={styles.row}>
+                    <label htmlFor="sidebar-width">{t('Sidebar width')}</label>
                     <select className={styles.select} id="sidebar-width" value={width} onChange={e => sidebarWidth.set(e.target.value)}>
-                        {Object.entries(sidebarStyles).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                        {Object.entries(sidebarStyles).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
                     </select>
                 </div>
                 {deckEnabled && (
                     <>
                         <div className={styles.row}>
-                            <label htmlFor="deck-dimming">Dimming</label>
+                            <label htmlFor="deck-dimming">{t('Dimming')}</label>
                             <select className={styles.select} id="deck-dimming" value={dim} onChange={e => deckDim.set(e.target.value)}>
-                                {Object.entries(deckDimming).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                                {Object.entries(deckDimming).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
                             </select>
                         </div>
                         <div className={styles.row}>
-                            <label htmlFor="deck-speed">Transition speed</label>
+                            <label htmlFor="deck-speed">{t('Transition speed')}</label>
                             <select className={styles.select} id="deck-speed" value={speed} onChange={e => deckSpeed.set(e.target.value)}>
-                                {Object.entries(deckSpeeds).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                                {Object.entries(deckSpeeds).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
                             </select>
                         </div>
                         <div className={styles.row}>
-                            <label htmlFor="deck-time">Playback time</label>
+                            <label htmlFor="deck-time">{t('Playback time')}</label>
                             <select className={styles.select} id="deck-time" value={time} onChange={e => deckTime.set(e.target.value)}>
-                                {Object.entries(deckTimes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                                {Object.entries(deckTimes).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
                             </select>
                         </div>
                         <button type="button" className={styles.nyanToggle} aria-pressed={nyanEnabled}
                             onClick={() => setDeckNyanEnabled(!nyanEnabled)}>
-                            Nyan Cat on the progress bar
-                            <span aria-hidden="true">{nyanEnabled ? 'On' : 'Off'}</span>
+                            {t('Nyan Cat on the progress bar')}
+                            <span aria-hidden="true">{nyanEnabled ? t('On') : t('Off')}</span>
                         </button>
                     </>
                 )}
             </section>
 
             <section className={styles.section} aria-labelledby="accessibility-title">
-                <h3 id="accessibility-title" className={styles.sectionTitle}>Accessibility</h3>
+                <h3 id="accessibility-title" className={styles.sectionTitle}>{t('Accessibility')}</h3>
                 <div className={`${styles.row} ${styles.scaleRow}`}>
                     <div className={styles.col}>
-                        <label htmlFor="interface-scale">Interface scale</label>
-                        <span id="scale-description" className={styles.subtitle}>Text, artwork and controls in windowed and full-screen mode.</span>
+                        <label htmlFor="interface-scale">{t('Interface scale')}</label>
+                        <span id="scale-description" className={styles.subtitle}>{t('Text, artwork and controls in windowed and full-screen mode.')}</span>
                     </div>
                     <select id="interface-scale" aria-describedby="scale-description" className={styles.select} value={scale} onChange={event => {
                         const next = Number(event.target.value);
@@ -449,33 +502,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
             </section>
 
             <div className={styles.section}>
-                <h3 className={styles.sectionTitle}>Imports</h3>
+                <h3 className={styles.sectionTitle}>{t('Imports')}</h3>
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Import from Yandex Music</span>
-                        <span className={styles.subtitle}>Like tracks on YouTube Music that match your Yandex Music likes.</span>
+                        <span>{t('Import from Yandex Music')}</span>
+                        <span className={styles.subtitle}>{t('Like tracks on YouTube Music that match your Yandex Music likes.')}</span>
                     </div>
                     <button className={styles.btnSecondary} onClick={() => setYandexModalOpen(true)}>
-                        Import
+                        {t('Import')}
                     </button>
                 </div>
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Import from Spotify</span>
-                        <span className={styles.subtitle}>Like tracks on YouTube Music that match your Spotify liked songs.</span>
+                        <span>{t('Import from Spotify')}</span>
+                        <span className={styles.subtitle}>{t('Like tracks on YouTube Music that match your Spotify liked songs.')}</span>
                     </div>
                     <button className={styles.btnSecondary} onClick={() => setSpotifyModalOpen(true)}>
-                        Import
+                        {t('Import')}
                     </button>
                 </div>
             </div>
 
             <div className={styles.section}>
-                <h3 className={styles.sectionTitle}>Integrations</h3>
+                <h3 className={styles.sectionTitle}>{t('Integrations')}</h3>
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Discord Rich Presence</span>
-                        <span className={styles.subtitle}>Show what you're listening to in Discord.</span>
+                        <span>{t('Discord Rich Presence')}</span>
+                        <span className={styles.subtitle}>{t("Show what you're listening to in Discord.")}</span>
                     </div>
                     <label className={styles.switch}>
                         <input
@@ -489,7 +542,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                 <div className={styles.row}>
                     <div className={styles.col}>
                         <span>SoundCloud</span>
-                        <span className={styles.subtitle}>Mix SoundCloud tracks into search & radio — no account or token required.</span>
+                        <span className={styles.subtitle}>{t('Mix SoundCloud tracks into search & radio - no account or token required.')}</span>
                     </div>
                     <label className={styles.switch}>
                         <input
@@ -503,15 +556,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                 {scEnabled && (
                     <div className={styles.row}>
                         <div className={styles.col}>
-                            <span>SoundCloud account {scAccount ? `— ${scAccount.username}` : '(optional)'}</span>
+                            <span>{scAccount ? t('SoundCloud account - {username}', { username: scAccount.username }) : t('SoundCloud account (optional)')}</span>
                             <span className={styles.subtitle}>
                                 {scAccount
-                                    ? 'Connected — likes & personal recommendations enabled.'
-                                    : 'Log in to like tracks on SoundCloud (recommended). Pasting a token only enables reading, not liking (blocked by SoundCloud bot-protection).'}
+                                    ? t('Connected - likes & personal recommendations enabled.')
+                                    : t('Log in to like tracks on SoundCloud (recommended). Pasting a token only enables reading, not liking (blocked by SoundCloud bot-protection).')}
                             </span>
                             {scError && (
                                 <span className={styles.subtitle} style={{ color: 'var(--danger)' }}>
-                                    Invalid token — check it and try again.
+                                    {t('Invalid token - check it and try again.')}
                                 </span>
                             )}
                         </div>
@@ -520,7 +573,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                                 <button
                                     onClick={handleScDisconnect}
                                     style={{ padding: '6px 14px', borderRadius: 6, border: '1px solid var(--border-color)', background: 'rgba(255,255,255,0.06)', color: 'var(--text-main)', cursor: 'pointer', fontSize: 13 }}
-                                >Disconnect</button>
+                                >{t('Disconnect')}</button>
                                 {scLocalCount > 0 && (
                                     <button
                                         onClick={handleScUploadLikes}
@@ -531,7 +584,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                                             color: '#fff', cursor: scUploading ? 'default' : 'pointer',
                                             fontSize: 13, opacity: scUploading ? 0.6 : 1, whiteSpace: 'nowrap'
                                         }}
-                                    >{scUploading ? 'Syncing...' : `Sync ${scLocalCount} local likes → SC`}</button>
+                                    >{scUploading ? t('Syncing...') : t('Sync {count} local likes -> SC', { count: scLocalCount })}</button>
                                 )}
                             </div>
                         ) : (
@@ -540,12 +593,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                                     onClick={handleScLogin}
                                     disabled={scConnecting}
                                     style={{ padding: '6px 14px', borderRadius: 6, border: 'none', background: 'var(--brand-soundcloud)', color: '#fff', cursor: scConnecting ? 'default' : 'pointer', fontSize: 13, opacity: scConnecting ? 0.6 : 1, whiteSpace: 'nowrap' }}
-                                >{scConnecting ? '...' : 'Log in to SoundCloud'}</button>
+                                >{scConnecting ? '...' : t('Log in to SoundCloud')}</button>
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', alignItems: 'flex-end' }}>
                                     <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
                                         <input
                                             type="password"
-                                            placeholder="or paste oauth_token"
+                                            placeholder={t('or paste oauth_token')}
                                             value={scTokenInput}
                                             onChange={(e) => setScTokenInput(e.target.value)}
                                             onKeyDown={(e) => { if (e.key === 'Enter') handleScConnect(); }}
@@ -555,11 +608,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                                             onClick={handleScConnect}
                                             disabled={scConnecting || !scTokenInput.trim()}
                                             style={{ padding: '6px 14px', borderRadius: 6, border: '1px solid var(--border-color)', background: 'rgba(255,255,255,0.06)', color: 'var(--text-main)', cursor: scConnecting ? 'default' : 'pointer', fontSize: 13, opacity: (scConnecting || !scTokenInput.trim()) ? 0.6 : 1 }}
-                                        >Use token</button>
+                                        >{t('Use token')}</button>
                                     </div>
                                     <input
                                         type="password"
-                                        placeholder="oauth_refresh_token (optional)"
+                                        placeholder={t('oauth_refresh_token (optional)')}
                                         value={scRefreshTokenInput}
                                         onChange={(e) => setScRefreshTokenInput(e.target.value)}
                                         onKeyDown={(e) => { if (e.key === 'Enter') handleScConnect(); }}
@@ -573,8 +626,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                 {scEnabled && (
                     <div className={styles.row}>
                         <div className={styles.col}>
-                            <span>Fast SoundCloud likes</span>
-                            <span className={styles.subtitle}>Use built-in Electron session without opening an external browser</span>
+                            <span>{t('Fast SoundCloud likes')}</span>
+                            <span className={styles.subtitle}>{t('Use built-in Electron session without opening an external browser')}</span>
                         </div>
                         <label className={styles.switch}>
                             <input
@@ -589,18 +642,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                 {scEnabled && scLikeMode === 'legacy' && (
                     <div className={styles.row}>
                         <div className={styles.col}>
-                            <span>Browser for SC likes</span>
+                            <span>{t('Browser for SC likes')}</span>
                             <span className={styles.subtitle} style={{ wordBreak: 'break-all' }}>
-                                {scBrowserPath || 'Auto (system default browser, or Chrome)'}
+                                {scBrowserPath || t('Auto (system default browser, or Chrome)')}
                             </span>
                         </div>
                         <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
                             <button className={styles.btnSecondary} onClick={handlePickScBrowser}>
-                                Browse...
+                                {t('Browse...')}
                             </button>
                             {scBrowserPath && (
                                 <button className={styles.btnSecondary} onClick={handleResetScBrowser}>
-                                    Reset
+                                    {t('Reset')}
                                 </button>
                             )}
                         </div>
@@ -609,7 +662,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                 <div className={styles.row}>
                     <div className={styles.col}>
                         <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}><YandexMusicIcon size={16} />Yandex Music</span>
-                        <span className={styles.subtitle}>Mix Yandex Music into search, radio & "Моя волна" — sign in via device code.</span>
+                        <span className={styles.subtitle}>{t('Mix Yandex Music into search, radio & My Wave - sign in via device code.')}</span>
                     </div>
                     <label className={styles.switch}>
                         <input
@@ -623,11 +676,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                 {yandexEnabled && (
                     <div className={styles.row}>
                         <div className={styles.col}>
-                            <span>Yandex account {yandexConnected ? `— ${yandexLogin}` : ''}</span>
+                            <span>{yandexConnected ? t('Yandex account - {login}', { login: yandexLogin }) : t('Yandex account')}</span>
                             <span className={styles.subtitle}>
                                 {yandexConnected
-                                    ? 'Connected — likes, "Моя волна" & streaming enabled.'
-                                    : 'Sign in required: Yandex Music has no anonymous API access, unlike SoundCloud.'}
+                                    ? t('Connected - likes, My Wave & streaming enabled.')
+                                    : t('Sign in required: Yandex Music has no anonymous API access, unlike SoundCloud.')}
                             </span>
                             {yandexError && (
                                 <span className={styles.subtitle} style={{ color: 'var(--danger)' }}>
@@ -636,14 +689,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                             )}
                             {yandexDeviceCode && (
                                 <span className={styles.subtitle} style={{ color: 'var(--warning)' }}>
-                                    Enter code{' '}
+                                    {t('Enter code')}{' '}
                                     <strong
                                         onClick={handleCopyYandexCode}
-                                        title="Click to copy"
+                                        title={t('Click to copy')}
                                         style={{ cursor: 'pointer', textDecoration: 'underline dotted', userSelect: 'all' }}
                                     >{yandexDeviceCode.userCode}</strong>
-                                    {yandexCodeCopied && <span style={{ color: 'var(--success)' }}> (copied!)</span>}
-                                    {' '}at {yandexDeviceCode.verificationUrl} (opened in browser)
+                                    {yandexCodeCopied && <span style={{ color: 'var(--success)' }}> ({t('copied!')})</span>}
+                                    {' '}{t('at {url} (opened in browser)', { url: yandexDeviceCode.verificationUrl })}
                                 </span>
                             )}
                         </div>
@@ -651,29 +704,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                             <button
                                 onClick={handleYandexDisconnect}
                                 style={{ padding: '6px 14px', borderRadius: 6, border: '1px solid var(--border-color)', background: 'rgba(255,255,255,0.06)', color: 'var(--text-main)', cursor: 'pointer', fontSize: 13 }}
-                            >Disconnect</button>
+                            >{t('Disconnect')}</button>
                         ) : yandexDeviceCode ? (
                             <button
                                 onClick={handleYandexCancelLogin}
                                 style={{ padding: '6px 14px', borderRadius: 6, border: '1px solid var(--border-color)', background: 'rgba(255,255,255,0.06)', color: 'var(--text-main)', cursor: 'pointer', fontSize: 13 }}
-                            >Cancel</button>
+                            >{t('Cancel')}</button>
                         ) : (
                             <button
                                 onClick={handleYandexLogin}
                                 disabled={yandexConnecting}
                                 style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '6px 14px', borderRadius: 6, border: 'none', background: '#ffee00', color: '#110503', fontWeight: 600, cursor: yandexConnecting ? 'default' : 'pointer', fontSize: 13, opacity: yandexConnecting ? 0.6 : 1, whiteSpace: 'nowrap' }}
-                            ><YandexMusicIcon size={14} />{yandexConnecting ? '...' : 'Log in to Yandex Music'}</button>
+                            ><YandexMusicIcon size={14} />{yandexConnecting ? '...' : t('Log in to Yandex Music')}</button>
                         )}
                     </div>
                 )}
             </div>
 
             <div className={styles.section}>
-                <h3 className={styles.sectionTitle}>Audio</h3>
+                <h3 className={styles.sectionTitle}>{t('Audio')}</h3>
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Loudness Normalization</span>
-                        <span className={styles.subtitle}>Automatically adjust volume to YouTube's target level (-14 LUFS).</span>
+                        <span>{t('Loudness Normalization')}</span>
+                        <span className={styles.subtitle}>{t("Automatically adjust volume to YouTube's target level (-14 LUFS).")}</span>
                     </div>
                     <label className={styles.switch}>
                         <input 
@@ -687,13 +740,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
             </div>
 
             <div className={styles.section}>
-                <h3 className={styles.sectionTitle}>Data & Privacy</h3>
+                <h3 className={styles.sectionTitle}>{t('Data & Privacy')}</h3>
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Mirror Liked Songs</span>
+                        <span>{t('Mirror Liked Songs')}</span>
                         <span className={styles.subtitle}>
-                            Store a local copy of your liked tracks. <br/>
-                            <strong style={{ color: 'var(--accent)' }}>Required for "By Album" sorting and proper History tracking.</strong>
+                            {t('Store a local copy of your liked tracks.')} <br/>
+                            <strong style={{ color: 'var(--accent)' }}>{t('Required for "By Album" sorting and proper History tracking.')}</strong>
                         </span>
                     </div>
                     <label className={styles.switch}>
@@ -709,12 +762,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
 
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Clear Liked Cache</span>
-                        <span className={styles.subtitle}>Delete local mirror of Liked Songs database.</span>
+                        <span>{t('Clear Liked Cache')}</span>
+                        <span className={styles.subtitle}>{t('Delete local mirror of Liked Songs database.')}</span>
                     </div>
                     <button className={styles.btnDanger} onClick={clearLikedData}>
                         <Trash2 size={14} style={{ marginRight: '6px' }} />
-                        Clear
+                        {t('Clear')}
                     </button>
                 </div>
 
@@ -722,8 +775,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
 
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Enable Local History</span>
-                        <span className={styles.subtitle}>Save your listening history locally using IndexedDB.</span>
+                        <span>{t('Enable Local History')}</span>
+                        <span className={styles.subtitle}>{t('Save your listening history locally using IndexedDB.')}</span>
                     </div>
                     <label className={styles.switch}>
                         <input 
@@ -737,8 +790,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
 
                 <div className={`${styles.row} ${!historyEnabled ? styles.disabled : ''}`}>
                     <div className={styles.col}>
-                        <span>Auto-Cleanup</span>
-                        <span className={styles.subtitle}>Automatically remove old history entries.</span>
+                        <span>{t('Auto-Cleanup')}</span>
+                        <span className={styles.subtitle}>{t('Automatically remove old history entries.')}</span>
                     </div>
                     <select 
                         className={styles.select}
@@ -746,112 +799,112 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                         onChange={(e) => handleCleanupChange(e.target.value as any)}
                         disabled={!historyEnabled}
                     >
-                        <option value="none">Keep Forever</option>
-                        <option value="weekly">Older than 1 week</option>
-                        <option value="monthly">Older than 1 month</option>
-                        <option value="yearly">Older than 1 year</option>
+                        <option value="none">{t('Keep Forever')}</option>
+                        <option value="weekly">{t('Older than 1 week')}</option>
+                        <option value="monthly">{t('Older than 1 month')}</option>
+                        <option value="yearly">{t('Older than 1 year')}</option>
                     </select>
                 </div>
 
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Clear All History</span>
-                        <span className={styles.subtitle}>Permanently delete all tracks from local history.</span>
+                        <span>{t('Clear All History')}</span>
+                        <span className={styles.subtitle}>{t('Permanently delete all tracks from local history.')}</span>
                     </div>
                     <button 
                         className={styles.btnDanger} 
                         onClick={async () => {
-                            if (confirm('Are you sure you want to clear your local history?')) {
+                            if (confirm(t('Are you sure you want to clear your local history?'))) {
                                 await historyStore.clearAll();
-                                alert('History cleared.');
+                                alert(t('History cleared.'));
                             }
                         }}
                     >
                         <Trash2 size={16} style={{ marginRight: '8px' }} />
-                        Clear
+                        {t('Clear')}
                     </button>
                 </div>
             </div>
 
             <div className={styles.section}>
-                <h3 className={styles.sectionTitle}>Local Storage</h3>
+                <h3 className={styles.sectionTitle}>{t('Local Storage')}</h3>
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Songs Folder</span>
+                        <span>{t('Songs Folder')}</span>
                         <span className={styles.subtitle} style={{ wordBreak: 'break-all' }}>{songsPath || '...'}</span>
                     </div>
                     <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
                         <button className={styles.btnSecondary} onClick={() => (window as any).bridge.openSongsFolder()}>
                             <FolderOpen size={14} style={{ marginRight: '6px' }} />
-                            Open
+                            {t('Open')}
                         </button>
                         <button className={styles.btnSecondary} onClick={handleChangeSongsFolder}>
-                            Change
+                            {t('Change')}
                         </button>
                         <button className={styles.btnSecondary} onClick={handleResetSongsFolder}>
-                            Reset
+                            {t('Reset')}
                         </button>
                     </div>
                 </div>
                 {pathWarning && (
                     <div className={styles.row} style={{ flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
                         <span className={styles.subtitle} style={{ color: 'var(--warning)' }}>
-                            Folder changed. Files from the old folder must be moved manually, otherwise overrides will stop working.
+                            {t('Folder changed. Files from the old folder must be moved manually, otherwise overrides will stop working.')}
                         </span>
                     </div>
                 )}
                 <div className={styles.row}>
                     <span className={styles.subtitle}>
-                        If saving fails, run the app as administrator or choose a folder that doesn't require admin rights.
+                        {t("If saving fails, run the app as administrator or choose a folder that doesn't require admin rights.")}
                     </span>
                 </div>
 
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Restore Local Overrides</span>
+                        <span>{t('Restore Local Overrides')}</span>
                         <span className={styles.subtitle}>
-                            Rebinds files from the Songs folder to their tracks, e.g. after reinstalling the app.
+                            {t('Rebinds files from the Songs folder to their tracks, e.g. after reinstalling the app.')}
                         </span>
                     </div>
                     <button className={styles.btnSecondary} onClick={handleRestoreOverrides} disabled={restoreProgress !== null}>
-                        {restoreProgress ?? 'Restore'}
+                        {restoreProgress ?? t('Restore')}
                     </button>
                 </div>
 
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Reset Local Overrides</span>
+                        <span>{t('Reset Local Overrides')}</span>
                         <span className={styles.subtitle} style={{ color: 'var(--danger)' }}>
-                            Dangerous: clears all bindings. Click only if you know why you need this.
+                            {t('Dangerous: clears all bindings. Click only if you know why you need this.')}
                         </span>
                     </div>
                     <button className={styles.btnDanger} onClick={handleResetOverrides}>
                         <Trash2 size={14} style={{ marginRight: '6px' }} />
-                        Reset
+                        {t('Reset')}
                     </button>
                 </div>
             </div>
 
             <section className={styles.section} aria-labelledby="updates-title">
-                <h3 id="updates-title" className={styles.sectionTitle}>Updates</h3>
+                <h3 id="updates-title" className={styles.sectionTitle}>{t('Updates')}</h3>
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Current version</span>
+                        <span>{t('Current version')}</span>
                         <span className={styles.subtitle}>
-                            {updateState.currentVersion ? `Version ${updateState.currentVersion}` : 'Version unknown'}
+                            {updateState.currentVersion ? t('Version {version}', { version: updateState.currentVersion }) : t('Version unknown')}
                         </span>
                         {updateState.status === 'checking' && (
-                            <span className={styles.subtitle}>Checking for updates...</span>
+                            <span className={styles.subtitle}>{t('Checking for updates...')}</span>
                         )}
                         {updateState.isDevBuild && updateState.status !== 'checking' && (
-                            <span className={styles.subtitle}>Update checks are available in installed builds.</span>
+                            <span className={styles.subtitle}>{t('Update checks are available in installed builds.')}</span>
                         )}
                         {updateState.status === 'up-to-date' && !updateState.isDevBuild && (
-                            <span className={`${styles.subtitle} ${styles.updateStatusSuccess}`}>Up to date</span>
+                            <span className={`${styles.subtitle} ${styles.updateStatusSuccess}`}>{t('Up to date')}</span>
                         )}
                         {updateState.status === 'error' && (
                             <span className={`${styles.subtitle} ${styles.updateStatusError}`}>
-                                {updateState.errorMessage || 'Failed to check for updates.'}
+                                {updateState.errorMessage || t('Failed to check for updates.')}
                             </span>
                         )}
                     </div>
@@ -866,19 +919,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                         }
                     >
                         {updateState.status === 'checking'
-                            ? 'Checking...'
+                            ? t('Checking...')
                             : updateState.status === 'error'
-                                ? 'Retry'
-                                : 'Check for updates'}
+                                ? t('Retry')
+                                : t('Check for updates')}
                     </button>
                 </div>
 
                 {updateState.status === 'available' && (
                     <div className={styles.row}>
                         <div className={styles.col}>
-                            <span>Update available</span>
+                            <span>{t('Update available')}</span>
                             <span className={styles.subtitle}>
-                                Version {updateState.availableVersion} is ready to download.
+                                {t('Version {version} is ready to download.', { version: updateState.availableVersion || '' })}
                             </span>
                         </div>
                         <button
@@ -886,7 +939,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                             className={styles.btnPrimary}
                             onClick={() => { void updateStore.downloadUpdate(); }}
                         >
-                            Download update
+                            {t('Download update')}
                         </button>
                     </div>
                 )}
@@ -894,12 +947,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                 {updateState.status === 'downloading' && (
                     <div className={styles.row}>
                         <div className={`${styles.col} ${styles.updateProgressCol}`}>
-                            <span>Downloading update</span>
+                            <span>{t('Downloading update')}</span>
                             <span className={styles.subtitle}>{updateState.progress}%</span>
                             <div
                                 className={styles.updateProgressBar}
                                 role="progressbar"
-                                aria-label="Downloading update"
+                                aria-label={t('Downloading update')}
                                 aria-valuemin={0}
                                 aria-valuemax={100}
                                 aria-valuenow={updateState.progress}
@@ -916,9 +969,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                 {updateState.status === 'downloaded' && (
                     <div className={styles.row}>
                         <div className={styles.col}>
-                            <span>Update ready</span>
+                            <span>{t('Update ready')}</span>
                             <span className={styles.subtitle}>
-                                Version {updateState.availableVersion || 'new'} has been downloaded.
+                                {t('Version {version} has been downloaded.', { version: updateState.availableVersion || t('new') })}
                             </span>
                         </div>
                         <button
@@ -926,30 +979,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                             className={styles.btnPrimary}
                             onClick={() => { void updateStore.installUpdate(); }}
                         >
-                            Restart and install
+                            {t('Restart and install')}
                         </button>
                     </div>
                 )}
             </section>
 
             <div className={styles.section}>
-                <h3 className={styles.sectionTitle}>Maintenance</h3>
+                <h3 className={styles.sectionTitle}>{t('Maintenance')}</h3>
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Clear App Cache</span>
-                        <span className={styles.subtitle}>Frees up local queue, session state and cached stream links.</span>
+                        <span>{t('Clear App Cache')}</span>
+                        <span className={styles.subtitle}>{t('Frees up local queue, session state and cached stream links.')}</span>
                     </div>
-                    <button className={styles.btnSecondary} onClick={clearCache}>Clear</button>
+                    <button className={styles.btnSecondary} onClick={clearCache}>{t('Clear')}</button>
                 </div>
                 <div className={styles.row}>
                     <div className={styles.col}>
-                        <span>Log out from YouTube</span>
-                        <span className={styles.subtitle}>Deletes login cookies and restarts the app.</span>
+                        <span>{t('Log out from YouTube')}</span>
+                        <span className={styles.subtitle}>{t('Deletes login cookies and restarts the app.')}</span>
                     </div>
                     <button className={styles.btnDanger} onClick={() => {
                         clearTokens();
                         onLogout();
-                    }}>Logout</button>
+                    }}>{t('Logout')}</button>
                 </div>
             </div>
         </div>

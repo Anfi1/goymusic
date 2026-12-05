@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, shell, session, screen, dialog } from 'electron'
+import { app, BrowserWindow, ipcMain, shell, session, screen, dialog, Tray, Menu, nativeImage, autoUpdater as electronAutoUpdater } from 'electron'
 import { join, dirname } from 'path'
 import { pathToFileURL } from 'url'
 import { spawn, exec, ChildProcess } from 'child_process'
@@ -7,6 +7,14 @@ import { writeFileSync, appendFileSync, existsSync, mkdirSync, readFileSync, cop
 import * as DiscordRPC from 'discord-rpc'
 import { autoUpdater, NsisUpdater } from 'electron-updater'
 import { createScLikesController, type ScLikeRequest, type ScRefreshRequest, type ScSetTokensRequest } from './scLikes'
+import {
+  createTrayController,
+  getMainDialogStrings,
+  isValidWindowBounds,
+  saveValidWindowConfig,
+  showMainWindow,
+  type TrayPlaybackState,
+} from './trayController'
 
 process.env.DIST = join(__dirname, '../dist')
 process.env.PUBLIC = app.isPackaged ? process.env.DIST : join(__dirname, '../public')
@@ -18,8 +26,10 @@ if (process.platform === 'win32') {
   app.on('browser-window-created', (_event, window) => window.setAppDetails({ appId: windowsAppId }))
 }
 
+let isQuitting = false
 let isShuttingDown = false
 let installRequested = false
+const forceQuitOnClose = process.argv.includes('--quit-on-close')
 
 let win: BrowserWindow | null
 let pyProc: ChildProcess | null
@@ -106,6 +116,7 @@ if (!gotTheLock) {
 
     createPyProc()
     createWindow()
+    trayController.initTray()
     initRPC()
     initAutoUpdater()
 
@@ -118,9 +129,7 @@ if (!gotTheLock) {
 function activatePrimary(argv: string[]) {
   const primary = getLiveMainWindow()
   if (!primary || installRequested) return
-  if (primary.isMinimized()) primary.restore()
-  primary.show()
-  primary.focus()
+  showMainWindow(primary)
   const url = argv.find(arg => arg.startsWith('goymusic://'))
   if (!url) return
   const deliver = () => {
@@ -411,6 +420,10 @@ function initAutoUpdater() {
     getLiveMainWindow()?.webContents.send('update:error', { message: err.message })
   })
 
+  electronAutoUpdater.on('before-quit-for-update', () => {
+    isQuitting = true
+  })
+
   const safeCheck = () => {
     if (isShuttingDown) return
     autoUpdater.checkForUpdates().catch((err: any) => {
@@ -429,7 +442,7 @@ function getWindowConfigPath() {
 function readWindowConfig(): any {
   const p = getWindowConfigPath();
   try {
-    if (existsSync(p)) return JSON.parse(readFileSync(p, 'utf8'));
+    if (existsSync(p)) return JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
   } catch (e) {
     logToFile(`Failed to read window config: ${e}`);
   }
@@ -447,14 +460,42 @@ function writeWindowConfig(cfg: any) {
 function saveWindowConfig() {
   if (!win) return;
   try {
-    const bounds = win.getBounds();
-    const isMaximized = win.isMaximized();
-    const prev = readWindowConfig();
-    writeWindowConfig({ ...prev, ...bounds, isMaximized });
+    saveValidWindowConfig(win, readWindowConfig, writeWindowConfig);
   } catch (e) {
     logToFile(`Failed to save window config: ${e}`);
   }
 }
+
+function resolveTrayIcon() {
+  const primaryPath = app.isPackaged
+    ? join(process.resourcesPath, 'icon.ico')
+    : join(__dirname, '../build/icon.ico');
+  if (existsSync(primaryPath)) {
+    const ico = nativeImage.createFromPath(primaryPath);
+    if (!ico.isEmpty()) return ico;
+  }
+  return nativeImage.createFromPath(join(process.env.PUBLIC!, 'icon.png'));
+}
+
+const trayController = createTrayController({
+  createTray: () => new Tray(resolveTrayIcon()),
+  buildMenu: (template) => Menu.buildFromTemplate(template as Electron.MenuItemConstructorOptions[]),
+  getMainWindow: () => win,
+  readConfig: readWindowConfig,
+  writeConfig: writeWindowConfig,
+  sendTrayAction: (action) => {
+    getLiveMainWindow()?.webContents.send('tray:action', action);
+  },
+  onQuitRequested: () => {
+    isQuitting = true;
+    app.quit();
+  },
+  isQuitting: () => isQuitting,
+  isShuttingDown: () => isShuttingDown,
+  isInstallRequested: () => installRequested,
+  getDefaultLocale: () => (app.getLocale().toLowerCase().startsWith('ru') ? 'ru' : 'en'),
+  forceQuitOnClose,
+});
 
 function createWindow() {
   let windowState = {
@@ -467,17 +508,20 @@ function createWindow() {
 
   // Try to load saved state
   try {
-    const configPath = getWindowConfigPath();
-    if (existsSync(configPath)) {
-      const saved = JSON.parse(require('fs').readFileSync(configPath, 'utf8'));
-      windowState = { ...windowState, ...saved };
+    const saved = readWindowConfig();
+    if (isValidWindowBounds(saved)) {
+      windowState.x = saved.x;
+      windowState.y = saved.y;
+      windowState.width = saved.width;
+      windowState.height = saved.height;
     } else {
-      // Fallback to cursor position if no config
+      // Fallback to cursor position if no valid saved geometry
       const { x, y } = screen.getCursorScreenPoint();
       const currentDisplay = screen.getDisplayNearestPoint({ x, y });
       windowState.x = currentDisplay.bounds.x + (currentDisplay.bounds.width - windowState.width) / 2;
       windowState.y = currentDisplay.bounds.y + (currentDisplay.bounds.height - windowState.height) / 2;
     }
+    windowState.isMaximized = saved?.isMaximized === true;
   } catch (e) {
     logToFile(`Error loading window config: ${e}`);
   }
@@ -499,7 +543,7 @@ function createWindow() {
       preload: join(__dirname, 'preload.js'),
       webSecurity: false, 
       spellcheck: false, 
-      backgroundThrottling: true,
+      backgroundThrottling: false,
       devTools: !app.isPackaged || process.argv.includes('--devtools')
     },
   })
@@ -515,7 +559,9 @@ function createWindow() {
     mainWindow.webContents.executeJavaScript('window.gc && window.gc()').catch(() => {})
   }, 1000 * 60 * 5)
 
-  mainWindow.on('close', saveWindowConfig)
+  mainWindow.on('close', (event) => {
+    trayController.handleWindowClose(event)
+  })
   mainWindow.once('closed', () => {
     clearInterval(memoryTimer)
     if (win !== mainWindow) return
@@ -583,15 +629,26 @@ app.on('window-all-closed', () => {
 })
 
 app.on('activate', () => {
-  if (gotTheLock && !isShuttingDown && !installRequested && !win) {
+  if (!gotTheLock || isShuttingDown || installRequested) return
+  if (win && !win.isDestroyed()) {
+    showMainWindow(win)
+  } else {
     createWindow()
   }
 })
 
-app.once('before-quit', () => {
+app.on('before-quit', () => {
+  isQuitting = true
   isShuttingDown = true
+  trayController.destroyTray()
+  if (rpc) {
+    const currentRpc = rpc
+    rpc = null
+    currentRpc.destroy().catch(() => {})
+  }
   stopWindowTimers()
   clearTimeout(rpcRetryTimeout)
+  rpcRetryTimeout = undefined
   scLikes.dispose()
   exitPyProc()
 })
@@ -631,7 +688,11 @@ ipcMain.handle('update:download', async () => {
 ipcMain.handle('update:install', async () => {
   if (installRequested || isShuttingDown) return
   installRequested = true
-  autoUpdater.once('error', () => { installRequested = false })
+  isQuitting = true
+  autoUpdater.once('error', () => {
+    installRequested = false
+    isQuitting = false
+  })
   autoUpdater.quitAndInstall(true, true)
 })
 
@@ -740,7 +801,7 @@ ipcMain.handle('auth:start', async () => {
   const loginWin = new BrowserWindow({
     width: 800,
     height: 700,
-    title: 'Sign in to YouTube Music',
+    title: getMainDialogStrings(trayController.getLocale()).signInTitle,
     autoHideMenuBar: false, // Show menu bar so it looks more like a real window
     webPreferences: {
       session: authSession,
@@ -974,10 +1035,11 @@ ipcMain.handle('sc:profile-path', () => {
 
 // Ручной выбор Chromium-браузера (Chrome/Edge/Brave/...) для лайков SC, если автоопределение не подошло.
 ipcMain.handle('sc:pick-browser', async () => {
+  const strings = getMainDialogStrings(trayController.getLocale());
   const result = await dialog.showOpenDialog({
     properties: ['openFile'],
-    title: 'Выберите исполняемый файл браузера',
-    filters: [{ name: 'Executable', extensions: ['exe'] }],
+    title: strings.pickBrowserTitle,
+    filters: [{ name: strings.executableFilter, extensions: ['exe'] }],
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   return result.filePaths[0];
@@ -1001,6 +1063,21 @@ ipcMain.on('win:fullscreen', () => {
   }
 })
 ipcMain.on('win:close', () => win?.close())
+
+ipcMain.handle('win:get-close-behavior', () => trayController.getCloseBehavior())
+ipcMain.handle('win:set-close-behavior', (_event, closeImmediately: boolean) =>
+  trayController.setCloseBehavior(closeImmediately)
+)
+ipcMain.on('tray:set-locale', (_event, locale: 'en' | 'ru') => {
+  trayController.setLocale(locale)
+})
+ipcMain.on('tray:set-playback-state', (_event, state: TrayPlaybackState) => {
+  trayController.setPlaybackState(state)
+})
+ipcMain.on('app:quit', () => {
+  isQuitting = true
+  app.quit()
+})
 
 // Материал фона окна (Mica для обычной тёмной темы, Acrylic для стеклянной) -- Windows only.
 ipcMain.on('win:set-background-material', (_event, material: 'mica' | 'acrylic') => {
@@ -1106,9 +1183,10 @@ ipcMain.handle('songs:open-folder', async (event, filename?: string) => {
 })
 
 ipcMain.handle('songs:pick-folder', async () => {
+  const strings = getMainDialogStrings(trayController.getLocale());
   const result = await dialog.showOpenDialog({
     properties: ['openDirectory'],
-    title: 'Выберите папку для сохранения треков',
+    title: strings.pickSongsFolderTitle,
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   return result.filePaths[0];
@@ -1147,12 +1225,13 @@ ipcMain.handle('songs:delete-file', async (event, filename: string) => {
 
 ipcMain.handle('songs:import-file', async (event, filePrefix?: string) => {
   try {
+    const strings = getMainDialogStrings(trayController.getLocale());
     const result = await dialog.showOpenDialog({
       properties: ['openFile'],
-      title: 'Выберите аудиофайл для привязки',
+      title: strings.importSongTitle,
       filters: [
-        { name: 'Audio', extensions: ['mp3', 'm4a', 'aac', 'ogg', 'opus', 'wav', 'flac', 'webm'] },
-        { name: 'All files', extensions: ['*'] },
+        { name: strings.audioFilter, extensions: ['mp3', 'm4a', 'aac', 'ogg', 'opus', 'wav', 'flac', 'webm'] },
+        { name: strings.allFilesFilter, extensions: ['*'] },
       ],
     });
     if (result.canceled || result.filePaths.length === 0) return { status: 'cancelled' };

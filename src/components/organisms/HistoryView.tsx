@@ -27,6 +27,7 @@ import {
 import styles from './HistoryView.module.css';
 import HistoryCharts from './HistoryCharts';
 import trackStyles from '../molecules/TrackRow.module.css';
+import { useI18n, useT } from '../../i18n';
 
 type HistoryItem =
   | { type: 'header'; date: string }
@@ -39,6 +40,7 @@ interface DateRange {
 
 const HistorySearch = memo(
   ({ onSearch }: { onSearch: (q: string) => void }) => {
+    const t = useT();
     const [localQuery, setLocalQuery] = useState('');
     useEffect(() => {
       const timer = setTimeout(() => onSearch(localQuery), 300);
@@ -50,7 +52,7 @@ const HistorySearch = memo(
         <Search size={16} className={styles.searchIcon} />
         <input
           type="text"
-          placeholder="Search tracks or artists..."
+          placeholder={t('Search tracks or artists...')}
           className={styles.searchInput}
           value={localQuery}
           onChange={(e) => setLocalQuery(e.target.value)}
@@ -74,22 +76,23 @@ const CalendarPicker = memo(
     maxDate?: Date;
     onClose: () => void;
   }) => {
+    const { t, localeTag } = useI18n();
     const [view, setView] = useState<'days' | 'months' | 'years'>('days');
     const [currentDate, setCurrentDate] = useState(new Date());
 
-    const monthNames = [
-      'January',
-      'February',
-      'March',
-      'April',
+    const monthShortKeys = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
       'May',
-      'June',
-      'July',
-      'August',
-      'September',
-      'October',
-      'November',
-      'December',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
     ];
 
     const daysInMonth = (date: Date) =>
@@ -184,7 +187,7 @@ const CalendarPicker = memo(
           <div className={styles.calendarGrid}>
             {['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].map((d) => (
               <div key={d} className={styles.weekday}>
-                {d}
+                {t(d)}
               </div>
             ))}
             {days.map((day, idx) => {
@@ -216,16 +219,16 @@ const CalendarPicker = memo(
 
     const renderMonths = () => (
       <div className={styles.monthGrid}>
-        {monthNames.map((name, i) => (
+        {monthShortKeys.map((key, i) => (
           <div
-            key={name}
+            key={key}
             className={`${styles.selectionItem} ${currentDate.getMonth() === i ? styles.selectionItemActive : ''}`}
             onClick={() => {
               setCurrentDate(new Date(currentDate.setMonth(i)));
               setView('days');
             }}
           >
-            {name.slice(0, 3)}
+            {t(key)}
           </div>
         ))}
       </div>
@@ -269,7 +272,7 @@ const CalendarPicker = memo(
           </button>
           <h4 onClick={() => setView(view === 'days' ? 'months' : 'years')}>
             {view === 'days'
-              ? currentDate.toLocaleString('default', {
+              ? currentDate.toLocaleString(localeTag, {
                   month: 'long',
                   year: 'numeric',
                 })
@@ -303,10 +306,10 @@ const CalendarPicker = memo(
               onClose();
             }}
           >
-            Reset
+            {t('Reset')}
           </button>
           <button className={styles.btnApply} onClick={onClose}>
-            Apply
+            {t('Apply')}
           </button>
         </div>
       </div>
@@ -380,17 +383,18 @@ const HistoryRowContent = memo(
     onSelectArtist?: (id: string) => void;
     onSelectAlbum?: (id: string) => void;
   }) => {
+    const { localeTag } = useI18n();
     const entry = item.type === 'track' ? item.entry : null;
     const filteredIdx = item.type === 'track' ? item.index : -1;
 
     const timeStr = useMemo(() => {
       if (!entry) return '';
-      return new Date(entry.timestamp).toLocaleTimeString('en-GB', {
+      return new Date(entry.timestamp).toLocaleTimeString(localeTag, {
         hour: '2-digit',
         minute: '2-digit',
         hour12: false,
       });
-    }, [entry?.timestamp]);
+    }, [entry?.timestamp, localeTag]);
 
     const extraCells = useMemo(
       () => [
@@ -421,18 +425,23 @@ const HistoryRowContent = memo(
   }
 );
 
-const HistoryColumnHeadings = () => (
-  <tr className={styles.tableHeader}>
-    <th style={{ width: 50 }}>#</th>
-    <th style={{ width: '40%' }}>Title</th>
-    <th style={{ width: '25%' }}>Album</th>
-    <th style={{ width: 100 }}>Played</th>
-    <th style={{ textAlign: 'right', width: 80, paddingRight: 24 }}>Time</th>
-  </tr>
-);
+const HistoryColumnHeadings = () => {
+  const t = useT();
+  return (
+    <tr className={styles.tableHeader}>
+      <th style={{ width: 50 }}>#</th>
+      <th style={{ width: '40%' }}>{t('Title')}</th>
+      <th style={{ width: '25%' }}>{t('Album')}</th>
+      <th style={{ width: 100 }}>{t('Played')}</th>
+      <th style={{ textAlign: 'right', width: 80, paddingRight: 24 }}>{t('Time')}</th>
+    </tr>
+  );
+};
 
-const HistorySkeleton = () => (
-  <div role="status" aria-label="Loading listening history" data-testid="history-skeleton">
+const HistorySkeleton = () => {
+  const t = useT();
+  return (
+  <div role="status" aria-label={t('Loading listening history')} data-testid="history-skeleton">
     <table className={`${styles.table} ${styles.historySkeleton}`} aria-hidden="true">
       <thead><HistoryColumnHeadings /></thead>
       {[[72, 54, 82], [63, 76]].map((widths, group) => (
@@ -465,7 +474,8 @@ const HistorySkeleton = () => (
       ))}
     </table>
   </div>
-);
+  );
+};
 
 interface HistoryViewProps {
   onSelectArtist?: (id: string) => void;
@@ -474,6 +484,7 @@ interface HistoryViewProps {
 
 export const HistoryView: React.FC<HistoryViewProps> = memo(
   ({ onSelectArtist, onSelectAlbum }) => {
+    const { t, localeTag } = useI18n();
     const [historyEntries, setHistory] = useState<HydratedHistoryEntry[]>([]);
     const likedLookup = useLikedLookup();
     const [isLoading, setIsLoading] = useState(true);
@@ -572,7 +583,7 @@ export const HistoryView: React.FC<HistoryViewProps> = memo(
       const items: HistoryItem[] = [];
       let lastDate = '';
       filteredHistory.forEach((entry, idx) => {
-        const date = new Date(entry.timestamp).toLocaleDateString(undefined, {
+        const date = new Date(entry.timestamp).toLocaleDateString(localeTag, {
           weekday: 'short',
           month: 'short',
           day: 'numeric',
@@ -584,7 +595,7 @@ export const HistoryView: React.FC<HistoryViewProps> = memo(
         items.push({ type: 'track', entry, index: idx });
       });
       return items;
-    }, [filteredHistory]);
+    }, [filteredHistory, localeTag]);
 
     const handlePlayTrack = useCallback(
       (idx: number) => {
@@ -625,8 +636,8 @@ export const HistoryView: React.FC<HistoryViewProps> = memo(
     );
 
     const rangeLabel = dateRange.start
-      ? `${dateRange.start.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}${dateRange.end ? ' - ' + dateRange.end.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : ''}`
-      : 'All Time';
+      ? `${dateRange.start.toLocaleDateString(localeTag, { month: 'short', day: 'numeric' })}${dateRange.end ? ' - ' + dateRange.end.toLocaleDateString(localeTag, { month: 'short', day: 'numeric' }) : ''}`
+      : t('All Time');
 
     return (
       <div className={styles.container}>
@@ -636,20 +647,20 @@ export const HistoryView: React.FC<HistoryViewProps> = memo(
               <Clock size={24} />
             </div>
             <div>
-              <h1>History</h1>
-              <p>{isLoading || loadFailed ? 'Listening journal' : `${filteredHistory.length} tracks found`}</p>
+              <h1>{t('History')}</h1>
+              <p>{isLoading || loadFailed ? t('Listening journal') : t('{n} track found|{n} tracks found', { n: filteredHistory.length })}</p>
             </div>
           </div>
           <button
             className={styles.btnClear}
             onClick={() =>
-              confirm('Clear history?') &&
+              confirm(t('Clear history?')) &&
               historyStore.clearAll().then(() => setHistory([]))
             }
             disabled={isLoading || loadFailed}
           >
             <Trash2 size={16} />
-            <span>Clear All</span>
+            <span>{t('Clear All')}</span>
           </button>
         </header>
 
@@ -661,17 +672,17 @@ export const HistoryView: React.FC<HistoryViewProps> = memo(
               onClick={() => setShowOnlyLiked(!showOnlyLiked)}
             >
               <Heart size={14} fill={showOnlyLiked ? 'currentColor' : 'none'} />
-              <span>Liked</span>
+              <span>{t('Liked')}</span>
             </button>
 
             <button
               className={`${styles.filterBtn} ${styles.filterBtnSecondary}`}
               onClick={() => setShowCharts(true)}
               disabled={isLoading || loadFailed}
-              title="Open charts"
+              title={t('Open charts')}
             >
               <PieChart size={14} />
-              <span>Charts</span>
+              <span>{t('Charts')}</span>
             </button>
 
             <div className={styles.dateFilterWrapper}>
@@ -700,13 +711,13 @@ export const HistoryView: React.FC<HistoryViewProps> = memo(
             <HistorySkeleton />
           ) : loadFailed ? (
             <div className={styles.empty} role="alert">
-              <h3>Couldn’t load listening history</h3>
-              <button className={styles.filterBtn} onClick={fetchHistory}>Try again</button>
+              <h3>{t('Couldn’t load listening history')}</h3>
+              <button className={styles.filterBtn} onClick={fetchHistory}>{t('Try again')}</button>
             </div>
           ) : flatList.length === 0 ? (
             <div className={styles.empty}>
               <CalendarIcon size={48} />
-              <h3>Nothing found</h3>
+              <h3>{t('Nothing found')}</h3>
             </div>
           ) : (
             <TableVirtuoso

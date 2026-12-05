@@ -13,6 +13,7 @@ import {
   isYandexEnabled, getYandexPlaylists, getYandexPlaylistTracks, yandexPlaylistRouteId,
   getYandexLikedAlbums, getYandexLikedArtists, getYandexAlbumTracks,
 } from '../../api/yandex';
+import { useT } from '../../i18n';
 import styles from './LibraryView.module.css';
 
 interface LibraryViewProps {
@@ -45,6 +46,7 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
   onSelectAlbum,
   onSelectPlaylist,
 }) => {
+  const t = useT();
   const [activeTab, setActiveTab] = useState<LibraryTab>(savedTab);
   const [order, setOrder] = useState<LibraryOrder>(savedOrder);
   const [fetchLimit, setFetchLimit] = useState<number>(30);
@@ -365,7 +367,7 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
       <div className={styles.headerRow}>
         <div className={styles.titleWrapper}>
           <Library size={28} className={styles.icon} />
-          <h1>Library</h1>
+          <h1>{t('Library')}</h1>
         </div>
 
         <div className={styles.rightControls}>
@@ -373,10 +375,10 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
             <button
               className={styles.shuffleBtn}
               onClick={handleShuffleAll}
-              title="Shuffle All (Official YouTube MLCT Supermix)"
+              title={t('Shuffle All (Official YouTube MLCT Supermix)')}
             >
               <Shuffle size={15} />
-              <span className={styles.btnText}>Shuffle All</span>
+              <span className={styles.btnText}>{t('Shuffle All')}</span>
             </button>
           )}
 
@@ -386,7 +388,7 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
               className={`${styles.dropdownTrigger} ${isDropdownOpen ? styles.dropdownTriggerActive : ''}`}
               onClick={() => setIsDropdownOpen(!isDropdownOpen)}
             >
-              <span>{ORDER_LABELS[order] || 'Sort'}</span>
+              <span>{t(ORDER_LABELS[order] || 'Sort')}</span>
               <ChevronDown size={14} className={`${styles.chevronIcon} ${isDropdownOpen ? styles.chevronOpen : ''}`} />
             </button>
 
@@ -400,7 +402,7 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
                       className={`${styles.dropdownOption} ${isSelected ? styles.dropdownOptionActive : ''}`}
                       onClick={() => handleOrderChange(ordKey)}
                     >
-                      <span>{ORDER_LABELS[ordKey]}</span>
+                      <span>{t(ORDER_LABELS[ordKey])}</span>
                       {isSelected && <Check size={14} className={styles.checkIcon} />}
                     </button>
                   );
@@ -416,16 +418,17 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
           {TABS.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
+            const tabLabel = t(tab.label);
             return (
               <button
                 key={tab.id}
                 className={`${styles.tabBtn} ${isActive ? styles.activeTab : ''}`}
                 aria-pressed={isActive}
                 onClick={() => handleTabChange(tab.id)}
-                title={tab.label}
+                title={tabLabel}
               >
                 <Icon size={16} />
-                <span className={styles.tabText}>{tab.label}</span>
+                <span className={styles.tabText}>{tabLabel}</span>
               </button>
             );
           })}
@@ -451,8 +454,8 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
       ) : displayItems.length === 0 ? (
         <div className={styles.emptyState}>
           <Library size={48} className={styles.emptyIcon} />
-          <div className={styles.emptyText}>Library is empty</div>
-          <div className={styles.emptySubtext}>Your saved items will appear here</div>
+          <div className={styles.emptyText}>{t('Library is empty')}</div>
+          <div className={styles.emptySubtext}>{t('Your saved items will appear here')}</div>
         </div>
       ) : activeTab === 'songs' ? (
         <>
@@ -494,7 +497,7 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
                   title={pl.title}
                   thumbUrl={pl.thumbUrl}
                   type="playlist"
-                  description={pl.trackCount ? `${pl.trackCount} tracks` : undefined}
+                  description={pl.trackCount ? t('{n} track|{n} tracks', { n: pl.trackCount }) : undefined}
                   onClick={() => onSelectPlaylist(yandexPlaylistRouteId('', pl.id), pl.title)}
                   onPlayClick={() => playYandexPlaylist(pl.id)}
                 />
@@ -526,16 +529,22 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
                   onClick={() => onSelectArtist(ar.id)}
                 />
               ))
-              : items.map((item: any) => (
+              : items.map((item: any) => {
+                const parsedCount = item.count ? Number(item.count) : NaN;
+                const cardDescription = item.count
+                  ? (Number.isFinite(parsedCount) ? t('{n} track|{n} tracks', { n: parsedCount }) : String(item.count))
+                  : (item.description || item.subscribers || undefined);
+                return (
                 <MediaCard
                   key={item.id}
                   {...item}
-                  description={item.description || item.subscribers || item.count ? `${item.count ? item.count + ' tracks' : (item.description || item.subscribers)}` : undefined}
+                  description={cardDescription}
                   onClick={() => handleItemClick(item)}
                   onPlayClick={() => handlePlayClick(item)}
                   onArtistClick={onSelectArtist}
                 />
-              ))}
+                );
+              })}
           </div>
           <div ref={sentinelRef} style={{ height: 1 }} />
           {!yandexTabMode && isFetching && (
@@ -567,7 +576,7 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
                         onSelectArtist(aId);
                       }
                     }}
-                    title="Go to Artist page"
+                    title={t('Go to Artist page')}
                   >
                     {artistModalData.title}
                   </h2>
@@ -587,21 +596,21 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
                       onClick={handleModalPlayAll}
                     >
                       <Play size={16} fill="currentColor" />
-                      <span>Play All</span>
+                      <span>{t('Play All')}</span>
                     </button>
                     <button
                       className={styles.shuffleBtn}
                       onClick={handleModalShuffle}
                     >
                       <Shuffle size={16} />
-                      <span>Shuffle</span>
+                      <span>{t('Shuffle')}</span>
                     </button>
                   </>
                 )}
                 <button
                   className={styles.modalCloseBtn}
                   onClick={() => setArtistModalData(null)}
-                  title="Close (Esc)"
+                  title={t('Close (Esc)')}
                 >
                   <X size={18} />
                 </button>
@@ -619,7 +628,7 @@ export const LibraryView: React.FC<LibraryViewProps> = memo(({
                 </table>
               ) : modalTracks.length === 0 ? (
                 <div className={styles.emptyState}>
-                  <div className={styles.emptyText}>No tracks found for this artist</div>
+                  <div className={styles.emptyText}>{t('No tracks found for this artist')}</div>
                 </div>
               ) : (
                 <>

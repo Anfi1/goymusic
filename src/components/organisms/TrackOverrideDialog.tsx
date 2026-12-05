@@ -10,6 +10,7 @@ import { createCallId } from '../../api/callId';
 import { tracksStore } from '../../api/tracks';
 import { CoverPlaceholder } from '../atoms/CoverPlaceholder';
 import { MiniPreviewPlayer } from '../molecules/MiniPreviewPlayer';
+import { useI18n } from '../../i18n';
 import styles from './TrackOverrideDialog.module.css';
 
 // Карточку трека сохраняем, чтобы вкладка Local показала и трек не из лайков
@@ -56,6 +57,7 @@ interface PreviewInfo {
 }
 
 export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose }) => {
+  const { t, localeTag } = useI18n();
   const [dialogState, setDialogState] = useState<DialogState>('loading');
   const [existingOverride, setExistingOverride] = useState<LocalOverride | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>('soundcloud');
@@ -77,8 +79,8 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
     const shown = -(existingOverride.gainDb || 0);
     if (shown === 0) return '';
     const sign = shown > 0 ? '+' : '';
-    return `${sign}${shown.toFixed(1)} dB`;
-  }, [existingOverride]);
+    return t('{value} dB', { value: `${sign}${shown.toFixed(1)}` });
+  }, [existingOverride, t]);
 
   // Listen for progress events from the backend
   useEffect(() => {
@@ -139,13 +141,13 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
   const handleSaveCurrentStream = async () => {
     const cached = await streamCache.get(track.id);
     if (!cached) {
-      setErrorMsg('Stream unavailable — no cached URL found.');
+      setErrorMsg(t('Stream unavailable: no cached URL found.'));
       return;
     }
     const callId = createCallId();
     setActiveCallId(callId);
     setDialogState('saving-current');
-    setStatusText('Saving stream...');
+    setStatusText(t('Saving stream...'));
     try {
       const songsPath = await (window as any).bridge.getSongsPath();
       const res = await (window as any).bridge.pyCall('download_direct', {
@@ -154,7 +156,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
         songsPath,
         callId,
       });
-      if (res.status !== 'ok') throw new Error(res.message || 'Error');
+      if (res.status !== 'ok') throw new Error(res.message || t('Error'));
       const storedLoudness = await streamCache.getLoudness(track.id);
       const override = buildSavedStreamOverride({
         track,
@@ -168,7 +170,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
       setDialogState('done');
       setTimeout(onClose, 1200);
     } catch (e: any) {
-      setErrorMsg(e.message || 'Save failed');
+      setErrorMsg(e.message || t('Save failed'));
       setDialogState('idle');
     }
   };
@@ -184,14 +186,14 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
       const res = await (window as any).bridge.pyCall('search_alternatives', { query: searchQuery.trim() });
       if (res.status !== 'ok') throw new Error(res.message);
       if (!res.results?.length) {
-        setErrorMsg('Nothing found. Try pasting a link manually.');
+        setErrorMsg(t('Nothing found. Try pasting a link manually.'));
         setDialogState('idle');
         return;
       }
       setSearchResults(res.results);
       setDialogState('results');
     } catch (e: any) {
-      setErrorMsg(e.message || 'Search failed');
+      setErrorMsg(e.message || t('Search failed'));
       setDialogState('idle');
     }
   };
@@ -201,7 +203,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
     setErrorMsg('');
     setPreviewInfo(null);
     setSelectedResult(null);
-    setStatusText('Fetching stream URL...');
+    setStatusText(t('Fetching stream URL...'));
     setDialogState('searching');
     try {
       const targetUrl = urlInput.trim();
@@ -224,7 +226,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
       });
       setDialogState('previewing');
     } catch (e: any) {
-      setErrorMsg(e.message || 'Failed to get stream URL');
+      setErrorMsg(e.message || t('Failed to get stream URL'));
       setDialogState('idle');
     }
   };
@@ -232,7 +234,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
   const handlePreviewResult = async (result: SearchResult) => {
     setErrorMsg('');
     setSelectedResult(result);
-    setStatusText('Fetching stream URL...');
+    setStatusText(t('Fetching stream URL...'));
     setDialogState('searching');
     try {
       console.log('[override] get_preview_url for:', result.url);
@@ -256,7 +258,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
       });
       setDialogState('previewing');
     } catch (e: any) {
-      setErrorMsg(e.message || 'Preview failed');
+      setErrorMsg(e.message || t('Preview failed'));
       setSelectedResult(null);
       setDialogState('results');
     }
@@ -267,7 +269,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
     const callId = createCallId();
     setActiveCallId(callId);
     setDialogState('downloading');
-    setStatusText('Downloading and analyzing...');
+    setStatusText(t('Downloading and analyzing...'));
     setErrorMsg('');
     try {
       const songsPath = await (window as any).bridge.getSongsPath();
@@ -277,7 +279,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
         songsPath,
         callId
       });
-      if (res.status !== 'ok') throw new Error(res.message || 'Download failed');
+      if (res.status !== 'ok') throw new Error(res.message || t('Download failed'));
       const { gainDb, gainMeasured } = resolveMeasuredGain(res.gainDb, res.gainMeasured);
       const override: OverrideWithGainMeasured = {
         videoId: track.id,
@@ -293,7 +295,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
       setDialogState('done');
       setTimeout(onClose, 1200);
     } catch (e: any) {
-      setErrorMsg(e.message || 'Download failed');
+      setErrorMsg(e.message || t('Download failed'));
       setDialogState('previewing');
     }
   };
@@ -311,7 +313,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
 
   const handleImportLocalFile = async () => {
     setErrorMsg('');
-    setStatusText('Importing local file...');
+    setStatusText(t('Importing local file...'));
     setDialogState('downloading');
     try {
       const res = await (window as any).bridge.importSongFile(songFileId(track.id));
@@ -319,10 +321,10 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
         setDialogState('idle');
         return;
       }
-      if (res.status !== 'ok') throw new Error(res.message || 'Import failed');
+      if (res.status !== 'ok') throw new Error(res.message || t('Import failed'));
 
       // Analyze the imported file to get loudness gain
-      setStatusText('Analyzing loudness...');
+      setStatusText(t('Analyzing loudness...'));
       const songsPath = await (window as any).bridge.getSongsPath();
       const analyzeRes = await (window as any).bridge.pyCall('analyze_file', {
         filename: res.filename,
@@ -346,7 +348,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
       setDialogState('done');
       setTimeout(onClose, 1200);
     } catch (e: any) {
-      setErrorMsg(e.message || 'Import failed');
+      setErrorMsg(e.message || t('Import failed'));
       setDialogState('idle');
     }
   };
@@ -354,6 +356,15 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
   const handleOpenFolder = () => {
     if (!existingOverride) return;
     (window as any).bridge.openSongsFolder(existingOverride.filename);
+  };
+
+  const formatSourceType = (sourceType: LocalOverride['sourceType']) => {
+    switch (sourceType) {
+      case 'soundcloud': return 'SoundCloud';
+      case 'youtube': return 'YouTube';
+      case 'direct': return t('Direct URL');
+      case 'local': return t('Local file');
+    }
   };
 
   if (!isOpen) return null;
@@ -373,7 +384,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
               <div className={styles.trackArtist}>{track.artists?.join(', ')}{track.duration ? <><Clock size={14} style={{ display: 'inline-block', verticalAlign: 'middle', margin: '0 6px 0 8px', opacity: 0.5 }} /> {track.duration}</> : ''}</div>
             </div>
           </div>
-          <button className={styles.closeBtn} onClick={onClose}><X size={18} /></button>
+          <button className={styles.closeBtn} onClick={onClose} aria-label={t('Close')}><X size={18} /></button>
         </div>
 
         <div className={styles.body}>
@@ -388,18 +399,18 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
                 <div>
                   <div className={styles.existingFilename}>{existingOverride.filename}</div>
                   <div className={styles.existingMeta}>
-                    {new Date(existingOverride.addedAt).toLocaleDateString('en-US')}
-                    {' · '}{existingOverride.sourceType}
-                    {gainText && ` · ${gainText}`}
+                    {new Date(existingOverride.addedAt).toLocaleDateString(localeTag)}
+                    {' • '}{formatSourceType(existingOverride.sourceType)}
+                    {gainText && ` • ${gainText}`}
                   </div>
                 </div>
               </div>
               <div className={styles.existingActions}>
                 <button className={styles.secondaryBtn} onClick={handleOpenFolder}>
-                  <FolderOpen size={16} /> Open Folder
+                  <FolderOpen size={16} /> {t('Open Folder')}
                 </button>
                 <button className={`${styles.secondaryBtn} ${styles.dangerBtn}`} onClick={handleDeleteOverride}>
-                  <Trash2 size={16} /> Remove Override
+                  <Trash2 size={16} /> {t('Remove Override')}
                 </button>
               </div>
             </div>
@@ -413,28 +424,28 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
                     className={`${styles.tab} ${activeTab === 'current' ? styles.tabActive : ''}`}
                     onClick={() => { setActiveTab('current'); setErrorMsg(''); }}
                   >
-                    Current Stream
+                    {t('Current Stream')}
                   </button>
                 )}
                 <button
                   className={`${styles.tab} ${activeTab === 'soundcloud' ? styles.tabActive : ''}`}
                   onClick={() => { setActiveTab('soundcloud'); setErrorMsg(''); }}
                 >
-                  Search SoundCloud
+                  {t('Search SoundCloud')}
                 </button>
                 <button
                   className={`${styles.tab} ${activeTab === 'url' ? styles.tabActive : ''}`}
                   onClick={() => { setActiveTab('url'); setErrorMsg(''); }}
                 >
-                  Paste URL
+                  {t('Paste URL')}
                 </button>
               </div>
 
               {activeTab === 'current' && (
                 <div className={styles.tabContent}>
-                  <p className={styles.hintText}>Save the current stream as a local file.</p>
+                  <p className={styles.hintText}>{t('Save the current stream as a local file.')}</p>
                   <button className={styles.primaryBtn} onClick={handleSaveCurrentStream}>
-                    <Save size={16} /> Save Stream
+                    <Save size={16} /> {t('Save Stream')}
                   </button>
                 </div>
               )}
@@ -447,7 +458,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                       onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
-                      placeholder="Artist - Title"
+                      placeholder={t('Artist - Title')}
                     />
                     <button className={styles.primaryBtn} onClick={handleSearch}>
                       <Search size={16} />
@@ -467,13 +478,13 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
                           )}
                           <div className={styles.resultMeta}>
                             <div className={styles.resultTitle}>{r.title}</div>
-                            <div className={styles.resultArtist}>{r.artist}{r.duration ? ` · ${formatDuration(r.duration)}` : ''}</div>
+                            <div className={styles.resultArtist}>{r.artist}{r.duration ? ` • ${formatDuration(r.duration)}` : ''}</div>
                           </div>
                           <button
                             className={styles.previewBtn}
                             onClick={() => handlePreviewResult(r)}
                           >
-                            Preview
+                            {t('Preview')}
                           </button>
                         </div>
                       ))}
@@ -482,7 +493,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
                   {dialogState === 'previewing' && previewInfo && (
                     <>
                       <div className={styles.selectedInfo}>
-                        <span className={styles.selectedLabel}>Selected:</span> {previewInfo.title} — {previewInfo.artist}
+                        <span className={styles.selectedLabel}>{t('Selected:')}</span> {previewInfo.title} - {previewInfo.artist}
                       </div>
                       <MiniPreviewPlayer
                         streamUrl={previewInfo.streamUrl}
@@ -502,19 +513,19 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
                       value={urlInput}
                       onChange={(e) => setUrlInput(e.target.value)}
                       onKeyDown={(e) => e.key === 'Enter' && handleFindUrl()}
-                      placeholder="https://soundcloud.com/... or youtube.com/..."
+                      placeholder={t('https://soundcloud.com/... or youtube.com/...')}
                     />
                     <button className={styles.primaryBtn} onClick={handleFindUrl}>
                       <Link size={16} />
                     </button>
-                    <button className={styles.secondaryBtn} onClick={handleImportLocalFile} title="Choose local file">
+                    <button className={styles.secondaryBtn} onClick={handleImportLocalFile} title={t('Choose local file')}>
                       <FolderOpen size={16} />
                     </button>
                   </div>
                   {dialogState === 'previewing' && previewInfo && (
                     <>
                       <div className={styles.selectedInfo}>
-                        <span className={styles.selectedLabel}>Found:</span> {previewInfo.title} — {previewInfo.artist}
+                        <span className={styles.selectedLabel}>{t('Found:')}</span> {previewInfo.title} - {previewInfo.artist}
                       </div>
                       <MiniPreviewPlayer
                         streamUrl={previewInfo.streamUrl}
@@ -530,7 +541,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
 
               {previewInfo && (
                 <button className={styles.downloadBtn} onClick={handleDownload}>
-                  <HardDriveDownload size={16} /> Save as Local
+                  <HardDriveDownload size={16} /> {t('Save as Local')}
                 </button>
               )}
             </>
@@ -545,7 +556,7 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
 
           {dialogState === 'done' && (
             <div className={styles.centered}>
-              <div className={styles.doneText}>Done!</div>
+              <div className={styles.doneText}>{t('Done!')}</div>
             </div>
           )}
         </div>

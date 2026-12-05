@@ -14,6 +14,7 @@ import { isSoundCloudEnabled } from '../../api/soundcloud';
 import { isYandexEnabled } from '../../api/yandex';
 import { hydrateTracksLikeStatus, useLikedLookup } from '../../api/likedIndex';
 import { SourceSwitcher } from '../atoms/SourceSwitcher';
+import { useT } from '../../i18n';
 
 interface QueuePanelProps {
   onSelectAlbum: (id: string) => void;
@@ -27,6 +28,7 @@ interface QueuePanelProps {
 // включается/выключается независимо, смешивание (бывший «Гибрид») теперь неявное
 // (>1 активного источника). YT/SC/Yandex видны только если соответствующая интеграция включена.
 const RadioModeSwitcher = memo(() => {
+  const t = useT();
   const [active, setActive] = useState(player.radioSources);
   const [scEnabled, setScEnabled] = useState(isSoundCloudEnabled());
   const [yandexEnabled, setYandexEnabled] = useState(isYandexEnabled());
@@ -56,7 +58,7 @@ const RadioModeSwitcher = memo(() => {
       sources={visibleSources}
       active={active}
       onToggle={(key, next) => player.toggleRadioSource(key, next)}
-      tooltip="Источники радио"
+      tooltip={t('Radio sources')}
     />
   );
 });
@@ -76,13 +78,14 @@ const SuggestedSection = memo(({
   onRefresh: () => void,
   onSelectArtist?: (id: string) => void
 }) => {
+  const t = useT();
   if (!isLoading && tracks.length === 0) return <div style={{ height: '2rem' }} />;
   
   return (
     <div className={styles.section} style={{ paddingBottom: '2rem' }}>
       <div className={styles.sectionHeader}>
-        <span>Suggested</span>
-        <button className={`${styles.refreshBtn} ${isLoading ? styles.spinning : ''}`} onClick={onRefresh} disabled={isLoading} data-tooltip="Refresh Recommendations">
+        <span>{t('Suggested')}</span>
+        <button className={`${styles.refreshBtn} ${isLoading ? styles.spinning : ''}`} onClick={onRefresh} disabled={isLoading} data-tooltip={t('Refresh Recommendations')}>
           <RotateCw size={14} />
         </button>
       </div>
@@ -122,11 +125,12 @@ const MemoizedQueueItem = memo(({
   onPlay, onContextMenu, onDragStart, onDragEnd, onDragOver, onDrop,
   draggedIndex, dragOverIndex, onSelectArtist
 }: any) => {
+  const t = useT();
   const isActive = index === currentIndex;
   let header = null;
-  if (index === 0 && currentIndex > 0) header = "Previous";
-  else if (isActive) header = "Now Playing";
-  else if (index === currentIndex + 1 && index < fullQueueLength) header = "Up Next";
+  if (index === 0 && currentIndex > 0) header = t('Previous tracks');
+  else if (isActive) header = t('Now Playing');
+  else if (index === currentIndex + 1 && index < fullQueueLength) header = t('Up Next');
 
   let dragCls = '';
   if (draggedIndex === index) dragCls = styles.dragging;
@@ -172,6 +176,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = memo(({
   isVisible,
   waveMode
 }) => {
+  const t = useT();
   const { 
     recommendations,
     isRecommendationsLoading,
@@ -335,9 +340,9 @@ export const QueuePanel: React.FC<QueuePanelProps> = memo(({
   }, [currentIndex, fullQueue.length, draggedIndex, dragOverIndex]);
 
   return (
-    <aside aria-label="Queue" className={`${styles.panel} ${waveMode ? styles.waveMode : ''}`}>
+    <aside aria-label={t('Queue')} className={`${styles.panel} ${waveMode ? styles.waveMode : ''}`}>
       <header className={styles.header}>
-        <h4 className={headings.featureHeading}>Queue</h4>
+        <h4 className={headings.featureHeading}>{t('Queue')}</h4>
         <RadioModeSwitcher />
       </header>
       <div className={styles.list}>

@@ -5,6 +5,7 @@ import { likedStore, LikedEntry, YtImportState, YT_IMPORT_VERSION } from './like
 import { tracksStore } from './tracks';
 import { registerScPendingChangesProvider, scLikedManager } from './scLikedManager';
 import { ScLikeQueue, type PendingScLikeChange } from './scLikeQueue';
+import { t } from '../i18n';
 
 const YT_IMPORT_RECHECK_MS = 15 * 60 * 1000;
 
@@ -58,12 +59,12 @@ export type LikedSyncProgress =
 export function likedSyncLabel(progress: LikedSyncProgress): string | null {
   switch (progress.phase) {
     case 'idle': return null;
-    case 'checking': return 'Checking YouTube likes…';
+    case 'checking': return t('Checking YouTube likes…');
     case 'importing': return progress.total !== null && progress.total >= progress.processed
-      ? `Syncing YouTube likes: ${progress.processed} of ${progress.total}`
-      : `Syncing YouTube likes: ${progress.processed} processed`;
-    case 'saving': return 'Saving YouTube likes…';
-    case 'failed': return 'YouTube likes sync failed';
+      ? t('Syncing YouTube likes: {processed} of {total}', { processed: progress.processed, total: progress.total })
+      : t('Syncing YouTube likes: {processed} processed', { processed: progress.processed });
+    case 'saving': return t('Saving YouTube likes…');
+    case 'failed': return t('YouTube likes sync failed');
   }
 }
 
@@ -529,8 +530,8 @@ class LikedManager {
       window.dispatchEvent(new CustomEvent('app-toast', {
         detail: {
           message: newStatus === 'LIKE'
-            ? 'Лайк сохранён локально. Войдите в SoundCloud, чтобы синхронизировать'
-            : 'Лайк убран локально',
+            ? t('Like saved locally. Sign in to SoundCloud to sync')
+            : t('Like removed locally'),
           type: 'info',
         },
       }));

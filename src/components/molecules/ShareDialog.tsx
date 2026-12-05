@@ -4,6 +4,7 @@ import { Copy, Check, Play, Pause } from 'lucide-react';
 import { ProgressBar, ProgressBarRef } from '../atoms/ProgressBar';
 import { player } from '../../api/player';
 import { useToast } from '../atoms/Toast';
+import { useT } from '../../i18n';
 import styles from './ShareDialog.module.css';
 
 interface ShareDialogProps {
@@ -36,6 +37,7 @@ function parseTimeInput(input: string): number | null {
 export const ShareDialog: React.FC<ShareDialogProps> = ({
   isOpen, link, onClose
 }) => {
+  const t = useT();
   const [useTimecode, setUseTimecode] = useState(false);
   const [manualTime, setManualTime] = useState('');
   const [isPlaying, setIsPlaying] = useState(player.isPlaying);
@@ -101,7 +103,7 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
   const handleCopy = async () => {
     await navigator.clipboard.writeText(fullLink);
     setCopied(true);
-    showToast('Link copied!', 'success');
+    showToast(t('Link copied!'), 'success');
     setTimeout(() => {
       setCopied(false);
       onClose();
@@ -120,16 +122,16 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
   return createPortal(
     <div className={styles.overlay} onClick={onClose}>
       <div className={styles.dialog} onClick={e => e.stopPropagation()}>
-        <h3 className={styles.title}>Share Track</h3>
+        <h3 className={styles.title}>{t('Share Track')}</h3>
 
         <div className={styles.playerRow}>
-          <button className={styles.playBtn} onClick={handleTogglePlay}>
+          <button className={styles.playBtn} onClick={handleTogglePlay} aria-label={isPlaying ? t('Pause') : t('Play')}>
             {isPlaying ? <Pause size={20} /> : <Play size={20} />}
           </button>
           <span ref={currentRef} className={styles.time}>{formatTime(player.currentTime)}</span>
           <ProgressBar
             ref={progressBarRef}
-            label="Playback position"
+            label={t('Playback position')}
             buffered={player.buffered}
             onSeek={handleSeek}
             className={styles.progressBar}
@@ -146,7 +148,7 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
             onChange={e => setUseTimecode(e.target.checked)}
           />
           <span className={styles.checkmark} />
-          <span>Start from time</span>
+          <span>{t('Start from time')}</span>
         </label>
 
         {useTimecode && (
@@ -160,8 +162,8 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
             />
             <span className={styles.timeHint}>
               {manualTimeSec !== null
-                ? `from ${formatTime(manualTimeSec)}`
-                : `from ${formatTime(player.currentTime)} (current)`}
+                ? t('from {time}', { time: formatTime(manualTimeSec) })
+                : t('from {time} (current)', { time: formatTime(player.currentTime) })}
             </span>
           </div>
         )}
@@ -178,10 +180,10 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
         </div>
 
         <div className={styles.actions}>
-          <button className={styles.cancelBtn} onClick={onClose}>Cancel</button>
+          <button className={styles.cancelBtn} onClick={onClose}>{t('Cancel')}</button>
           <button className={styles.copyBtn} onClick={handleCopy}>
             {copied ? <Check size={16} /> : <Copy size={16} />}
-            {copied ? 'Copied!' : 'Copy'}
+            {copied ? t('Copied!') : t('Copy')}
           </button>
         </div>
       </div>

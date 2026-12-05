@@ -3,9 +3,11 @@ import ReactDOM from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import App from './App'
 import { initMediaSession } from './api/mediaSession'
+import { initI18n } from './i18n'
 import { restoreDesktopLayout } from './utils/desktopLayout'
 import { readInterfaceScale } from './utils/interfaceScale'
 
+initI18n()
 restoreDesktopLayout()
 window.bridge.setInterfaceScale(readInterfaceScale())
 initMediaSession()

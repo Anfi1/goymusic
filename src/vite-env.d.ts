@@ -28,6 +28,17 @@ interface Window {
     winMaximize: () => void;
     winFullscreen: () => void;
     winClose: () => void;
+    getCloseBehavior: () => Promise<{ closeImmediately: boolean }>;
+    setCloseBehavior: (closeImmediately: boolean) => Promise<{ closeImmediately: boolean }>;
+    setTrayLocale: (locale: 'en' | 'ru') => void;
+    setTrayPlaybackState: (state: {
+      isPlaying: boolean;
+      hasTrack: boolean;
+      title?: string;
+      artist?: string;
+    }) => void;
+    onTrayAction: (callback: (action: 'toggle-play' | 'prev' | 'next') => void) => () => void;
+    quitApp: () => void;
     setInterfaceScale: (percent: import('./utils/interfaceScale').InterfaceScale) => void;
     winGetBounds: () => Promise<import('../electron/scLikes').Rect | null>;
     onWindowState: (callback: (state: { isMaximized: boolean, isFullScreen: boolean }) => void) => () => void;

@@ -17,6 +17,7 @@ import { ContextMenu, ContextMenuItem } from '../molecules/ContextMenu';
 import { Play, ChevronLeft, ChevronRight, ListMusic } from 'lucide-react';
 import { Virtuoso } from 'react-virtuoso';
 import { isDeckLayout, subscribeDesktopLayout } from '../../utils/desktopLayout';
+import { useT } from '../../i18n';
 import styles from './SearchView.module.css';
 
 interface SearchViewProps {
@@ -28,6 +29,15 @@ interface SearchViewProps {
 }
 
 type FilterMode = 'all' | 'songs' | 'videos' | 'albums';
+
+const RESULT_TYPE_KEYS: Record<string, string> = {
+  song: 'Song',
+  video: 'Video',
+  album: 'Album',
+  artist: 'Artist',
+  playlist: 'Playlist',
+  single: 'Single',
+};
 
 const PAGE_SIZE = 20;
 
@@ -69,6 +79,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   onSelectPlaylist,
   onSearchAgain
 }) => {
+  const t = useT();
   const isDeck = useSyncExternalStore(subscribeDesktopLayout, isDeckLayout);
   const [activeFilter, setActiveFilter] = useState<FilterMode>('all');
 
@@ -273,7 +284,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
   const menuItems: ContextMenuItem[] = [
     {
-      label: 'Play Now', icon: Play,
+      label: t('Play Now'), icon: Play,
       onClick: () => {
         if (!contextMenu) return;
         const item = contextMenu.item;
@@ -284,37 +295,37 @@ export const SearchView: React.FC<SearchViewProps> = ({
       }
     },
     ...(contextMenu?.item?.albumId ? [{
-      label: 'Go to Album', icon: ListMusic,
+      label: t('Go to Album'), icon: ListMusic,
       onClick: () => { if (contextMenu?.item?.albumId) onSelectAlbum(contextMenu.item.albumId); }
     }] : []),
     ...(contextMenu?.item?.id && (contextMenu?.item?.type === 'playlist' || contextMenu?.item?.resultType === 'playlist') ? [{
-      label: 'Go to Playlist', icon: ListMusic,
+      label: t('Go to Playlist'), icon: ListMusic,
       onClick: () => { onSelectPlaylist(contextMenu!.item.id, String(contextMenu!.item.title || contextMenu!.item.name || '')); }
     }] : []),
   ];
 
   const tabs: { key: FilterMode; label: string }[] = [
-    { key: 'all', label: 'All' },
-    { key: 'songs', label: 'Songs' },
-    { key: 'videos', label: 'Videos' },
-    { key: 'albums', label: 'Albums' },
+    { key: 'all', label: t('All') },
+    { key: 'songs', label: t('Songs') },
+    { key: 'videos', label: t('Videos') },
+    { key: 'albums', label: t('Albums') },
   ];
 
   return (
     <div className={styles.container}>
       {/* Tab bar */}
       <div className={styles.tabBar}>
-        {tabs.map(t => (
+        {tabs.map(tab => (
           <button
-            key={t.key}
-            className={`${styles.tab} ${activeFilter === t.key ? styles.tabActive : ''}`}
-            aria-pressed={activeFilter === t.key}
-            onClick={() => setActiveFilter(t.key)}
-          >{t.label}</button>
+            key={tab.key}
+            className={`${styles.tab} ${activeFilter === tab.key ? styles.tabActive : ''}`}
+            aria-pressed={activeFilter === tab.key}
+            onClick={() => setActiveFilter(tab.key)}
+          >{tab.label}</button>
         ))}
         {correction && (
           <div className={styles.correction}>
-            Did you mean:
+            {t('Did you mean:')}
             <button className={styles.correctionLink} onClick={() => onSearchAgain(correction)}>
               {correction}
             </button>
@@ -334,7 +345,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
             </div>
           ) : topResult && (
             <section className={styles.section}>
-              <h2 className={styles.sectionTitle}>Top Result</h2>
+              <h2 className={styles.sectionTitle}>{t('Top Result')}</h2>
               <div
                 className={`${styles.topResultCard} ${topResult.resultType === 'artist' ? styles.artistResult : ''}`}
                 role="button"
@@ -359,7 +370,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
                 <div className={styles.topResultInfo}>
                   <div className={styles.topResultTitle}>{topResult.title || topResult.name}</div>
                   <div className={styles.topResultMeta}>
-                    <span className={styles.capitalize}>{topResult.resultType}</span>
+                    <span className={styles.capitalize}>
+                      {RESULT_TYPE_KEYS[topResult.resultType?.toLowerCase()]
+                        ? t(RESULT_TYPE_KEYS[topResult.resultType.toLowerCase()])
+                        : topResult.resultType}
+                    </span>
                     {topResult.artists && (<>
                       {' • '}
                       <TrackCredits videoId={['song', 'video'].includes(topResult.resultType) ? topResult.id : undefined}
@@ -391,7 +406,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
           ) : tracks.length > 0 && (
             <section className={styles.section}>
               <button className={styles.sectionTitleBtn} onClick={() => setActiveFilter('songs')}>
-                Songs <ChevronRight size={20} className={styles.sectionArrow} />
+                {t('Songs')} <ChevronRight size={20} className={styles.sectionArrow} />
               </button>
               <table className={styles.trackList}>
                 <TrackColumnGroup />
@@ -430,16 +445,16 @@ export const SearchView: React.FC<SearchViewProps> = ({
             </div>
           ) : artists.length > 0 && (
             <section className={styles.section}>
-              <h2 className={styles.sectionTitle}>Artists</h2>
+              <h2 className={styles.sectionTitle}>{t('Artists')}</h2>
               <div className={styles.scrollWrapper}>
                 {canScrollArtists.left && (
-                  <button aria-label="Previous artists" className={`${styles.scrollNavBtn} ${styles.left}`} onClick={() => scrollSection(artistsScrollRef, 'left')}><ChevronLeft size={24} /></button>
+                  <button aria-label={t('Previous artists')} className={`${styles.scrollNavBtn} ${styles.left}`} onClick={() => scrollSection(artistsScrollRef, 'left')}><ChevronLeft size={24} /></button>
                 )}
                 <div className={styles.horizontalScroll} ref={artistsScrollRef} onScroll={checkScroll}>
                   {artists.map(artist => <ArtistCard key={artist.id} {...artist} onClick={() => onSelectArtist(artist.id)} />)}
                 </div>
                 {canScrollArtists.right && (
-                  <button aria-label="Next artists" className={`${styles.scrollNavBtn} ${styles.right}`} onClick={() => scrollSection(artistsScrollRef, 'right')}><ChevronRight size={24} /></button>
+                  <button aria-label={t('Next artists')} className={`${styles.scrollNavBtn} ${styles.right}`} onClick={() => scrollSection(artistsScrollRef, 'right')}><ChevronRight size={24} /></button>
                 )}
               </div>
             </section>
@@ -448,7 +463,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
           {/* Playlists */}
           {!isPlaylistsLoading && playlists.length > 0 && (
             <section className={styles.section}>
-              <h2 className={styles.sectionTitle}>Playlists</h2>
+              <h2 className={styles.sectionTitle}>{t('Playlists')}</h2>
               <div className={styles.scrollWrapper}>
                 {canScrollPlaylists.left && (
                   <button className={`${styles.scrollNavBtn} ${styles.left}`} onClick={() => scrollSection(playlistsScrollRef, 'left')}><ChevronLeft size={24} /></button>
@@ -485,7 +500,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
           ) : albums.length > 0 && (
             <section className={styles.section}>
               <button className={styles.sectionTitleBtn} onClick={() => setActiveFilter('albums')}>
-                Albums <ChevronRight size={20} className={styles.sectionArrow} />
+                {t('Albums')} <ChevronRight size={20} className={styles.sectionArrow} />
               </button>
               <div className={styles.scrollWrapper}>
                 {canScrollAlbums.left && (
@@ -612,7 +627,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
               ))}
               {isLoadingMore && Array.from({ length: 6 }).map((_, i) => <AlbumCardSkeleton key={`sk-${i}`} />)}
               {!isLoadingMore && filterState.hasMore && filteredItems.length > 0 && (
-                <button className={styles.loadMoreBtn} onClick={loadFilteredPage}>Load more</button>
+                <button className={styles.loadMoreBtn} onClick={loadFilteredPage}>{t('Load more')}</button>
               )}
             </div>
           )}

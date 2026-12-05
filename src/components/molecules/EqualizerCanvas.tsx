@@ -1,5 +1,6 @@
 import { useEffect, useRef, type MouseEvent as ReactMouseEvent } from 'react';
 import { player } from '../../api/player';
+import { useT } from '../../i18n';
 import {
     BAND_COLORS, DEFAULT_Q, FREQ_LABELS, MAX_GAIN, MIN_GAIN, SPECTRUM_FLOOR_DB,
     SpectrumColumns, frequencyAt, frequencyX, gainAt, gainY, hitBand, maxPlotFrequency, type Band,
@@ -97,6 +98,7 @@ function drawOverlay(ctx: CanvasRenderingContext2D, w: number, h: number, maxHz:
 }
 
 export function EqualizerCanvas(props: Props) {
+    const t = useT();
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const current = useRef(props);
     current.current = props;
@@ -210,8 +212,11 @@ export function EqualizerCanvas(props: Props) {
     };
     const selected = props.selectedBand === null ? undefined : props.bands[props.selectedBand];
     return <canvas ref={canvasRef} className={props.className} style={{ touchAction: 'none' }}
-        aria-label={'Equalizer: filter response in dB and live output spectrum in dBFS' +
-            (selected ? `; selected frequency ${Math.round(selected.frequency)} Hz` : '')}
+        aria-label={selected
+            ? t('Equalizer: filter response in dB and live output spectrum in dBFS; selected frequency {hz} Hz', {
+                hz: Math.round(selected.frequency),
+            })
+            : t('Equalizer: filter response in dB and live output spectrum in dBFS')}
         onPointerDown={e => {
             if (e.button !== 0 || !e.isPrimary) return;
             const { x, y, w, h, maxHz, hit } = point(e);

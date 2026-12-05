@@ -27,7 +27,7 @@ export const YandexTrackRow: React.FC<{ track: YandexTrackItem; index: number }>
     <div className={styles.row}>
         <span className={styles.index}>{index + 1}</span>
         <div className={styles.info}>
-            <span className={styles.title}>{track.title || '—'}</span>
+            <span className={styles.title}>{track.title || '-'}</span>
             <span className={styles.artist}>{track.artist}</span>
         </div>
         <span className={styles.duration}>{formatDuration(track.durationMs)}</span>

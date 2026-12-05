@@ -34,6 +34,7 @@ import {
   applyArtistTrackLikeStatus,
   selectDisplayedArtistSongs,
 } from './artistLikeStatus';
+import { useT } from '../../i18n';
 
 function extractDominantColor(url: string): Promise<string> {
   return new Promise((resolve) => {
@@ -104,6 +105,7 @@ export const ArtistView = React.memo<ArtistViewProps>(({
   onSelectPlaylist,
   onSheetBackChange
 }) => {
+  const t = useT();
   const queryClient = useQueryClient();
   const isDeck = useSyncExternalStore(subscribeDesktopLayout, isDeckLayout);
   const SheetBackIcon = isDeck ? ChevronDown : ArrowLeft;
@@ -424,7 +426,7 @@ export const ArtistView = React.memo<ArtistViewProps>(({
     );
   }
 
-  if (!detail) return <div className={styles.container}>Profile not found.</div>;
+  if (!detail) return <div className={styles.container}>{t('Profile not found.')}</div>;
 
   const renderChannelVideos = (tracks: YTMTrack[]) => (
     <div className={styles.grid}>
@@ -445,9 +447,9 @@ export const ArtistView = React.memo<ArtistViewProps>(({
           <div className={styles.bannerOverlay}>
               <div>
                 <div className={styles.badgesRow}>
-                  {channel && <span className={styles.channelLabel}>Channel</span>}
-                  {detail.artistPro && <span className="pro-badge pro-badge--lg" data-tooltip="Artist PRO"><span>★</span></span>}
-                  {detail.verified && <CheckCircle size={32} className={`verified-badge-lg ${styles.verifiedBadge}`} data-tooltip="Verified" />}
+                  {channel && <span className={styles.channelLabel}>{t('Channel')}</span>}
+                  {detail.artistPro && <span className="pro-badge pro-badge--lg" data-tooltip={t('Artist PRO')}><span>★</span></span>}
+                  {detail.verified && <CheckCircle size={32} className={`verified-badge-lg ${styles.verifiedBadge}`} data-tooltip={t('Verified')} />}
                 </div>
                 <h1 className={styles.name}>
                   {detail.name}
@@ -461,30 +463,30 @@ export const ArtistView = React.memo<ArtistViewProps>(({
                 {detail.monthlyListeners && <div className={styles.statItem}><Headphones size={16} /><span>{formatStatValue(detail.monthlyListeners)}</span></div>}
                 {detail.subscribers && <div className={styles.statItem}><Users size={16} /><span>{formatStatValue(detail.subscribers)}</span></div>}
                 {detail.isSoundCloud && detail.followersCount > 0 && <div className={styles.statItem}><Users size={16} /><span>{formatStatValue(String(detail.followersCount))}</span></div>}
-                {detail.isSoundCloud && detail.tracksCount > 0 && <div className={styles.statItem}><span>{detail.tracksCount} tracks</span></div>}
+                {detail.isSoundCloud && detail.tracksCount > 0 && <div className={styles.statItem}><span>{t('{n} track|{n} tracks', { n: detail.tracksCount })}</span></div>}
                 {detail.views && <div className={styles.statItem}><Eye size={16} /><span>{formatStatValue(detail.views)}</span></div>}
               </div>
               {!channel && !detail.isSoundCloud && !detail.isYandex && (
                 <div className={styles.headerActions}>
                   <button className={`${styles.subscribeBtn} ${detail.subscribed ? styles.subscribed : ''}`} aria-pressed={!!detail.subscribed} onClick={handleToggleSubscribe}>
-                    {detail.subscribed ? <><Check size={18} /> Subscribed</> : <><Plus size={18} /> Subscribe</>}
+                    {detail.subscribed ? <><Check size={18} /> {t('Subscribed')}</> : <><Plus size={18} /> {t('Subscribe')}</>}
                   </button>
                 </div>
               )}
               {!!channel?.videosPreview.length && (
                 <div className={styles.headerActions}>
                   <button className={styles.subscribeBtn} onClick={() => player.playTrackList(channel.videosPreview, 0, artistId, 'artist')}>
-                    <Play size={18} /> Play
+                    <Play size={18} /> {t('Play')}
                   </button>
                 </div>
               )}
               {detail.isYandex && (
                 <div className={styles.headerActions}>
                   <button className={styles.subscribeBtn} onClick={() => player.playTrackList(resolvedTopSongs, 0, 'yandex-artist-' + artistId)}>
-                    <Play size={18} /> Play
+                    <Play size={18} /> {t('Play')}
                   </button>
                   <button className={styles.subscribeBtn} onClick={() => { const shuffled = [...resolvedTopSongs].sort(() => Math.random() - 0.5); player.playTrackList(shuffled, 0, 'yandex-artist-' + artistId); }}>
-                    <Shuffle size={18} /> Shuffle
+                    <Shuffle size={18} /> {t('Shuffle')}
                   </button>
                 </div>
               )}
@@ -496,22 +498,22 @@ export const ArtistView = React.memo<ArtistViewProps>(({
       {channel && (
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
-            <h2 className={styles.sectionTitle}>Videos</h2>
+            <h2 className={styles.sectionTitle}>{t('Videos')}</h2>
             {channel.videosId && <button className={styles.seeAllBtn} onClick={e => openSheet('all-videos', e.currentTarget)}>
-              See all <ChevronRight size={16} />
+              {t('See all')} <ChevronRight size={16} />
             </button>}
           </div>
           {channel.videosPreview.length ? renderChannelVideos(channel.videosPreview)
-            : <p className={styles.allSongsEmptyHint}>{channel.videosId ? 'Open the full list to browse uploads.' : 'No public videos available.'}</p>}
+            : <p className={styles.allSongsEmptyHint}>{channel.videosId ? t('Open the full list to browse uploads.') : t('No public videos available.')}</p>}
         </section>
       )}
 
       {!channel && resolvedTopSongs.length > 0 && (
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
-            <h2 className={styles.sectionTitle}>Top Songs</h2>
+            <h2 className={styles.sectionTitle}>{t('Top Songs')}</h2>
             {(detail.seeAllSongsId || ((detail.isSoundCloud || detail.isYandex) && detail.allTracks?.length > resolvedTopSongs.length)) && (
-              <button className={styles.seeAllBtn} onClick={e => openSheet('all-songs', e.currentTarget)}>See all <ChevronRight size={16} /></button>
+              <button className={styles.seeAllBtn} onClick={e => openSheet('all-songs', e.currentTarget)}>{t('See all')} <ChevronRight size={16} /></button>
             )}
           </div>
           <table className={styles.trackList}>
@@ -541,7 +543,7 @@ export const ArtistView = React.memo<ArtistViewProps>(({
       {detail.isSoundCloud && detail.scAlbums?.length > 0 && (
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
-            <h2 className={styles.sectionTitle}>Albums</h2>
+            <h2 className={styles.sectionTitle}>{t('Albums')}</h2>
           </div>
           <Carousel 
             items={detail.scAlbums}
@@ -560,7 +562,7 @@ export const ArtistView = React.memo<ArtistViewProps>(({
       {detail.isYandex && yandexAlbumsMain.length > 0 && (
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
-            <h2 className={styles.sectionTitle}>Albums</h2>
+            <h2 className={styles.sectionTitle}>{t('Albums')}</h2>
           </div>
           <Carousel
             items={yandexAlbumsMain}
@@ -587,7 +589,7 @@ export const ArtistView = React.memo<ArtistViewProps>(({
       {detail.isYandex && yandexSingles.length > 0 && (
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
-            <h2 className={styles.sectionTitle}>Singles</h2>
+            <h2 className={styles.sectionTitle}>{t('Singles')}</h2>
           </div>
           <Carousel
             items={yandexSingles}
@@ -614,7 +616,7 @@ export const ArtistView = React.memo<ArtistViewProps>(({
       {detail.isYandex && yandexCompilations.length > 0 && (
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
-            <h2 className={styles.sectionTitle}>Compilations</h2>
+            <h2 className={styles.sectionTitle}>{t('Compilations')}</h2>
           </div>
           <Carousel
             items={yandexCompilations}
@@ -641,7 +643,7 @@ export const ArtistView = React.memo<ArtistViewProps>(({
       {detail.isSoundCloud && detail.scPlaylists?.length > 0 && (
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
-            <h2 className={styles.sectionTitle}>Playlists</h2>
+            <h2 className={styles.sectionTitle}>{t('Playlists')}</h2>
           </div>
           <Carousel 
             items={detail.scPlaylists.map((p: any) => ({ id: p.url, title: p.title, thumbUrl: p.thumbUrl, artists: [detail.name] }))}
@@ -659,8 +661,8 @@ export const ArtistView = React.memo<ArtistViewProps>(({
       {!channel && discography.length > 0 && (
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
-            <h2 className={styles.sectionTitle}>Discography</h2>
-            <button className={styles.seeAllBtn} onClick={e => { openSheet('discography', e.currentTarget); setDiscoCategory('Album'); }}>See All <ChevronRight size={16} /></button>
+            <h2 className={styles.sectionTitle}>{t('Discography')}</h2>
+            <button className={styles.seeAllBtn} onClick={e => { openSheet('discography', e.currentTarget); setDiscoCategory('Album'); }}>{t('See All')} <ChevronRight size={16} /></button>
           </div>
           <Carousel 
             items={discography}
@@ -681,7 +683,7 @@ export const ArtistView = React.memo<ArtistViewProps>(({
 
       {!channel && videos.length > 0 && (
         <section className={styles.section}>
-          <h2 className={styles.sectionTitle}>Videos</h2>
+          <h2 className={styles.sectionTitle}>{t('Videos')}</h2>
           <Carousel 
             items={videos}
             renderItem={(video) => (
@@ -698,7 +700,7 @@ export const ArtistView = React.memo<ArtistViewProps>(({
 
       {playlists.length > 0 && (
         <section className={styles.section}>
-          <h2 className={styles.sectionTitle}>Playlists</h2>
+          <h2 className={styles.sectionTitle}>{t('Playlists')}</h2>
           <Carousel 
             items={playlists}
             renderItem={(p) => (
@@ -715,7 +717,7 @@ export const ArtistView = React.memo<ArtistViewProps>(({
 
       {related.length > 0 && (
         <section className={styles.section}>
-          <h2 className={styles.sectionTitle}>Related</h2>
+          <h2 className={styles.sectionTitle}>{t('Related')}</h2>
           <Carousel 
             items={related}
             renderItem={(artist) => (
@@ -736,12 +738,12 @@ export const ArtistView = React.memo<ArtistViewProps>(({
       {/* SC: Описание (после Related) */}
       {detail.isSoundCloud && detail.description && (
         <section className={styles.section}>
-          <h2 className={styles.sectionTitle}>About</h2>
+          <h2 className={styles.sectionTitle}>{t('About')}</h2>
           <div className={styles.bioContainer}>
             <p className={`${styles.bio} ${isBioExpanded ? styles.expanded : ''}`}>{detail.description}</p>
             {detail.description.length > 200 && (
               <button className={styles.expandBtn} onClick={() => setIsBioExpanded(!isBioExpanded)}>
-                {isBioExpanded ? 'Show less' : 'Read more'}
+                {isBioExpanded ? t('Show less') : t('Read more')}
               </button>
             )}
           </div>
@@ -750,10 +752,10 @@ export const ArtistView = React.memo<ArtistViewProps>(({
 
       {!detail.isSoundCloud && detail.description && (
         <section className={styles.section}>
-          <h2 className={styles.sectionTitle}>About</h2>
+          <h2 className={styles.sectionTitle}>{t('About')}</h2>
           <div className={styles.bioContainer}>
             <p className={`${styles.bio} ${isBioExpanded ? styles.expanded : ''}`}>{detail.description}</p>
-            {detail.description.length > 200 && <button className={styles.expandBtn} onClick={() => setIsBioExpanded(!isBioExpanded)}>{isBioExpanded ? 'Show less' : 'Read more...'}</button>}
+            {detail.description.length > 200 && <button className={styles.expandBtn} onClick={() => setIsBioExpanded(!isBioExpanded)}>{isBioExpanded ? t('Show less') : t('Read more...')}</button>}
           </div>
         </section>
       )}
@@ -766,23 +768,23 @@ export const ArtistView = React.memo<ArtistViewProps>(({
       <TrackContextMenu ref={trackMenuRef} onSelectArtist={onSelectArtist} onSelectAlbum={onSelectAlbum} onSelectPlaylist={onSelectPlaylist} />
 
       {viewMode === 'all-videos' && channel && (
-        <div ref={sheetRef} data-artist-sheet={viewMode} data-closing={isClosing || undefined} className={styles.allSongsView} role="region" aria-label="All Videos">
-          <button ref={sheetBackRef} className={styles.allSongsBackBtn} onClick={closeModal} aria-label="Back to channel">
+        <div ref={sheetRef} data-artist-sheet={viewMode} data-closing={isClosing || undefined} className={styles.allSongsView} role="region" aria-label={t('All Videos')}>
+          <button ref={sheetBackRef} className={styles.allSongsBackBtn} onClick={closeModal} aria-label={t('Back to channel')}>
             <SheetBackIcon size={22} aria-hidden="true" />
           </button>
           <header className={styles.allSongsHeader}>
-            <h1 className={styles.allSongsTitle}>All Videos</h1>
+            <h1 className={styles.allSongsTitle}>{t('All Videos')}</h1>
             <span className={styles.allSongsArtistName}>{channel.name}</span>
           </header>
           <div className={styles.channelUploads} aria-busy={channelPages.isFetching}>
             {renderChannelVideos(allChannelVideos)}
-            {channelPages.isLoading && <p role="status">Loading…</p>}
-            {channelPages.isSuccess && !allChannelVideos.length && <p>No public videos available.</p>}
-            {channelPages.isError && <p role="status">Could not load videos.</p>}
+            {channelPages.isLoading && <p role="status">{t('Loading…')}</p>}
+            {channelPages.isSuccess && !allChannelVideos.length && <p>{t('No public videos available.')}</p>}
+            {channelPages.isError && <p role="status">{t('Could not load videos.')}</p>}
             {channelPages.isError && !channelPages.isFetchNextPageError
-              ? <button className={styles.seeAllBtn} onClick={() => channelPages.refetch()}>Try again</button>
+              ? <button className={styles.seeAllBtn} onClick={() => channelPages.refetch()}>{t('Try again')}</button>
               : channelPages.hasNextPage && <button className={styles.seeAllBtn} disabled={channelPages.isFetchingNextPage} onClick={() => channelPages.fetchNextPage()}>
-                  {channelPages.isFetchingNextPage ? 'Loading…' : 'Load more'}
+                  {channelPages.isFetchingNextPage ? t('Loading…') : t('Load more')}
                 </button>}
           </div>
         </div>
@@ -790,12 +792,12 @@ export const ArtistView = React.memo<ArtistViewProps>(({
 
       {/* All Songs Modal */}
       {viewMode === 'all-songs' && (
-        <div ref={sheetRef} data-artist-sheet={viewMode} data-closing={isClosing || undefined} className={styles.allSongsView} role="region" aria-label="All Songs">
-          <button ref={sheetBackRef} className={styles.allSongsBackBtn} onClick={closeModal} aria-label="Back to artist">
+        <div ref={sheetRef} data-artist-sheet={viewMode} data-closing={isClosing || undefined} className={styles.allSongsView} role="region" aria-label={t('All Songs')}>
+          <button ref={sheetBackRef} className={styles.allSongsBackBtn} onClick={closeModal} aria-label={t('Back to artist')}>
             <SheetBackIcon size={22} aria-hidden="true" />
           </button>
           <header className={styles.allSongsHeader}>
-            <h1 className={styles.allSongsTitle}>All Songs</h1>
+            <h1 className={styles.allSongsTitle}>{t('All Songs')}</h1>
             <div className={styles.allSongsArtistInfo}>
               {detail.thumbUrl && (
                 <img src={detail.thumbUrl} alt={detail.name} className={styles.allSongsArtistAvatar} />
@@ -805,16 +807,16 @@ export const ArtistView = React.memo<ArtistViewProps>(({
                 {isSongsInitialLoading ? (
                   <Loader2 size={12} className={styles.trackCountSpinner} />
                 ) : null}
-                {isSongsInitialLoading ? 'Loading...' : `${displayedSongs.length} tracks`}
+                {isSongsInitialLoading ? t('Loading...') : t('{n} track|{n} tracks', { n: displayedSongs.length })}
               </span>
             </div>
             <button 
               className={`${styles.likesOnlyBtn} ${likesOnly ? styles.active : ''}`}
               onClick={() => setLikesOnly(prev => !prev)}
-              title={likesOnly ? "Show all tracks" : "Show only liked tracks"}
+              title={likesOnly ? t('Show all tracks') : t('Show only liked tracks')}
             >
               <Heart size={15} fill={likesOnly ? "currentColor" : "none"} />
-              <span>Likes only</span>
+              <span>{t('Likes only')}</span>
             </button>
           </header>
           <div className={styles.allSongsContent} ref={modalContentRef}>
@@ -825,8 +827,8 @@ export const ArtistView = React.memo<ArtistViewProps>(({
                   <thead>
                     <tr className={`${styles.tableHeaderRow} ${isTableScrolled ? styles.scrolled : ''}`}>
                       <th style={{ textAlign: 'center' }}>#</th>
-                      <th>Title</th>
-                      <th>Album</th>
+                      <th>{t('Title')}</th>
+                      <th>{t('Album')}</th>
                       <th style={{ textAlign: 'right', paddingRight: 24 }}>
                         <Clock size={14} style={{ opacity: 0.5 }} />
                       </th>
@@ -847,10 +849,10 @@ export const ArtistView = React.memo<ArtistViewProps>(({
                   <Music size={64} className={styles.allSongsEmptyIcon} />
                 )}
                 <div className={styles.allSongsEmptyText}>
-                  {likesOnly ? 'Нет понравившихся треков' : 'No songs found'}
+                  {likesOnly ? t('No liked songs') : t('No songs found')}
                 </div>
                 <div className={styles.allSongsEmptyHint}>
-                  {likesOnly ? 'У вас нет лайкнутых треков у этого исполнителя' : "This artist doesn't have any tracks yet"}
+                  {likesOnly ? t("You don't have any liked tracks by this artist") : t("This artist doesn't have any tracks yet")}
                 </div>
               </div>
             ) : (
@@ -867,8 +869,8 @@ export const ArtistView = React.memo<ArtistViewProps>(({
                   fixedHeaderContent={() => (
                     <tr className={`${styles.tableHeaderRow} ${isTableScrolled ? styles.scrolled : ''}`}>
                       <th style={{ textAlign: 'center' }}>#</th>
-                      <th>Title</th>
-                      <th>Album</th>
+                      <th>{t('Title')}</th>
+                      <th>{t('Album')}</th>
                       <th style={{ textAlign: 'right', paddingRight: 24 }}>
                         <Clock size={14} style={{ opacity: 0.5 }} />
                       </th>
@@ -901,14 +903,14 @@ export const ArtistView = React.memo<ArtistViewProps>(({
         const items = discography.filter(item => item.category === discoCategory);
         const isLoading = fullAlbums.length === 0 && fullSingles.length === 0 && (!!detail?.albumsId || !!detail?.singlesId);
         return (
-          <div ref={sheetRef} data-artist-sheet={viewMode} data-closing={isClosing || undefined} className={styles.allSongsView} role="region" aria-label="Discography">
-            <button ref={sheetBackRef} className={styles.allSongsBackBtn} onClick={closeModal} aria-label="Back to artist">
+          <div ref={sheetRef} data-artist-sheet={viewMode} data-closing={isClosing || undefined} className={styles.allSongsView} role="region" aria-label={t('Discography')}>
+            <button ref={sheetBackRef} className={styles.allSongsBackBtn} onClick={closeModal} aria-label={t('Back to artist')}>
               <SheetBackIcon size={22} aria-hidden="true" />
             </button>
             <header className={styles.discoHeader}>
               <div className={styles.viewSwitcher}>
-                <button className={styles.viewTab} aria-pressed={discoCategory === 'Album'} onClick={() => setDiscoCategory('Album')}>Albums</button>
-                <button className={styles.viewTab} aria-pressed={discoCategory === 'Single'} onClick={() => setDiscoCategory('Single')}>Singles & EPs</button>
+                <button className={styles.viewTab} aria-pressed={discoCategory === 'Album'} onClick={() => setDiscoCategory('Album')}>{t('Albums')}</button>
+                <button className={styles.viewTab} aria-pressed={discoCategory === 'Single'} onClick={() => setDiscoCategory('Single')}>{t('Singles & EPs')}</button>
               </div>
             </header>
             <div className={styles.allSongsContent}>
@@ -925,7 +927,7 @@ export const ArtistView = React.memo<ArtistViewProps>(({
               ) : items.length === 0 ? (
                 <div className={styles.allSongsEmpty}>
                   <Music size={64} className={styles.allSongsEmptyIcon} />
-                  <div className={styles.allSongsEmptyText}>No releases found</div>
+                  <div className={styles.allSongsEmptyText}>{t('No releases found')}</div>
                 </div>
               ) : (
                 <div className={styles.discoGrid}>

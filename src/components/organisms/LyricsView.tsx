@@ -3,6 +3,7 @@ import { useQuery, useInfiniteQuery } from '@tanstack/react-query';
 import { player } from '../../api/player';
 import { getLyrics, getComments } from '../../api/yt';
 import { Music, AlertCircle, Loader2, AlignLeft, Timer, RefreshCw, MessageSquare, Heart, Maximize2, Minimize2 } from 'lucide-react';
+import { useT } from '../../i18n';
 import styles from './LyricsView.module.css';
 
 export function scrollContainerToTop(el: Pick<HTMLDivElement, 'scrollTop'> & { scrollTo?: HTMLDivElement['scrollTo'] } | null): void {
@@ -75,6 +76,7 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
   onExpandToWave,
   onCollapseFromWave,
 }) => {
+  const t = useT();
   const track = useCurrentTrack();
   const currentTrackId = track?.id;
 
@@ -218,7 +220,7 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
     return (
       <div className={styles.empty}>
         <Music size={48} strokeWidth={1.5} opacity={0.2} />
-        <p>No track playing</p>
+        <p>{t('No track playing')}</p>
       </div>
     );
   }
@@ -228,7 +230,7 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
       return (
         <div className={styles.empty}>
           <Loader2 className={styles.loaderIcon} size={32} />
-          <p>Searching for lyrics...</p>
+          <p>{t('Searching for lyrics...')}</p>
         </div>
       );
     }
@@ -238,7 +240,7 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
       return (
         <div className={styles.empty}>
           <Music size={32} opacity={0.3} />
-          <p>This track is instrumental</p>
+          <p>{t('This track is instrumental')}</p>
         </div>
       );
     }
@@ -247,10 +249,10 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
       return (
         <div className={styles.empty}>
           <AlertCircle size={32} opacity={0.3} />
-          <p>Lyrics not found for this track</p>
+          <p>{t('Lyrics not found for this track')}</p>
           <button className={styles.retryBtn} onClick={() => refetch()}>
             <RefreshCw size={14} />
-            Retry
+            {t('Retry')}
           </button>
         </div>
       );
@@ -298,22 +300,25 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
     </button>
   );
 
+  const expandLyricsLabel = t('Open large lyrics in My Wave');
+  const collapseLabel = t('Collapse');
+
   return (
     <div className={`${styles.wrapper} ${waveMode ? styles.waveMode : ''}`}>
       {showControls && (
         <div className={styles.viewControls}>
-          {hasSynced && chip('synced', <Timer size={14} />, 'Synced')}
-          {hasPlain && chip('static', <AlignLeft size={14} />, 'Static')}
+          {hasSynced && chip('synced', <Timer size={14} />, t('Synced'))}
+          {hasPlain && chip('static', <AlignLeft size={14} />, t('Static'))}
           {/* Текста нет или он еще грузится: без этого чипа из комментариев не вернуться */}
-          {!hasSynced && !hasPlain && !waveMode && chip('static', <Music size={14} />, 'Lyrics', viewMode !== 'comments')}
-          {!waveMode && chip('comments', <MessageSquare size={14} />, 'Comments')}
+          {!hasSynced && !hasPlain && !waveMode && chip('static', <Music size={14} />, t('Lyrics'), viewMode !== 'comments')}
+          {!waveMode && chip('comments', <MessageSquare size={14} />, t('Comments'))}
           {!waveMode && onExpandToWave && (
             <button
               type="button"
               className={`${styles.modeBtn} ${styles.iconBtn}`}
               onClick={onExpandToWave}
-              title="Открыть большие тексты в Моей волне"
-              aria-label="Открыть большие тексты в Моей волне"
+              title={expandLyricsLabel}
+              aria-label={expandLyricsLabel}
             >
               <Maximize2 size={14} />
             </button>
@@ -323,8 +328,8 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
               type="button"
               className={`${styles.modeBtn} ${styles.iconBtn}`}
               onClick={onCollapseFromWave}
-              title="Свернуть"
-              aria-label="Свернуть"
+              title={collapseLabel}
+              aria-label={collapseLabel}
             >
               <Minimize2 size={14} />
             </button>
@@ -357,6 +362,7 @@ const WithTimestamps: React.FC<{ text: string }> = ({ text }) => {
 const formatSec = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
 const CommentsContent: React.FC<{ isVisible: boolean }> = ({ isVisible }) => {
+  const t = useT();
   const track = useCurrentTrack();
   const [descOpen, setDescOpen] = useState(false);
   const supported = !!track && track.source !== 'yandex';
@@ -373,19 +379,19 @@ const CommentsContent: React.FC<{ isVisible: boolean }> = ({ isVisible }) => {
   useEffect(() => setDescOpen(false), [track?.id]);
 
   if (!supported) {
-    return <div className={styles.empty}><MessageSquare size={32} opacity={0.3} /><p>Comments are not available for Yandex tracks</p></div>;
+    return <div className={styles.empty}><MessageSquare size={32} opacity={0.3} /><p>{t('Comments are not available for Yandex tracks')}</p></div>;
   }
   if (isError && !data) {
     return (
       <div className={styles.empty}>
         <AlertCircle size={32} opacity={0.3} />
-        <p>Could not load comments</p>
-        <button className={styles.retryBtn} onClick={() => refetch()}><RefreshCw size={14} />Retry</button>
+        <p>{t('Could not load comments')}</p>
+        <button className={styles.retryBtn} onClick={() => refetch()}><RefreshCw size={14} />{t('Retry')}</button>
       </div>
     );
   }
   if (!data) {
-    return <div className={styles.empty}><Loader2 className={styles.loaderIcon} size={32} /><p>Loading comments...</p></div>;
+    return <div className={styles.empty}><Loader2 className={styles.loaderIcon} size={32} /><p>{t('Loading comments...')}</p></div>;
   }
 
   const description = data.pages[0].description;
@@ -407,12 +413,12 @@ const CommentsContent: React.FC<{ isVisible: boolean }> = ({ isVisible }) => {
           </div>
           {longDescription && (
             <button className={styles.descriptionToggle} onClick={() => setDescOpen(o => !o)}>
-              {descOpen ? 'Show less' : 'Show more'}
+              {descOpen ? t('Show less') : t('Show more')}
             </button>
           )}
         </div>
       )}
-      {comments.length === 0 && <p className={styles.noComments}>No comments</p>}
+      {comments.length === 0 && <p className={styles.noComments}>{t('No comments')}</p>}
       {comments.map((c, i) => (
         <div key={i} className={styles.comment}>
           <div className={styles.commentMeta}>

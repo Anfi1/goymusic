@@ -11,6 +11,7 @@ import styles from './QueueItem.module.css';
 import { SourceBadge } from '../atoms/SourceBadge';
 import { resolveSource } from '../../api/source';
 import { TrackCredits } from './TrackCredits';
+import { useT } from '../../i18n';
 
 interface QueueItemProps {
   id: string;
@@ -36,6 +37,7 @@ interface QueueItemProps {
 }
 
 const PlaybackOverlay = memo(({ id, title, isActive }: { id: string, title: string, isActive: boolean }) => {
+  const t = useT();
   const [isPlaying, setIsPlaying] = useState(player.isPlaying && player.currentTrack?.id === id);
 
   useEffect(() => {
@@ -48,7 +50,7 @@ const PlaybackOverlay = memo(({ id, title, isActive }: { id: string, title: stri
 
   return (
     <>
-      <button type="button" className={styles.playOverlay} aria-label={`${isActive && isPlaying ? 'Pause' : 'Play'} ${title}`}>
+      <button type="button" className={styles.playOverlay} aria-label={isActive && isPlaying ? t('Pause {title}', { title }) : t('Play {title}', { title })}>
         {isActive && isPlaying ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
       </button>
       {isActive && <div className={styles.playingOverlay}><Visualizer trackId={id} /></div>}
@@ -57,6 +59,7 @@ const PlaybackOverlay = memo(({ id, title, isActive }: { id: string, title: stri
 });
 
 const LikeButton = memo(({ id, initialLikeStatus, trackData, hideDislike }: { id: string, initialLikeStatus?: string, trackData?: any, hideDislike?: boolean }) => {
+  const t = useT();
   const [likeStatus, setLikeStatus] = useState(initialLikeStatus);
   const [loadingAction, setLoadingAction] = useState<'like' | 'dislike' | null>(null);
 
@@ -108,10 +111,10 @@ const LikeButton = memo(({ id, initialLikeStatus, trackData, hideDislike }: { id
         className={`${styles.likeBtn} ${isLiked ? styles.isLiked : ''} ${loadingAction === 'like' ? styles.isLiking : ''}`}
         onClick={handleLike}
         disabled={!!loadingAction}
-        aria-label={isLiked ? 'Unlike' : 'Like'}
+        aria-label={isLiked ? t('Unlike') : t('Like')}
         aria-pressed={isLiked}
         aria-busy={loadingAction === 'like'}
-        data-tooltip={isLiked ? 'Unlike' : 'Like'}
+        data-tooltip={isLiked ? t('Unlike') : t('Like')}
       >
         {loadingAction === 'like' ? <Loader2 size={14} className={styles.spinner} /> : <Heart size={14} color={isLiked ? 'var(--danger)' : 'var(--text-sub)'} fill={isLiked ? 'var(--danger)' : 'none'} />}
       </button>
@@ -119,10 +122,10 @@ const LikeButton = memo(({ id, initialLikeStatus, trackData, hideDislike }: { id
         className={`${styles.likeBtn} ${isDisliked ? styles.isDisliked : ''} ${loadingAction === 'dislike' ? styles.isLiking : ''}`}
         onClick={handleDislike}
         disabled={!!loadingAction}
-        aria-label={isDisliked ? 'Remove dislike' : 'Dislike'}
+        aria-label={isDisliked ? t('Remove dislike') : t('Dislike')}
         aria-pressed={isDisliked}
         aria-busy={loadingAction === 'dislike'}
-        data-tooltip={isDisliked ? 'Remove dislike' : 'Dislike'}
+        data-tooltip={isDisliked ? t('Remove dislike') : t('Dislike')}
       >
         {loadingAction === 'dislike' ? <Loader2 size={14} className={styles.spinner} /> : <HeartCrack size={14} color={isDisliked ? 'var(--warning)' : 'var(--text-sub)'} />}
       </button>}

@@ -19,6 +19,7 @@ import { isYandexEnabled } from '../../api/yandex';
 import { getHomeSource, setHomeSource, HomeSource } from '../../api/homeSource';
 import { HomeSourceToggle } from '../atoms/HomeSourceToggle';
 import { YandexHomeView } from './YandexHomeView';
+import { useT } from '../../i18n';
 import styles from './HomeView.module.css';
 
 const getSectionIcon = (category: string | undefined, isListenAgain: boolean) => {
@@ -43,12 +44,12 @@ const SECTION_NAV_TARGETS: SectionNavTarget[] = [
   {
     keywords: ['new releases', 'новые релизы', 'новинки'],
     targetView: { type: 'new-releases' },
-    tooltip: 'Открыть Новые Релизы',
+    tooltip: 'Open New Releases',
   },
   {
     keywords: ['from your library', 'из вашей библиотеки', 'ваша библиотека', 'библиотека', 'library'],
     targetView: { type: 'library' },
-    tooltip: 'Открыть Библиотеку',
+    tooltip: 'Open Library',
   },
 ];
 
@@ -93,6 +94,7 @@ export const HomeView: React.FC<{
   onSelectGenre: (genreId: string, title: string) => void;
   onSelectView?: (view: ActiveView) => void;
 }> = memo(({ onSelectArtist, onSelectAlbum, onSelectPlaylist, onSelectGenre, onSelectView }) => {
+  const t = useT();
   const queryClient = useQueryClient();
   const { showToast } = useToast();
   const [contextMenu, setContextMenu] = useState<{ x: number, y: number, item: any } | null>(null);
@@ -170,10 +172,16 @@ export const HomeView: React.FC<{
       const success = await sendFeedback(token);
       if (success) {
         await queryClient.resetQueries({ queryKey: ['home-sections'] });
-        showToast(action === 'pin' ? `Pinned "${itemTitle}"` : action === 'unpin' ? `Unpinned "${itemTitle}"` : `Removed "${itemTitle}"`, 'success');
+        const msgKey =
+          action === 'pin'
+            ? 'Pinned "{title}"'
+            : action === 'unpin'
+              ? 'Unpinned "{title}"'
+              : 'Removed "{title}"';
+        showToast(t(msgKey, { title: itemTitle }), 'success');
       }
-    } catch { showToast('Action failed', 'error'); }
-  }, [queryClient, showToast]);
+    } catch { showToast(t('Action failed'), 'error'); }
+  }, [queryClient, showToast, t]);
 
   const handleContextMenu = useCallback((e: React.MouseEvent, item: any) => {
     e.preventDefault();
@@ -191,17 +199,17 @@ export const HomeView: React.FC<{
   const menuItems: ContextMenuItem[] = useMemo(() => {
     if (!contextMenu) return [];
     const item = contextMenu.item;
-    const items: ContextMenuItem[] = [{ label: 'Play Now', icon: Play, onClick: () => handlePlayClick(item) }];
-    if (item.albumId) items.push({ label: 'Go to Album', icon: ListMusic, onClick: () => onSelectAlbum(item.albumId) });
-    if (item.playlistId) items.push({ label: 'Go to Playlist', icon: ListMusic, onClick: () => onSelectPlaylist(item.playlistId, item.title) });
+    const items: ContextMenuItem[] = [{ label: t('Play Now'), icon: Play, onClick: () => handlePlayClick(item) }];
+    if (item.albumId) items.push({ label: t('Go to Album'), icon: ListMusic, onClick: () => onSelectAlbum(item.albumId) });
+    if (item.playlistId) items.push({ label: t('Go to Playlist'), icon: ListMusic, onClick: () => onSelectPlaylist(item.playlistId, item.title) });
     const tokens = item.menu_tokens;
     if (tokens) {
-      if (item.isPinned && tokens.unpin) items.push({ label: 'Unpin', icon: PinOff, onClick: () => handleFeedback(tokens.unpin!, 'unpin', item.title) });
-      else if (!item.isPinned && tokens.pin) items.push({ label: 'Pin', icon: Pin, onClick: () => handleFeedback(tokens.pin!, 'pin', item.title) });
-      if (tokens.notInterested) items.push({ label: 'Not Interested', icon: Trash2, isDanger: true, onClick: () => handleFeedback(tokens.notInterested!, 'remove', item.title) });
+      if (item.isPinned && tokens.unpin) items.push({ label: t('Unpin'), icon: PinOff, onClick: () => handleFeedback(tokens.unpin!, 'unpin', item.title) });
+      else if (!item.isPinned && tokens.pin) items.push({ label: t('Pin'), icon: Pin, onClick: () => handleFeedback(tokens.pin!, 'pin', item.title) });
+      if (tokens.notInterested) items.push({ label: t('Not Interested'), icon: Trash2, isDanger: true, onClick: () => handleFeedback(tokens.notInterested!, 'remove', item.title) });
     }
     return items;
-  }, [contextMenu, handlePlayClick, onSelectAlbum, onSelectPlaylist, handleFeedback]);
+  }, [contextMenu, handlePlayClick, onSelectAlbum, onSelectPlaylist, handleFeedback, t]);
 
   // Переключатель в углу: YT-главная <-> Yandex-главная (волна + новинки).
   // Видна только когда интеграция включена в настройках; выбор сохраняется
@@ -222,7 +230,7 @@ export const HomeView: React.FC<{
     <div ref={containerRef} className={`${styles.container} deck-scroll`} aria-busy={isLoading}>
       {yandexToggle}
       {isLoading && <HomeSkeleton />}
-      {isError && sections.length === 0 && <p className={styles.feedError}>Failed to load home feed.</p>}
+      {isError && sections.length === 0 && <p className={styles.feedError}>{t('Failed to load home feed.')}</p>}
       {sections.map(({ section, role, feedIndex }, idx) => {
         const Icon = getSectionIcon(section.category, role === 'listen-again');
         const isSongGrid = section.category === 'song';
@@ -237,7 +245,7 @@ export const HomeView: React.FC<{
               <div 
                 className={`${styles.sectionTitleWrapper} ${navTarget ? styles.clickableTitle : ''}`}
                 onClick={navTarget ? () => onSelectView?.(navTarget.targetView) : undefined}
-                title={navTarget?.tooltip}
+                title={navTarget ? t(navTarget.tooltip) : undefined}
               >
                 <Icon size={20} className={styles.sectionIcon} />
                 <h2 className={styles.sectionTitle}>
@@ -248,7 +256,7 @@ export const HomeView: React.FC<{
               {idx === 0 && isFetching && !isFetchingNextPage && (
                 <div className={styles.updatingBadge}>
                   <RefreshCw size={10} className={styles.spinIcon} />
-                  Updating
+                  {t('Updating')}
                 </div>
               )}
             </div>
@@ -274,7 +282,7 @@ export const HomeView: React.FC<{
       })}
 
       {hasNextPage && ((emptyPage && !seeking) || isError
-        ? <button disabled={isFetching} onClick={() => void fetchNextPage({ cancelRefetch: false })}>Load more</button>
+        ? <button disabled={isFetching} onClick={() => void fetchNextPage({ cancelRefetch: false })}>{t('Load more')}</button>
         : <div ref={sentinelRef} style={{ height: 1 }} />)}
 
       {contextMenu && <ContextMenu x={contextMenu.x} y={contextMenu.y} items={menuItems} onClose={() => setContextMenu(null)} />}

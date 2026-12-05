@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Virtuoso } from 'react-virtuoso';
 import { spotifyImportStreaming } from '../../api/yt';
 import { YandexTrackRow, YandexTrackItem } from './YandexTrackRow';
+import { useT } from '../../i18n';
 import styles from './SpotifyImportModal.module.css';
 
 type Stage = 'idle' | 'running' | 'done' | 'failed';
@@ -13,6 +14,7 @@ interface SpotifyImportModalProps {
 }
 
 export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({ isOpen, onClose }) => {
+    const t = useT();
     const [token, setToken] = useState('');
     const [stage, setStage] = useState<Stage>('idle');
     const [tracks, setTracks] = useState<YandexTrackItem[]>([]);
@@ -74,7 +76,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({ isOpen, 
             if (!pausedRef.current) setStage('done');
         } catch (e: unknown) {
             if (!pausedRef.current) {
-                const msg = e instanceof Error ? e.message : 'Import failed';
+                const msg = e instanceof Error ? e.message : t('Import failed');
                 const count = (e as any).processedCount ?? processedRef.current;
                 setError(msg);
                 setResumeIndex(count);
@@ -115,31 +117,37 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({ isOpen, 
 
     const progress = total > 0 ? Math.round((tracks.length / total) * 100) : 0;
 
+    const renderTagged = (key: string, tags: Record<string, React.ReactNode>) =>
+        t(key).split(/(\{\w+\})/g).map((part, i) => {
+            const m = /^\{(\w+)\}$/.exec(part);
+            return m && m[1] in tags ? <React.Fragment key={i}>{tags[m[1]]}</React.Fragment> : part;
+        });
+
     return createPortal(
         <div className={styles.overlay} onClick={handleClose}>
             <div className={styles.modal} onClick={e => e.stopPropagation()}>
-                <h3 className={styles.title}>Import from Spotify</h3>
+                <h3 className={styles.title}>{t('Import from Spotify')}</h3>
 
                 {stage === 'idle' && (
                     <div className={styles.subtitle}>
                         <p style={{ margin: '0 0 10px' }}>
-                            How to get your token:{' '}
+                            {t('How to get your token:')}{' '}
                             <button
                                 className={styles.guideLink}
                                 onClick={() => (window as any).bridge.openExternal('https://developer.spotify.com/console/get-current-user-saved-tracks/')}
                             >
-                                Open Spotify Console ↗
+                                {t('Open Spotify Console ↗')}
                             </button>
                         </p>
                         <ol className={styles.guide}>
-                            <li>On the page that opens, click <strong>Authorize</strong> and log in to your Spotify account.</li>
-                            <li>After authorizing, press <strong>Try it</strong> to execute the request.</li>
-                            <li>Open <strong>DevTools</strong> (F12 or right-click → Inspect) and go to the <strong>Network</strong> tab.</li>
-                            <li>Find any request to <code>api.spotify.com</code> in the list and click on it.</li>
-                            <li>Open the <strong>Headers</strong> section and find the <strong>Authorization</strong> header.</li>
-                            <li>Copy everything after <code>Bearer </code> — that is your token.</li>
+                            <li>{renderTagged('On the page that opens, click {authorize} and log in to your Spotify account.', { authorize: <strong>Authorize</strong> })}</li>
+                            <li>{renderTagged('After authorizing, press {tryIt} to execute the request.', { tryIt: <strong>Try it</strong> })}</li>
+                            <li>{renderTagged('Open {devtools} (F12 or right-click → Inspect) and go to the {network} tab.', { devtools: <strong>DevTools</strong>, network: <strong>Network</strong> })}</li>
+                            <li>{renderTagged('Find any request to {api} in the list and click on it.', { api: <code>api.spotify.com</code> })}</li>
+                            <li>{renderTagged('Open the {headers} section and find the {authorization} header.', { headers: <strong>Headers</strong>, authorization: <strong>Authorization</strong> })}</li>
+                            <li>{renderTagged('Copy everything after {bearer}: that is your token.', { bearer: <code>Bearer </code> })}</li>
                         </ol>
-                        <p style={{ margin: '10px 0 0' }}>Liked songs will be matched on YouTube Music at 90% similarity.</p>
+                        <p style={{ margin: '10px 0 0' }}>{t('Liked songs will be matched on YouTube Music at 90% similarity.')}</p>
                     </div>
                 )}
 
@@ -148,7 +156,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({ isOpen, 
                         <input
                             className={styles.input}
                             type="password"
-                            placeholder="Spotify access token"
+                            placeholder={t('Spotify access token')}
                             value={token}
                             onChange={e => setToken(e.target.value)}
                             onKeyDown={e => e.key === 'Enter' && stage === 'idle' && handleStart(0)}
@@ -158,7 +166,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({ isOpen, 
                             onClick={() => handleStart(0)}
                             disabled={!token.trim()}
                         >
-                            Import
+                            {t('Import')}
                         </button>
                     </div>
                 )}
@@ -173,14 +181,14 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({ isOpen, 
                         </div>
                         <div className={styles.progressLabel}>
                             {stage === 'done'
-                                ? 'Import complete'
+                                ? t('Import complete')
                                 : total > 0
                                     ? `${tracks.length} / ${total}`
-                                    : 'Connecting...'}
+                                    : t('Connecting...')}
                         </div>
                         <div className={styles.counters}>
-                            <span className={styles.matched}>✓ {matched} matched</span>
-                            <span className={styles.notFound}>✗ {notFound} not found</span>
+                            <span className={styles.matched}>✓ {t('{count} matched', { count: matched })}</span>
+                            <span className={styles.notFound}>✗ {t('{count} not found', { count: notFound })}</span>
                         </div>
                     </div>
                 )}
@@ -201,12 +209,12 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({ isOpen, 
                 <div className={styles.actions}>
                     {stage === 'running' && (
                         <button className={styles.btnSecondary} onClick={handlePause}>
-                            Pause
+                            {t('Pause')}
                         </button>
                     )}
                     {stage === 'failed' && resumeIndex > 0 && (
                         <button className={styles.btnPrimary} onClick={() => handleStart(resumeIndex)}>
-                            Resume from {resumeIndex}
+                            {t('Resume from {index}', { index: resumeIndex })}
                         </button>
                     )}
                     <button
@@ -214,7 +222,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({ isOpen, 
                         onClick={handleClose}
                         disabled={stage === 'running'}
                     >
-                        {stage === 'done' ? 'Close' : 'Cancel'}
+                        {stage === 'done' ? t('Close') : t('Cancel')}
                     </button>
                 </div>
             </div>

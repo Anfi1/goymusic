@@ -31,6 +31,7 @@ import './styles/theme.css';
 import './styles/base.css';
 import './styles/badges.css';
 import { useLibrary } from './hooks/useLibrary';
+import { t as translateGlobal, useT } from './i18n';
 
 // Separate component to isolate Main content
 const MainContentWrapper = memo(
@@ -148,6 +149,7 @@ const MemoizedTitleBar = memo(TitleBar);
 const deckCollapsedKey = 'goymusic-deck-sidebar-collapsed';
 
 function App() {
+  const t = useT();
   const queryClient = useQueryClient();
 
   const [theme, setTheme] = useState<'dark' | 'glass'>('dark');
@@ -205,6 +207,14 @@ function App() {
   }, [navigate]);
 
   useEffect(() => {
+    return (window as any).bridge?.onTrayAction?.((action: 'toggle-play' | 'prev' | 'next') => {
+      if (action === 'toggle-play') void player.togglePlay();
+      else if (action === 'prev') void player.prev();
+      else if (action === 'next') void player.next();
+    });
+  }, []);
+
+  useEffect(() => {
     return window.bridge.onDeepLink(async (url: string) => {
       const link = parseDeepLink(url);
       if (!link) return;
@@ -253,7 +263,7 @@ function App() {
         if (pendingHideTimer) { clearTimeout(pendingHideTimer); pendingHideTimer = null; }
         pendingEl = null;
         current = isVerifiedBadgeLg ? el : isVerifiedBadgeTr ? el : isVerifiedBadgeSm ? el : (badgeEl || verifiedEl);
-        tip.textContent = isVerifiedBadgeLg ? 'Verified' : isVerifiedBadgeTr ? 'Verified' : isVerifiedBadgeSm ? 'Verified' : (badgeEl ? 'Artist PRO' : 'Verified');
+        tip.textContent = isVerifiedBadgeLg ? translateGlobal('Verified') : isVerifiedBadgeTr ? translateGlobal('Verified') : isVerifiedBadgeSm ? translateGlobal('Verified') : (badgeEl ? translateGlobal('Artist PRO') : translateGlobal('Verified'));
         const tw = tip.offsetWidth || 200;
         const cx = e.clientX, cy = e.clientY;
         const x = Math.min(cx + 14, window.innerWidth - tw - 8);
@@ -403,7 +413,7 @@ function App() {
       // Фоновая сверка зеркала YT-лайков на старте и при Ctrl+R (быстрый early-exit по fingerprint, если изменений нет).
       if (authed) void likedManager.sync();
     } catch (e: any) {
-      setInitError(`Initialization failed: ${e.message || e}`);
+      setInitError(t('Initialization failed: {error}', { error: String(e?.message || e) }));
       setIsInitializing(false);
     }
   };
@@ -424,7 +434,7 @@ function App() {
         setAuthError(msg.message);
         setIsAuthenticating(false);
       } else if (msg.event === 'backend_dead') {
-        setInitError(`Backend process exited (code ${msg.code}).`);
+        setInitError(t('Backend process exited (code {code}).', { code: String(msg.code) }));
         setIsInitializing(true);
       }
     });
@@ -786,7 +796,7 @@ function App() {
                     }}
                   ></div>
                   <p style={{ marginTop: '1.5rem', opacity: 0.6 }}>
-                    Initializing backend...
+                    {t('Initializing backend...')}
                   </p>
                 </>
               ) : (
@@ -800,7 +810,7 @@ function App() {
                   }}
                 >
                   <p style={{ fontWeight: 700, marginBottom: '0.5rem' }}>
-                    Startup Error
+                    {t('Startup Error')}
                   </p>
                   <p
                     style={{
@@ -823,7 +833,7 @@ function App() {
                       cursor: 'pointer',
                     }}
                   >
-                    Retry
+                    {t('Retry')}
                   </button>
                 </div>
               )}
@@ -887,8 +897,8 @@ function App() {
               }}
             >
               {isAuthenticating
-                ? 'Opening login window...'
-                : 'Sign in with YouTube'}
+                ? t('Opening login window...')
+                : t('Sign in with YouTube')}
             </button>
           </div>
         ) : (

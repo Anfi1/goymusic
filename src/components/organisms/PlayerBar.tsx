@@ -17,6 +17,7 @@ import { TrackOverrideDialog } from './TrackOverrideDialog';
 import { TrackContextMenu, TrackContextMenuHandle } from './TrackContextMenu';
 import { YTMTrack } from '../../api/yt';
 import { isDeckLayout, subscribeDesktopLayout } from '../../utils/desktopLayout';
+import { useT } from '../../i18n';
 import styles from './PlayerBar.module.css';
 
 interface PlayerBarProps {
@@ -97,9 +98,10 @@ function useLikeControls() {
 }
 
 const DislikeButton = memo(() => {
+  const t = useT();
   const { trackId, likeStatus, loadingAction, rate, source } = useLikeControls();
   if (!trackId) return null;
-  // У SoundCloud нет дизлайка — кнопку оставляем, но блокируем.
+  // У SoundCloud нет дизлайка -- кнопку оставляем, но блокируем.
   const isSc = source === 'soundcloud';
   const isDisliked = likeStatus === 'DISLIKE';
   return (
@@ -110,7 +112,7 @@ const DislikeButton = memo(() => {
       active={isDisliked}
       isLoading={loadingAction === 'dislike'}
       disabled={isSc}
-      title={isSc ? 'SoundCloud не поддерживает дизлайк' : isDisliked ? 'Remove dislike' : 'Dislike'}
+      title={isSc ? t('SoundCloud does not support dislikes') : isDisliked ? t('Remove dislike') : t('Dislike')}
       className={styles.likeButton}
       onClick={(e: React.MouseEvent) => { if (!isSc) rate('DISLIKE', e); }}
       color={isDisliked ? 'var(--warning)' : undefined}
@@ -119,6 +121,7 @@ const DislikeButton = memo(() => {
 });
 
 const LikeButton = memo(() => {
+  const t = useT();
   const { trackId, likeStatus, loadingAction, rate } = useLikeControls();
   if (!trackId) return null;
   return (
@@ -128,7 +131,7 @@ const LikeButton = memo(() => {
       iconSize={18}
       active={likeStatus === 'LIKE'}
       isLoading={loadingAction === 'like'}
-      title={likeStatus === 'LIKE' ? 'Unlike' : 'Like'}
+      title={likeStatus === 'LIKE' ? t('Unlike') : t('Like')}
       className={styles.likeButton}
       onClick={(e: React.MouseEvent) => rate('LIKE', e)}
       color={likeStatus === 'LIKE' ? 'var(--danger)' : undefined}
@@ -138,6 +141,7 @@ const LikeButton = memo(() => {
 });
 
 const AutoplayButton = memo(() => {
+  const t = useT();
   const [active, setActive] = useState(player.autoplay);
   useEffect(() => {
     return player.subscribe((event) => {
@@ -150,7 +154,7 @@ const AutoplayButton = memo(() => {
       size={28}
       iconSize={15}
       active={active}
-      title="Autoplay"
+      title={t('Autoplay')}
       onClick={() => player.toggleAutoplay()}
     />
   );
@@ -161,6 +165,7 @@ type TrackInfoProps = Pick<PlayerBarProps, 'onSelectArtist' | 'onSelectAlbum' | 
 };
 
 const TrackInfo = memo(({ onSelectArtist, onSelectAlbum, onSelectPlaylist, onOpenOverride }: TrackInfoProps) => {
+  const t = useT();
   const menuRef = useRef<TrackContextMenuHandle>(null);
   const [track, setTrack] = useState(player.currentTrack);
   const [isLoading, setIsLoading] = useState(player.isStreamLoading);
@@ -217,7 +222,7 @@ const TrackInfo = memo(({ onSelectArtist, onSelectAlbum, onSelectPlaylist, onOpe
     <div
       className={`${styles.nowPlaying} ${(track?.albumId || player.queueSourceId) ? styles.clickable : ''} ${isLoading ? styles.loading : ''}`}
       role="group"
-      aria-label="Now playing"
+      aria-label={t('Now playing')}
       aria-haspopup={track?.id ? 'menu' : undefined}
       aria-keyshortcuts={track?.id ? 'Shift+F10' : undefined}
       tabIndex={track?.id ? 0 : undefined}
@@ -241,7 +246,7 @@ const TrackInfo = memo(({ onSelectArtist, onSelectAlbum, onSelectPlaylist, onOpe
         {isLoading && <div className={styles.spinner} />}
       </div>
       <div className={styles.trackInfo}>
-        <div className={styles.title} data-tooltip={track?.title ?? undefined} data-tooltip-overflow="">{track?.title || 'No track selected'}</div>
+        <div className={styles.title} data-tooltip={track?.title ?? undefined} data-tooltip-overflow="">{track?.title || t('No track selected')}</div>
         <div className={styles.artist} data-tooltip={track?.artists?.join(', ')} data-tooltip-overflow="">
           <TrackCredits videoId={track?.id} source={track?.source} artists={track?.artists} artistIds={track?.artistIds}
             linkClass={styles.link} onSelectArtist={onSelectArtist} />
@@ -267,6 +272,7 @@ const TrackInfo = memo(({ onSelectArtist, onSelectAlbum, onSelectPlaylist, onOpe
 });
 
 const TimeProgress = memo(({ deck = false }: { deck?: boolean }) => {
+  const t = useT();
   const currentRef = useRef<HTMLSpanElement>(null);
   const durationRef = useRef<HTMLSpanElement>(null);
   const clockRef = useRef<HTMLSpanElement>(null);
@@ -370,7 +376,7 @@ const TimeProgress = memo(({ deck = false }: { deck?: boolean }) => {
         <ProgressBar
           ref={progressBarRef}
           buffered={player.buffered}
-          label="Playback position"
+          label={t('Playback position')}
           onSeek={handleSeek}
           onPreviewChange={deck ? handlePreview : undefined}
           largeTarget
@@ -394,6 +400,7 @@ const subscribeVolume = (onChange: () => void) => player.subscribe(onChange);
 const getVolume = () => player.volume;
 
 const VolumeControl = memo(() => {
+  const t = useT();
   const volume = useSyncExternalStore(subscribeVolume, getVolume, getVolume);
   const [showInput, setShowInput] = useState(false);
   // Until the first edit, the field follows the same live value as the slider.
@@ -444,11 +451,11 @@ const VolumeControl = memo(() => {
          onWheel={(e) => player.setVolume(player.volume + (-Math.sign(e.deltaY) * 5))}
          onContextMenu={handleContextMenu}
     >
-      <IconButton icon={VolumeIcon} size={34} iconSize={20} title={volume === 0 ? 'Unmute' : 'Mute'} onClick={() => player.toggleMute()} />
+      <IconButton icon={VolumeIcon} size={34} iconSize={20} title={volume === 0 ? t('Unmute') : t('Mute')} onClick={() => player.toggleMute()} />
       <ProgressBar 
         ref={sliderRef}
         progress={volume} 
-        label="Volume"
+        label={t('Volume')}
         onSeek={handleVolumeSeek} 
         showThumb={true} 
         largeTarget
@@ -457,12 +464,12 @@ const VolumeControl = memo(() => {
 
       {showInput && (
         <div className={styles.volumeInputPopover}>
-          <div className={styles.volumeLabel}>Volume %</div>
+          <div className={styles.volumeLabel}>{t('Volume %')}</div>
           <input
             ref={inputRef}
             type="text"
             inputMode="numeric"
-            aria-label="Volume percent"
+            aria-label={t('Volume percent')}
             className={styles.volumeInput}
             value={draft ?? String(volume)}
             onChange={handleInputChange}
@@ -476,12 +483,13 @@ const VolumeControl = memo(() => {
 });
 
 const PanelButtons = memo(({ activeRightPanel, onToggleRightPanel }: { activeRightPanel: string, onToggleRightPanel?: (panel: 'queue' | 'lyrics') => void }) => {
+  const t = useT();
   return (
     <div style={{ display: 'flex', gap: '0.2rem' }}>
       <IconButton
         icon={Mic2}
         size={28}
-        title="Lyrics"
+        title={t('Lyrics')}
         iconSize={15}
         active={activeRightPanel === 'lyrics'}
         onClick={() => onToggleRightPanel?.('lyrics')}
@@ -489,7 +497,7 @@ const PanelButtons = memo(({ activeRightPanel, onToggleRightPanel }: { activeRig
       <IconButton
         icon={ListMusic}
         size={28}
-        title="Queue"
+        title={t('Queue')}
         iconSize={15}
         active={activeRightPanel === 'queue'}
         onClick={() => onToggleRightPanel?.('queue')}
@@ -500,6 +508,7 @@ const PanelButtons = memo(({ activeRightPanel, onToggleRightPanel }: { activeRig
 
 // 1. SURGICAL SUB-COMPONENTS for Controls - Optimized independent subscribers
 const ShuffleButton = memo(() => {
+  const t = useT();
   const [active, setActive] = useState(player.shuffle);
   useEffect(() => {
     return player.subscribe((ev) => { 
@@ -508,10 +517,11 @@ const ShuffleButton = memo(() => {
       }
     });
   }, [active]);
-  return <IconButton icon={Shuffle} size={32} iconSize={16} active={active} title="Shuffle" onClick={() => player.toggleShuffle()} />;
+  return <IconButton icon={Shuffle} size={32} iconSize={16} active={active} title={t('Shuffle')} onClick={() => player.toggleShuffle()} />;
 });
 
 const PlayPauseButton = memo(() => {
+  const t = useT();
   const [isPlaying, setIsPlaying] = useState(player.isPlaying);
   const [hasError, setHasError] = useState(player.hasStreamError);
   useEffect(() => {
@@ -523,11 +533,11 @@ const PlayPauseButton = memo(() => {
   }, [isPlaying, hasError]);
   return (
     <div style={{ position: 'relative', display: 'inline-flex', flexDirection: 'column', alignItems: 'center' }}>
-      <IconButton icon={isPlaying ? Pause : Play} size={44} iconSize={20} variant="solid" className={styles.playKey} title={isPlaying ? 'Pause' : 'Play'} onClick={() => player.togglePlay()} />
+      <IconButton icon={isPlaying ? Pause : Play} size={44} iconSize={20} variant="solid" className={styles.playKey} title={isPlaying ? t('Pause') : t('Play')} onClick={() => player.togglePlay()} />
       {hasError && (
         <span style={{ position: 'absolute', bottom: -12, display: 'flex', alignItems: 'center', gap: 2, fontSize: 9, color: 'var(--danger)', whiteSpace: 'nowrap', pointerEvents: 'none' }}>
           <AlertCircle size={8} />
-          ошибка воспроизведения
+          {t('Playback error')}
         </span>
       )}
     </div>
@@ -535,6 +545,7 @@ const PlayPauseButton = memo(() => {
 });
 
 const RepeatButton = memo(() => {
+  const t = useT();
   const [repeat, setRepeat] = useState(player.repeat);
   const [errorSkipCount, setErrorSkipCount] = useState(player.errorSkipCount);
   useEffect(() => {
@@ -545,9 +556,10 @@ const RepeatButton = memo(() => {
     });
   }, [repeat, errorSkipCount]);
   const RepeatIcon = repeat === 'one' ? Repeat1 : Repeat;
+  const repeatTitle = repeat === 'one' ? t('Repeat: one') : repeat === 'all' ? t('Repeat: all') : t('Repeat: off');
   return (
     <div style={{ position: 'relative', display: 'inline-flex' }}>
-      <IconButton icon={RepeatIcon} size={32} iconSize={16} active={repeat !== 'off'} title={`Repeat: ${repeat}`} onClick={() => player.toggleRepeat()} />
+      <IconButton icon={RepeatIcon} size={32} iconSize={16} active={repeat !== 'off'} title={repeatTitle} onClick={() => player.toggleRepeat()} />
       {errorSkipCount > 0 && (
         <span style={{ position: 'absolute', bottom: -8, right: -2, fontSize: 9, color: 'var(--danger)', lineHeight: 1, pointerEvents: 'none' }}>
           -{errorSkipCount}
@@ -558,6 +570,7 @@ const RepeatButton = memo(() => {
 });
 
 const OverrideButton = memo(({ onOpen }: { onOpen: (track: YTMTrack) => void }) => {
+  const t = useT();
   const [track, setTrack] = useState(player.currentTrack);
   const [hasOverride, setHasOverride] = useState(false);
 
@@ -593,7 +606,7 @@ const OverrideButton = memo(({ onOpen }: { onOpen: (track: YTMTrack) => void }) 
       size={32}
       iconSize={16}
       active={hasOverride}
-      title="Local track override"
+      title={t('Local track override')}
       color={hasOverride ? 'var(--accent)' : undefined}
       onClick={() => onOpen(track)}
     />
@@ -601,13 +614,14 @@ const OverrideButton = memo(({ onOpen }: { onOpen: (track: YTMTrack) => void }) 
 });
 
 const PlayerControls = memo(() => {
+  const t = useT();
   return (
     <div className={styles.buttons}>
       <DislikeButton />
       <ShuffleButton />
-      <IconButton icon={SkipBack} size={32} iconSize={20} title="Previous track" onClick={() => player.prev()} />
+      <IconButton icon={SkipBack} size={32} iconSize={20} title={t('Previous track')} onClick={() => player.prev()} />
       <PlayPauseButton />
-      <IconButton icon={SkipForward} size={32} iconSize={20} title="Next track" onClick={() => player.next()} />
+      <IconButton icon={SkipForward} size={32} iconSize={20} title={t('Next track')} onClick={() => player.next()} />
       <RepeatButton />
       <LikeButton />
     </div>
@@ -622,6 +636,7 @@ export const PlayerBar: React.FC<PlayerBarProps> = memo(({
   onSelectPlaylist,
   className
 }) => {
+  const t = useT();
   const [overrideTrack, setOverrideTrack] = useState<YTMTrack | null>(null);
   const deck = useSyncExternalStore(subscribeDesktopLayout, isDeckLayout, isDeckLayout);
 
@@ -635,7 +650,7 @@ export const PlayerBar: React.FC<PlayerBarProps> = memo(({
   ), [onSelectArtist, onSelectAlbum, onSelectPlaylist]);
 
   return (
-    <footer aria-label="Player" className={`${styles.container} ${className || ''}`}>
+    <footer aria-label={t('Player')} className={`${styles.container} ${className || ''}`}>
       {infoSection}
       <div className={styles.controls}>
         {!deck && <TimeProgress />}

@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { LyricsView, prefersReducedMotion, scrollContainerToTop } from './organisms/LyricsView';
 import { MyWaveView } from './organisms/MyWaveView';
 import { player } from '../api/player';
+import { setLang } from '../i18n';
 
 vi.mock('../api/player', () => ({
   player: {
@@ -110,6 +111,7 @@ afterEach(() => {
   (player as any).currentTrack = null;
   (player as any).isPlaying = false;
   (player as any).queueSourceId = null;
+  setLang('en');
   vi.unstubAllGlobals();
 });
 
@@ -148,14 +150,28 @@ describe('LyricsView scroll reset & expand controls', () => {
     const sideHtml = renderWithQuery(
       createElement(LyricsView, { isVisible: true, waveMode: false, onExpandToWave: () => {} })
     );
-    expect(sideHtml).toContain('Открыть большие тексты в Моей волне');
-    expect(sideHtml).not.toContain('aria-label="Свернуть"');
+    expect(sideHtml).toContain('Open large lyrics in My Wave');
+    expect(sideHtml).not.toContain('aria-label="Collapse"');
 
     const waveHtml = renderWithQuery(
       createElement(LyricsView, { isVisible: true, waveMode: true, onCollapseFromWave: () => {} })
     );
-    expect(waveHtml).toContain('aria-label="Свернуть"');
-    expect(waveHtml).not.toContain('Открыть большие тексты в Моей волне');
+    expect(waveHtml).toContain('aria-label="Collapse"');
+    expect(waveHtml).not.toContain('Open large lyrics in My Wave');
+
+    setLang('ru');
+
+    const sideRuHtml = renderWithQuery(
+      createElement(LyricsView, { isVisible: true, waveMode: false, onExpandToWave: () => {} })
+    );
+    expect(sideRuHtml).toContain('Открыть крупный текст в Моей волне');
+    expect(sideRuHtml).not.toContain('aria-label="Свернуть"');
+
+    const waveRuHtml = renderWithQuery(
+      createElement(LyricsView, { isVisible: true, waveMode: true, onCollapseFromWave: () => {} })
+    );
+    expect(waveRuHtml).toContain('aria-label="Свернуть"');
+    expect(waveRuHtml).not.toContain('Открыть крупный текст в Моей волне');
   });
 });
 
@@ -174,12 +190,24 @@ describe('MyWaveView current-queue big lyrics mode', () => {
     );
 
     expect(html).toContain('Night Drive');
-    expect(html).toContain('Сейчас играет');
+    expect(html).toContain('Now Playing');
     expect(html).toContain('lyricsPanelVisible');
     expect(html).toContain('lyricsFocusMode');
     expect(html).toContain('stageLyricsFocus');
-    expect(html).toContain('aria-label="Свернуть"');
-    expect(html).not.toContain('Выбери станцию слева');
+    expect(html).toContain('aria-label="Collapse"');
+    expect(html).not.toContain('Pick a station on the left');
+
+    setLang('ru');
+    const ruHtml = renderWithQuery(
+      createElement(MyWaveView, {
+        initialShowLyrics: true,
+        launchNonce: 1,
+        onCollapseLyrics: () => {},
+      })
+    );
+    expect(ruHtml).toContain('Сейчас играет');
+    expect(ruHtml).toContain('aria-label="Свернуть"');
+    expect(ruHtml).not.toContain('Выбери станцию слева');
   });
 
   it('при обычном переходе в Мою волну с играющим треком тоже переносит текущий трек и очередь (без автооткрытия текстов)', () => {
@@ -190,9 +218,14 @@ describe('MyWaveView current-queue big lyrics mode', () => {
     const html = renderWithQuery(createElement(MyWaveView, {}));
 
     expect(html).toContain('Night Drive');
-    expect(html).toContain('Сейчас играет');
+    expect(html).toContain('Now Playing');
     expect(html).not.toContain('lyricsPanelVisible');
-    expect(html).not.toContain('Выбери станцию слева');
+    expect(html).not.toContain('Pick a station on the left');
+
+    setLang('ru');
+    const ruHtml = renderWithQuery(createElement(MyWaveView, {}));
+    expect(ruHtml).toContain('Сейчас играет');
+    expect(ruHtml).not.toContain('Выбери станцию слева');
   });
 
   it('когда ничего не играет, показывает стартовый экран выбора станции', () => {
@@ -202,8 +235,13 @@ describe('MyWaveView current-queue big lyrics mode', () => {
 
     const html = renderWithQuery(createElement(MyWaveView, {}));
 
-    expect(html).toContain('Выбери станцию слева');
-    expect(html).not.toContain('Сейчас играет');
+    expect(html).toContain('Pick a station on the left');
+    expect(html).not.toContain('Now Playing');
+
+    setLang('ru');
+    const ruHtml = renderWithQuery(createElement(MyWaveView, {}));
+    expect(ruHtml).toContain('Выбери станцию слева');
+    expect(ruHtml).not.toContain('Сейчас играет');
   });
 
   it('MyWaveView.module.css масштабирует кнопки и ширину текстов через container queries, чтобы кнопки не вылезали в узком окне', () => {

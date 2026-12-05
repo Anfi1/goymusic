@@ -10,6 +10,7 @@ import { searchYandex, isYandexEnabled, getYandexRecommendations, getYandexWaveT
 import { DEFAULT_Q, type Band } from '../utils/equalizer';
 import { EQ_SELECTION_KEY, FLAT_PRESET, SAVED_EQ_KEY, readEqualizerState, savedPreset, type EqualizerPreset, type EqualizerState } from '../utils/equalizerPresets';
 import { attachAudioSource, detachAudioSource, getLogicalAudioSrc, hasAudioSource } from '../utils/hlsAudio';
+import { t } from '../i18n';
 
 // id станции rotor: "<тип>:<тег>" (user:onyourwave, genre:rap, activity:wake-up).
 // Явный список типов, чтобы не спутать с route-id альбома Яндекса ("yandex:123").
@@ -418,6 +419,7 @@ class PlayerStore {
             // Стартовые рекомендации запускаем после восстановления очереди,
             // чтобы дедупликация видела загруженные треки.
             if (this.currentTrack) this.fetchRecommendations(this.currentTrack.id);
+            this.syncTrayPlaybackState();
         } catch (e) {
             console.error('Failed to load player state:', e);
         }
@@ -482,11 +484,35 @@ class PlayerStore {
     private notify(event: PlayerEventType = 'state') {
         if (event === 'state') {
             this.updateRPC();
+            this.syncTrayPlaybackState();
             this.listeners.forEach(cb => cb(event));
         } else if (event === 'tick') {
             this.tickListeners.forEach(cb => cb(event));
         } else if (event === 'buffer') {
             this.bufferListeners.forEach(cb => cb(event));
+        }
+    }
+
+    private lastTrayStateKey: string = "";
+    private syncTrayPlaybackState() {
+        const track = this.currentTrack;
+        const artist = track?.artists
+            ?.map((a: unknown) => (typeof a === 'string' ? a : (a as { name?: string })?.name))
+            .filter(Boolean)
+            .join(', ') || undefined;
+        const title = track?.title || undefined;
+        const hasTrack = Boolean(track);
+        const stateKey = `${hasTrack}|${this.isPlaying}|${track?.id ?? ''}|${title ?? ''}|${artist ?? ''}`;
+        if (stateKey === this.lastTrayStateKey) return;
+        this.lastTrayStateKey = stateKey;
+
+        if (typeof window !== 'undefined') {
+            (window as any)?.bridge?.setTrayPlaybackState?.({
+                isPlaying: this.isPlaying,
+                hasTrack,
+                title,
+                artist,
+            });
         }
     }
 
@@ -506,7 +532,7 @@ class PlayerStore {
 
         window.bridge.setRPC({
             title: this.currentTrack.title,
-            artist: this.currentTrack.artists?.join(', ') || 'Unknown Artist',
+            artist: this.currentTrack.artists?.join(', ') || t('Unknown Artist'),
             isPlaying: this.isPlaying,
             thumbUrl: this.currentTrack.thumbUrl,
             duration: this.duration,
@@ -1509,8 +1535,8 @@ class PlayerStore {
             window.dispatchEvent(new CustomEvent('app-toast', {
                 detail: {
                     message: willSkip
-                        ? `Трек "${failedTitle}" недоступен, переключаю на следующий`
-                        : `Не удалось воспроизвести "${failedTitle}"`,
+                        ? t('Track "{title}" is unavailable, skipping to next', { title: failedTitle })
+                        : t('Could not play "{title}"', { title: failedTitle }),
                     type: 'error',
                 },
             }));

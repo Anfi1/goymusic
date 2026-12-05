@@ -8,6 +8,7 @@ import {
   isScTokenExpiringSoon,
   SC_PROACTIVE_REFRESH_LEEWAY_SEC,
 } from '../utils/scJwt';
+import { t } from '../i18n';
 
 export interface ScSearchEntry {
   url: string;
@@ -30,7 +31,7 @@ export function formatScDuration(seconds: number | null | undefined): string {
 export function scEntryToTrack(entry: ScSearchEntry): YTMTrack {
   return {
     id: entry.url,
-    title: entry.title || 'Unknown',
+    title: entry.title || t('Unknown'),
     artists: entry.artist ? [entry.artist] : [],
     // uploaderUrl делает имя SC-артиста кликабельным (ведёт на страницу SC-артиста)
     artistIds: entry.uploaderUrl ? [entry.uploaderUrl] : undefined,
@@ -938,7 +939,7 @@ export async function scSetLiked(scId: string | undefined, scUrl: string | undef
     tokenInfo.refreshStatus === 'unauthorized' &&
     isScTokenExpiringSoon(token, 0)
   ) {
-    emitScToast('Сессия SoundCloud истекла. Войдите заново в Настройках', 'error');
+    emitScToast(t('SoundCloud session expired. Sign in again in Settings'), 'error');
     return false;
   }
 
@@ -971,7 +972,7 @@ export async function scSetLiked(scId: string | undefined, scUrl: string | undef
       return actualLiked === liked;
     }
     emitScToast(
-      res?.message ? `Не удалось поставить лайк SoundCloud: ${res.message}` : 'Не удалось поставить лайк SoundCloud',
+      res?.message ? t('Failed to like on SoundCloud: {message}', { message: res.message }) : t('Failed to like on SoundCloud'),
       'error',
     );
     return false;
@@ -980,7 +981,7 @@ export async function scSetLiked(scId: string | undefined, scUrl: string | undef
   const uid = await ensureScUid();
   if (scAuthGeneration !== startGen || !isScAuthed()) return false;
   if (!uid) {
-    emitScToast('Не удалось определить аккаунт SoundCloud. Войдите заново в Настройках', 'error');
+    emitScToast(t('Could not identify SoundCloud account. Sign in again in Settings'), 'error');
     return false;
   }
   token = getScToken() || token;
@@ -988,7 +989,7 @@ export async function scSetLiked(scId: string | undefined, scUrl: string | undef
   let { cid, appVersion } = await ensureScClientId(false);
   if (scAuthGeneration !== startGen || !isScAuthed()) return false;
   if (!cid) {
-    emitScToast('Не удалось получить client_id SoundCloud', 'error');
+    emitScToast(t('Could not get SoundCloud client_id'), 'error');
     return false;
   }
 
@@ -1014,7 +1015,7 @@ export async function scSetLiked(scId: string | undefined, scUrl: string | undef
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : '';
     emitScToast(
-      message ? `Не удалось обновить лайк SoundCloud: ${message}` : 'Не удалось обновить лайк SoundCloud',
+      message ? t('Failed to update SoundCloud like: {message}', { message }) : t('Failed to update SoundCloud like'),
       'error',
     );
     return false;
@@ -1035,7 +1036,7 @@ export async function scSetLiked(scId: string | undefined, scUrl: string | undef
       } catch (e: unknown) {
         const message = e instanceof Error ? e.message : '';
         emitScToast(
-          message ? `Не удалось обновить лайк SoundCloud: ${message}` : 'Не удалось обновить лайк SoundCloud',
+          message ? t('Failed to update SoundCloud like: {message}', { message }) : t('Failed to update SoundCloud like'),
           'error',
         );
         return false;
@@ -1054,17 +1055,17 @@ export async function scSetLiked(scId: string | undefined, scUrl: string | undef
   }
 
   if (res?.status === 'unauthorized') {
-    emitScToast('Сессия SoundCloud истекла. Войдите заново в Настройках', 'error');
+    emitScToast(t('SoundCloud session expired. Sign in again in Settings'), 'error');
     return false;
   }
 
   if (res?.status === 'cancelled') {
-    emitScToast('Проверка SoundCloud отменена', 'info');
+    emitScToast(t('SoundCloud check cancelled'), 'info');
     return false;
   }
 
   emitScToast(
-    res?.message ? `Не удалось обновить лайк SoundCloud: ${res.message}` : 'Не удалось обновить лайк SoundCloud',
+    res?.message ? t('Failed to update SoundCloud like: {message}', { message: res.message }) : t('Failed to update SoundCloud like'),
     'error',
   );
   return false;
@@ -1083,7 +1084,7 @@ export async function scEnsureProfile(): Promise<boolean> {
     }
     if (res?.message) {
       window.dispatchEvent(new CustomEvent('app-toast', {
-        detail: { message: `Не удалось настроить браузер SoundCloud: ${res.message}`, type: 'error' },
+        detail: { message: t('Failed to set up SoundCloud browser: {message}', { message: res.message }), type: 'error' },
       }));
     }
   } catch (e) {
@@ -1142,15 +1143,15 @@ export async function getSoundCloudArtist(url: string): Promise<ScArtistDetail |
       const popular = (res.popular || []).map((e: ScSearchEntry) => scEntryToTrack(e));
       popular.forEach((t: YTMTrack) => { if (t.scUrl) registerSoundCloudTrack(t.id, t.scUrl); });
       const albums = (res.albums || []).map((a: any) => ({
-        id: a.url, title: a.title || 'Unknown', thumbUrl: a.thumbUrl || '',
+        id: a.url, title: a.title || t('Unknown'), thumbUrl: a.thumbUrl || '',
         artists: [a.artist || ''], source: 'soundcloud' as const,
         year: a.year || undefined,
       }));
       const playlists = (res.playlists || []).map((p: any) => ({
-        url: p.url, title: p.title || 'Unknown', thumbUrl: p.thumbUrl || '', trackCount: p.trackCount || 0,
+        url: p.url, title: p.title || t('Unknown'), thumbUrl: p.thumbUrl || '', trackCount: p.trackCount || 0,
       }));
       const related = (res.related || []).map((r: any) => ({
-        id: r.id, name: r.name || 'Unknown', thumbUrl: r.thumbUrl || '', subscribers: r.subscribers || 0,
+        id: r.id, name: r.name || t('Unknown'), thumbUrl: r.thumbUrl || '', subscribers: r.subscribers || 0,
       }));
       return {
         name: res.name || '',
@@ -1184,10 +1185,10 @@ export async function searchSoundCloudExtra(query: string): Promise<{ artists: S
     const res = await (window as any).bridge.pyCall('search_soundcloud_extra', { query: query.trim() });
     if (res?.status === 'ok') {
       const artists: ScArtistResult[] = (res.artists || []).map((a: any) => ({
-        id: a.url, name: a.name || 'Unknown', thumbUrl: a.thumbUrl || '', source: 'soundcloud', artistPro: a.artistPro, verified: a.verified,
+        id: a.url, name: a.name || t('Unknown'), thumbUrl: a.thumbUrl || '', source: 'soundcloud', artistPro: a.artistPro, verified: a.verified,
       }));
       const albums: ScAlbumResult[] = (res.albums || []).map((a: any) => ({
-        id: a.url, title: a.title || 'Unknown', thumbUrl: a.thumbUrl || '',
+        id: a.url, title: a.title || t('Unknown'), thumbUrl: a.thumbUrl || '',
         artists: a.artist ? [a.artist] : [], artistIds: a.uploaderUrl ? [a.uploaderUrl] : undefined,
         source: 'soundcloud', year: a.year || undefined,
       }));

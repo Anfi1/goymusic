@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Play, Pause, X, Volume2 } from 'lucide-react';
 import { player } from '../../api/player';
 import { attachAudioSource, detachAudioSource } from '../../utils/hlsAudio';
+import { useT, type Vars } from '../../i18n';
 import styles from './MiniPreviewPlayer.module.css';
 
 interface Props {
@@ -11,11 +12,12 @@ interface Props {
 }
 
 export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, isHls, onClose }) => {
+  const t = useT();
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorSpec, setErrorSpec] = useState<{ key: string; vars?: Vars } | null>(null);
   const [volume, setVolume] = useState(player.volume);
 
   useEffect(() => {
@@ -37,7 +39,7 @@ export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, isHls, onClose }
     audio.crossOrigin = 'anonymous';
     audio.volume = player.volume / 100;
     audioRef.current = audio;
-    setErrorMsg(null);
+    setErrorSpec(null);
     setCurrentTime(0);
     setDuration(0);
     setIsPlaying(false);
@@ -53,13 +55,13 @@ export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, isHls, onClose }
       if (!audio.src || audio.src === window.location.href) return;
 
       const err = audio.error;
-      let msg = 'Неизвестная ошибка';
+      let key = 'Unknown error';
       if (err) {
         switch (err.code) {
-          case 1: msg = 'Загрузка прервана'; break;
-          case 2: msg = 'Ошибка сети (CORS?)'; break;
-          case 3: msg = 'Ошибка декодирования'; break;
-          case 4: msg = 'Доступ запрещен или формат не поддерживается'; break;
+          case 1: key = 'Loading aborted'; break;
+          case 2: key = 'Network error (CORS?)'; break;
+          case 3: key = 'Decoding error'; break;
+          case 4: key = 'Access denied or format not supported'; break;
         }
       }
       console.error('[MiniPlayer] Audio Error:', {
@@ -67,7 +69,7 @@ export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, isHls, onClose }
         message: err?.message,
         url: streamUrl
       });
-      setErrorMsg(msg);
+      setErrorSpec({ key });
     };
 
     audio.addEventListener('loadedmetadata', handleLoadedMetadata);
@@ -81,7 +83,7 @@ export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, isHls, onClose }
     attachAudioSource(audio, streamUrl, {
       isHls,
       load: true,
-      onFatalError: () => setErrorMsg('Ошибка загрузки HLS-потока'),
+      onFatalError: () => setErrorSpec({ key: 'Failed to load HLS stream' }),
     });
 
     if (player.isPlaying) player.togglePlay();
@@ -105,7 +107,7 @@ export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, isHls, onClose }
     } else {
       audio.play().catch((e) => {
         console.error('[MiniPlayer] Playback failed:', e);
-        setErrorMsg(`Ошибка воспроизведения: ${e.message}`);
+        setErrorSpec({ key: 'Playback error: {message}', vars: { message: e.message } });
       });
     }
   };
@@ -130,9 +132,11 @@ export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, isHls, onClose }
     return `${m}:${sec.toString().padStart(2, '0')}`;
   };
 
+  const errorMsg = errorSpec ? t(errorSpec.key, errorSpec.vars) : null;
+
   return (
     <div className={styles.container}>
-      <button className={styles.playBtn} onClick={togglePlay} disabled={!!errorMsg}>
+      <button className={styles.playBtn} onClick={togglePlay} disabled={!!errorMsg} aria-label={isPlaying ? t('Pause') : t('Play')}>
         {isPlaying ? <Pause size={16} /> : <Play size={16} />}
       </button>
       <div className={styles.timeline}>
@@ -166,7 +170,7 @@ export const MiniPreviewPlayer: React.FC<Props> = ({ streamUrl, isHls, onClose }
         />
       </div>
       {onClose && (
-        <button className={styles.closeBtn} onClick={onClose}>
+        <button className={styles.closeBtn} onClick={onClose} aria-label={t('Close')}>
           <X size={14} />
         </button>
       )}

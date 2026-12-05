@@ -7,6 +7,7 @@ import { DEFAULT_Q } from '../../utils/equalizer';
 import { EqualizerCanvas } from './EqualizerCanvas';
 
 import { EqualizerPresets } from './EqualizerPresets';
+import { useT } from '../../i18n';
 
 const FILTER_TYPES: BiquadFilterType[] = ['lowshelf', 'peaking', 'highshelf'];
 
@@ -14,6 +15,7 @@ const FILTER_TYPES: BiquadFilterType[] = ['lowshelf', 'peaking', 'highshelf'];
 // ── EqualizerPanel ───────────────────────────────────────────────────
 
 const EqualizerPanel: React.FC = () => {
+    const t = useT();
     const {
         state, bands, selectedBand, handleBandSelect, handleBandDrag, handleBandAdd, handleBandDelete,
         handleCurveAdjust, applyPreset, updateType, handleAddBand, handleReset,
@@ -46,8 +48,8 @@ const EqualizerPanel: React.FC = () => {
                 {selectedBand !== null && selectedBand < bands.length ? (
                     <div className={styles.bandEditor}>
                         <div className={styles.info}>
-                            <span>Band {selectedBand + 1}</span>
-                            <span>{bands[selectedBand].gain.toFixed(1)}dB</span>
+                            <span>{t('Band {n}', { n: selectedBand + 1 })}</span>
+                            <span>{t('{gain} dB', { gain: bands[selectedBand].gain.toFixed(1) })}</span>
                         </div>
                         <div className={styles.qControl}>
                             <span>Q</span>
@@ -62,27 +64,27 @@ const EqualizerPanel: React.FC = () => {
                             <span>{(bands[selectedBand].Q ?? DEFAULT_Q).toFixed(2)}</span>
                         </div>
                         <div className={styles.typeGrid}>
-                            {FILTER_TYPES.map(t => (
+                            {FILTER_TYPES.map(filterType => (
                                 <button
-                                    key={t}
-                                    className={`${styles.typeBtn} ${bands[selectedBand].type === t ? styles.typeActive : ''}`}
-                                    onClick={() => updateType(t)}
+                                    key={filterType}
+                                    className={`${styles.typeBtn} ${bands[selectedBand].type === filterType ? styles.typeActive : ''}`}
+                                    onClick={() => updateType(filterType)}
                                 >
-                                    {t}
+                                    {t(filterType)}
                                 </button>
                             ))}
                         </div>
                     </div>
                 ) : (
-                    <p className={styles.hint}>Drag to move. Double-click to add a band. Scroll to adjust Q. Spectrum shown on background.</p>
+                    <p className={styles.hint}>{t('Drag to move. Double-click to add a band. Scroll to adjust Q. Spectrum shown on background.')}</p>
                 )}
 
                 <div className={styles.bottomBar}>
                     <button className={styles.addBandBtn} onClick={handleAddBand}>
-                        <Plus size={14} /> Add band
+                        <Plus size={14} /> {t('Add band')}
                     </button>
                     <button className={styles.resetBtn} onClick={handleReset}>
-                        <RotateCcw size={14} /> Reset
+                        <RotateCcw size={14} /> {t('Reset')}
                     </button>
                 </div>
             </div>
@@ -93,6 +95,7 @@ const EqualizerPanel: React.FC = () => {
 // ── EqualizerMenu wrapper ─────────────────────────────────────────────
 
 export const EqualizerMenu: React.FC = React.memo(() => {
+    const t = useT();
     const [isOpen, setIsOpen] = useState(false);
     const containerRef = useRef<HTMLDivElement>(null);
 
@@ -112,7 +115,7 @@ export const EqualizerMenu: React.FC = React.memo(() => {
                 iconSize={14}
                 onClick={() => setIsOpen(open => !open)}
                 className={isOpen ? styles.active : ''}
-                title="Equalizer"
+                title={t('Equalizer')}
             />
             {isOpen && <EqualizerPanel />}
         </div>

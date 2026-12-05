@@ -1,5 +1,6 @@
 import React from 'react';
 import { LucideIcon, Loader2 } from 'lucide-react';
+import { useT } from '../../i18n';
 import styles from './IconButton.module.css';
 
 export interface IconButtonProps {
@@ -31,6 +32,7 @@ export const IconButton: React.FC<IconButtonProps> = React.memo(({
   color,
   fill
 }) => {
+  const t = useT();
   return (
     <button
       className={`${styles.button} ${styles[variant]} ${active ? styles.active : ''} ${isLoading ? styles.loading : ''} ${className}`}
@@ -38,7 +40,7 @@ export const IconButton: React.FC<IconButtonProps> = React.memo(({
       style={{ width: size, height: size }}
       disabled={disabled || isLoading}
       aria-label={title}
-      data-tooltip={isLoading ? 'Loading...' : title}
+      data-tooltip={isLoading ? t('Loading...') : title}
     >
       <div className={styles.content}>
         <div className={styles.iconWrapper}>

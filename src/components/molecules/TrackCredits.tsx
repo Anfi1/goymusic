@@ -2,6 +2,7 @@ import { Fragment } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { canLookUpVideo, creditForVideo, loadVideoCard } from '../../api/trackCredits';
 import { useToast } from '../atoms/Toast';
+import { useT } from '../../i18n';
 
 interface Props {
   videoId?: string;
@@ -13,6 +14,7 @@ interface Props {
 }
 
 export function TrackCredits({ videoId, source, artists, artistIds, linkClass, onSelectArtist }: Props) {
+  const t = useT();
   const client = useQueryClient();
   const { showToast } = useToast();
   return artists?.map((name, index) => {
@@ -29,7 +31,7 @@ export function TrackCredits({ videoId, source, artists, artistIds, linkClass, o
           const id = creditForVideo(videoId, name, await loadVideoCard(client, videoId));
           if (!element.isConnected || element.textContent !== name) return;
           if (id) onSelectArtist(id);
-          else showToast('Artist profile unavailable', 'info');
+          else showToast(t('Artist profile unavailable'), 'info');
         }}>{name}</span> : name}
       {index < artists.length - 1 && ', '}
     </Fragment>;

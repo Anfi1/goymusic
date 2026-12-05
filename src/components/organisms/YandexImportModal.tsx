@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Virtuoso } from 'react-virtuoso';
 import { yandexImportStreaming } from '../../api/yt';
 import { YandexTrackRow, YandexTrackItem } from './YandexTrackRow';
+import { useT } from '../../i18n';
 import styles from './YandexImportModal.module.css';
 
 type Stage = 'idle' | 'running' | 'done' | 'failed';
@@ -13,6 +14,7 @@ interface YandexImportModalProps {
 }
 
 export const YandexImportModal: React.FC<YandexImportModalProps> = ({ isOpen, onClose }) => {
+    const t = useT();
     const [token, setToken] = useState('');
     const [stage, setStage] = useState<Stage>('idle');
     const [tracks, setTracks] = useState<YandexTrackItem[]>([]);
@@ -74,7 +76,7 @@ export const YandexImportModal: React.FC<YandexImportModalProps> = ({ isOpen, on
             if (!pausedRef.current) setStage('done');
         } catch (e: unknown) {
             if (!pausedRef.current) {
-                const msg = e instanceof Error ? e.message : 'Import failed';
+                const msg = e instanceof Error ? e.message : t('Import failed');
                 const count = (e as any).processedCount ?? processedRef.current;
                 setError(msg);
                 setResumeIndex(count);
@@ -119,11 +121,11 @@ export const YandexImportModal: React.FC<YandexImportModalProps> = ({ isOpen, on
     return createPortal(
         <div className={styles.overlay} onClick={handleClose}>
             <div className={styles.modal} onClick={e => e.stopPropagation()}>
-                <h3 className={styles.title}>Import from Yandex Music</h3>
+                <h3 className={styles.title}>{t('Import from Yandex Music')}</h3>
 
                 {stage === 'idle' && (
                     <p className={styles.subtitle}>
-                        Paste your Yandex Music token. Liked tracks will be searched on YouTube Music and liked if artist + title match at 90%.
+                        {t('Paste your Yandex Music token. Liked tracks will be searched on YouTube Music and liked if artist + title match at 90%.')}
                     </p>
                 )}
 
@@ -132,7 +134,7 @@ export const YandexImportModal: React.FC<YandexImportModalProps> = ({ isOpen, on
                         <input
                             className={styles.input}
                             type="password"
-                            placeholder="Yandex Music token"
+                            placeholder={t('Yandex Music token')}
                             value={token}
                             onChange={e => setToken(e.target.value)}
                             onKeyDown={e => e.key === 'Enter' && stage === 'idle' && handleStart(0)}
@@ -142,7 +144,7 @@ export const YandexImportModal: React.FC<YandexImportModalProps> = ({ isOpen, on
                             onClick={() => handleStart(0)}
                             disabled={!token.trim()}
                         >
-                            Import
+                            {t('Import')}
                         </button>
                     </div>
                 )}
@@ -157,14 +159,14 @@ export const YandexImportModal: React.FC<YandexImportModalProps> = ({ isOpen, on
                         </div>
                         <div className={styles.progressLabel}>
                             {stage === 'done'
-                                ? 'Import complete'
+                                ? t('Import complete')
                                 : total > 0
                                     ? `${tracks.length} / ${total}`
-                                    : 'Connecting...'}
+                                    : t('Connecting...')}
                         </div>
                         <div className={styles.counters}>
-                            <span className={styles.matched}>✓ {matched} matched</span>
-                            <span className={styles.notFound}>✗ {notFound} not found</span>
+                            <span className={styles.matched}>✓ {t('{count} matched', { count: matched })}</span>
+                            <span className={styles.notFound}>✗ {t('{count} not found', { count: notFound })}</span>
                         </div>
                     </div>
                 )}
@@ -185,12 +187,12 @@ export const YandexImportModal: React.FC<YandexImportModalProps> = ({ isOpen, on
                 <div className={styles.actions}>
                     {stage === 'running' && (
                         <button className={styles.btnSecondary} onClick={handlePause}>
-                            Pause
+                            {t('Pause')}
                         </button>
                     )}
                     {stage === 'failed' && resumeIndex > 0 && (
                         <button className={styles.btnPrimary} onClick={() => handleStart(resumeIndex)}>
-                            Resume from {resumeIndex}
+                            {t('Resume from {index}', { index: resumeIndex })}
                         </button>
                     )}
                     <button
@@ -198,7 +200,7 @@ export const YandexImportModal: React.FC<YandexImportModalProps> = ({ isOpen, on
                         onClick={handleClose}
                         disabled={stage === 'running'}
                     >
-                        {stage === 'done' ? 'Close' : 'Cancel'}
+                        {stage === 'done' ? t('Close') : t('Cancel')}
                     </button>
                 </div>
             </div>

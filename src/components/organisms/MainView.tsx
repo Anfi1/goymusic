@@ -38,6 +38,7 @@ import { IconButton } from '../atoms/IconButton';
 import { InputDialog } from '../molecules/InputDialog';
 import { ConfirmDialog } from '../molecules/ConfirmDialog';
 import { isDeckLayout, subscribeDesktopLayout } from '../../utils/desktopLayout';
+import { useT, type TranslateFn } from '../../i18n';
 import styles from './MainView.module.css';
 import trackStyles from '../molecules/TrackRow.module.css';
 import { TrackContextMenu, TrackContextMenuHandle } from './TrackContextMenu';
@@ -112,16 +113,41 @@ const VirtuosoTable = React.forwardRef<HTMLTableElement, any>(({ context, ...pro
   </table>
 ));
 
-const VirtuosoTableHead = memo(() => (
-  <thead>
-    <tr className={styles.tableHeader}>
-      <th style={{ textAlign: 'left' }}>#</th>
-      <th style={{ textAlign: 'left' }}>Title</th>
-      <th style={{ textAlign: 'left' }}>Album</th>
-      <th style={{ textAlign: 'right' }}>Time</th>
-    </tr>
-  </thead>
-));
+const METADATA_TYPE_KEYS: Record<string, string> = {
+  playlist: 'PLAYLIST',
+  'auto playlist': 'AUTO PLAYLIST',
+  'local files': 'LOCAL FILES',
+  album: 'ALBUM',
+  single: 'SINGLE',
+  ep: 'EP',
+  compilation: 'COMPILATION',
+};
+
+function translateMetadataType(rawType: string | undefined, t: TranslateFn): string | undefined {
+  if (!rawType) return rawType;
+  const normalized = rawType.trim().toLowerCase();
+  const key = METADATA_TYPE_KEYS[normalized];
+  if (key) {
+    // Keep original casing in English while translating known collection types in Russian.
+    const translated = t(key);
+    return translated === key ? rawType : translated;
+  }
+  return t(rawType);
+}
+
+const VirtuosoTableHead = memo(() => {
+  const t = useT();
+  return (
+    <thead>
+      <tr className={styles.tableHeader}>
+        <th style={{ textAlign: 'left' }}>#</th>
+        <th style={{ textAlign: 'left' }}>{t('Title')}</th>
+        <th style={{ textAlign: 'left' }}>{t('Album')}</th>
+        <th style={{ textAlign: 'right' }}>{t('Time')}</th>
+      </tr>
+    </thead>
+  );
+});
 
 const VirtuosoTableRow = memo(React.forwardRef<HTMLTableRowElement, any>((props, ref) => {
   const { item: track, context, ...rest } = props;
@@ -193,20 +219,23 @@ const VirtuosoTableRow = memo(React.forwardRef<HTMLTableRowElement, any>((props,
   );
 }));
 
-const VirtuosoFooter = memo(({ context }: any) => (
-  <tfoot>
-    {context.isFetchingNextPage && (
-      <tr>
-        <td colSpan={4}>
-          <div className={styles.loadMoreIndicator} style={{ padding: '2rem', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '12px' }}>
-            <Loader2 className="animate-spin" size={20} />
-            <span style={{ fontSize: '13px', fontWeight: 600 }}>Loading more tracks…</span>
-          </div>
-        </td>
-      </tr>
-    )}
-  </tfoot>
-));
+const VirtuosoFooter = memo(({ context }: any) => {
+  const t = useT();
+  return (
+    <tfoot>
+      {context.isFetchingNextPage && (
+        <tr>
+          <td colSpan={4}>
+            <div className={styles.loadMoreIndicator} style={{ padding: '2rem', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '12px' }}>
+              <Loader2 className="animate-spin" size={20} />
+              <span style={{ fontSize: '13px', fontWeight: 600 }}>{t('Loading more tracks…')}</span>
+            </div>
+          </td>
+        </tr>
+      )}
+    </tfoot>
+  );
+});
 
 // Длинное название уменьшаем, пока не влезет в отведённые строки (line-clamp).
 const MIN_TITLE_PX = 18;
@@ -244,6 +273,7 @@ const LargeHeader = memo(({
   headerRef, playlistType, sortMode, setSortMode, isSorting,
   isLikedSongsView, likedSources, activeLikedSources, onToggleLikedSource
 }: any) => {
+  const t = useT();
   const { showToast } = useToast();
   const titleRef = useRef<HTMLHeadingElement>(null);
   useFitTitle(titleRef, metadata?.title);
@@ -256,8 +286,8 @@ const LargeHeader = memo(({
       ? `https://music.yandex.ru/users/${id.split(':')[1] || ''}/playlists/${id.split(':')[2]}`
       : getAlbumLink(id);
     navigator.clipboard.writeText(url);
-    showToast('Link copied to clipboard', 'success');
-  }, [metadata?.id, showToast]);
+    showToast(t('Link copied to clipboard'), 'success');
+  }, [metadata?.id, showToast, t]);
 
   const handleZoomCover = useCallback((e: React.MouseEvent) => {
     if (!metadata?.thumbUrl) return;
@@ -274,9 +304,20 @@ const LargeHeader = memo(({
   const targetRatingId = isLocal ? undefined : metadata?.audioPlaylistId || metadata?.id;
   const isYandexMeta = isYandexAlbumRouteId(metadata?.id) || isYandexPlaylistRouteId(metadata?.id);
   const displayCount = showSkeletons ? '...' : likedCountLabel ?? (
-    tracks.length >= totalReportedCount || !totalReportedCount ? `${tracks.length} songs` : `${tracks.length} of ${totalReportedCount}`);
+    tracks.length >= totalReportedCount || !totalReportedCount
+      ? t('{n} song|{n} songs', { n: tracks.length })
+      : t('{count} of {total}', { count: tracks.length, total: totalReportedCount }));
 
-  const description = isLikedSongs ? 'Your private collection of favorite tracks' : metadata?.description;
+  const displayTitle = isLikedSongs && metadata?.title === 'Liked Songs'
+    ? t('Liked Songs')
+    : isLocal && metadata?.title === 'Local'
+      ? t('Local')
+      : metadata?.title;
+  const description = isLikedSongs
+    ? t('Your private collection of favorite tracks')
+    : isLocal && metadata?.description === 'Tracks that play from files in your Songs folder'
+      ? t('Tracks that play from files in your Songs folder')
+      : metadata?.description;
   const actionSize = isDeck ? 32 : 42;
   const isDeckAlbum = isDeck && playlistType === 'album';
   const [previewHeight, setPreviewHeight] = useState<number>();
@@ -322,7 +363,7 @@ const LargeHeader = memo(({
             <>
               <LazyImage 
                 src={metadata?.thumbUrl} 
-                alt={metadata?.title} 
+                alt={displayTitle} 
                 className={styles.cover} 
                 placeholder={<Skeleton width="100%" height="100%" />}
               />
@@ -359,7 +400,7 @@ const LargeHeader = memo(({
             <div className={styles.label} style={{ display: 'flex', alignItems: 'center', gap: '6px', justifyContent: 'space-between' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                 {(isLikedSongs || (isPlaylist && metadata?.privacy === 'PRIVATE')) ? <Lock size={12} /> : (isPlaylist && (metadata?.privacy === 'PUBLIC' || metadata?.privacy === 'UNLISTED')) ? <Globe size={12} /> : null}
-                {isLikedSongs ? 'PRIVATE' : metadata?.type}
+                {isLikedSongs ? t('PRIVATE') : translateMetadataType(metadata?.type, t)}
               </div>
 
               {isLikedSongs && (
@@ -370,15 +411,15 @@ const LargeHeader = memo(({
                     e.stopPropagation();
                     setSortMode(sortMode === 'date' ? 'album' : 'date');
                   }}
-                  data-tooltip={isFetchingNextPage ? 'Sorting unavailable while loading' : (sortMode === 'date' ? 'Sorted by Date' : 'Sorted by Album')}
+                  data-tooltip={isFetchingNextPage ? t('Sorting unavailable while loading') : (sortMode === 'date' ? t('Sorted by Date') : t('Sorted by Album'))}
                 >
                   {sortMode === 'date' ? <Calendar size={14} /> : <ArrowDownAZ size={14} />}
-                  <span>{sortMode === 'date' ? 'By Date' : 'By Album'}</span>
+                  <span>{sortMode === 'date' ? t('By Date') : t('By Album')}</span>
                 </div>
               )}
             </div>
 
-            <h1 ref={titleRef} className={styles.title} data-tooltip={metadata?.title}>{metadata?.title}</h1>
+            <h1 ref={titleRef} className={styles.title} data-tooltip={displayTitle}>{displayTitle}</h1>
             
             {description && (
               <div className={styles.descriptionText} data-tooltip={description} data-tooltip-overflow="">
@@ -430,7 +471,7 @@ const LargeHeader = memo(({
                       active={metadata.likeStatus === 'LIKE'}
                       isLoading={isHeaderActionLoading === 'like'}
                       onClick={() => handleHeaderAction('like')}
-                      title={metadata.likeStatus === 'LIKE' ? 'Remove from library' : 'Save to library'}
+                      title={metadata.likeStatus === 'LIKE' ? t('Remove from library') : t('Save to library')}
                       color={metadata.likeStatus === 'LIKE' ? 'var(--danger)' : undefined}
                       fill={metadata.likeStatus === 'LIKE' ? 'var(--danger)' : 'none'}
                     />
@@ -443,7 +484,7 @@ const LargeHeader = memo(({
                       active={metadata.isPinned}
                       isLoading={isHeaderActionLoading === 'pin'}
                       onClick={() => handleHeaderAction('pin')}
-                      title={metadata.isPinned ? 'Unpin from Home' : 'Pin to Home'}
+                      title={metadata.isPinned ? t('Unpin from Home') : t('Pin to Home')}
                       color={metadata.isPinned ? 'var(--accent)' : undefined}
                     />
                   )}
@@ -454,27 +495,27 @@ const LargeHeader = memo(({
                         size={actionSize}
                         iconSize={20}
                         onClick={() => handleHeaderAction('rename')}
-                        title="Rename Playlist"
+                        title={t('Rename Playlist')}
                       />
                       <IconButton
                         icon={Trash2}
                         size={actionSize}
                         iconSize={20}
                         onClick={() => handleHeaderAction('delete')}
-                        title="Delete Playlist"
+                        title={t('Delete Playlist')}
                         className={styles.dangerAction}
                       />
                     </>
                   )}
                   {!isLikedSongs && !isLocal && (
-                    <IconButton icon={Share2} size={actionSize} iconSize={20} onClick={handleShare} title="Copy Link" />
+                    <IconButton icon={Share2} size={actionSize} iconSize={20} onClick={handleShare} title={t('Copy Link')} />
                   )}
                   {isLikedSongsView && (
                     <SourceSwitcher
                       sources={likedSources}
                       active={activeLikedSources}
                       onToggle={onToggleLikedSource}
-                      tooltip="Показывать источники"
+                      tooltip={t('Show sources')}
                     />
                   )}
                 </div>
@@ -490,11 +531,12 @@ const LargeHeader = memo(({
 const StickyTitlePanel = memo(({ 
   isVisible, collectionHero, metadata, playlistTracks, totalReportedCount, likedCountLabel, isFetchingNextPage, viewLabel, viewTitle
 }: any) => {
+  const t = useT();
   const coverUrl = metadata?.thumbUrl || (playlistTracks[0]?.thumbUrl || '');
   const artist = collectionHero && !likedCountLabel && (metadata?.artists?.join(', ') || metadata?.author?.name);
   const songCount = Math.max(playlistTracks.length, totalReportedCount);
-  const facts = [likedCountLabel ? 'Private' : viewLabel, metadata?.year,
-    likedCountLabel ?? `${songCount} ${songCount === 1 ? 'song' : 'songs'}`, metadata?.duration];
+  const facts = [likedCountLabel ? t('Private') : viewLabel, metadata?.year,
+    likedCountLabel ?? t('{n} song|{n} songs', { n: songCount }), metadata?.duration];
   
   return (
     <div aria-hidden={!isVisible} className={`${styles.stickyHeaderContainer} ${isVisible ? styles.isSticky : ''}`}>
@@ -512,7 +554,7 @@ const StickyTitlePanel = memo(({
             {!collectionHero && <div className={styles.stickyLabel}>{viewLabel}</div>}
             <div className={styles.stickyMainTitle} data-tooltip={viewTitle} data-tooltip-overflow="">
               {viewTitle}
-              {!collectionHero && isVisible && <span className={styles.stickyTrackCount}> • {likedCountLabel ?? `${playlistTracks.length} of ${totalReportedCount}`}</span>}
+              {!collectionHero && isVisible && <span className={styles.stickyTrackCount}> • {likedCountLabel ?? t('{count} of {total}', { count: playlistTracks.length, total: totalReportedCount })}</span>}
             </div>
             {collectionHero && <div className={styles.stickyAlbumMeta}>
               {artist && <span className={styles.stickyAlbumArtist} data-tooltip={artist} data-tooltip-overflow="">{artist}</span>}
@@ -536,6 +578,7 @@ const RenderTrackRow = memo(({ index, track, hideAlbum, onSelectArtist, onSelect
 export const MainView = memo<MainViewProps>(({ 
   activeView, isAuthenticated, isInitializing, user, onSearch, onSearchAgain, onSelectArtist, onSelectAlbum, onSelectPlaylist, onSelectHome, onBack
 }) => {
+  const t = useT();
   const queryClient = useQueryClient();
   const { showToast } = useToast();
   
@@ -707,7 +750,7 @@ export const MainView = memo<MainViewProps>(({
             updatedPages[0] = { ...updatedPages[0], metadata: { ...updatedPages[0].metadata, likeStatus: newStatus } };
             return { ...old, pages: updatedPages };
           });
-          showToast(newStatus === 'LIKE' ? 'Added to library' : 'Removed from library', 'success');
+          showToast(newStatus === 'LIKE' ? t('Added to library') : t('Removed from library'), 'success');
         }
         setIsHeaderActionLoading(null);
         return;
@@ -724,7 +767,7 @@ export const MainView = memo<MainViewProps>(({
           updatedPages[0] = { ...updatedPages[0], metadata: { ...updatedPages[0].metadata, likeStatus: newStatus } };
           return { ...old, pages: updatedPages };
         });
-        showToast(newStatus === 'LIKE' ? 'Added to library' : 'Removed from library', 'success');
+        showToast(newStatus === 'LIKE' ? t('Added to library') : t('Removed from library'), 'success');
       }
       setIsHeaderActionLoading(null);
     } else if (type === 'pin' && playlistMetadata?.menu_tokens) {
@@ -741,14 +784,14 @@ export const MainView = memo<MainViewProps>(({
             updatedPages[0] = { ...updatedPages[0], metadata: { ...updatedPages[0].metadata, isPinned: !isPinned } };
             return { ...old, pages: updatedPages };
           });
-          showToast(!isPinned ? 'Pinned to Home' : 'Unpinned from Home', 'success');
+          showToast(!isPinned ? t('Pinned to Home') : t('Unpinned from Home'), 'success');
           queryClient.invalidateQueries({ queryKey: ['home'] });
         }
       }
       setIsHeaderActionLoading(null);
     } else if (type === 'rename') setIsRenameOpen(true);
     else if (type === 'delete') setIsDeleteOpen(true);
-  }, [playlistMetadata, isHeaderActionLoading, onSelectArtist, playlistType, playlistId, queryClient, showToast]);
+  }, [playlistMetadata, isHeaderActionLoading, onSelectArtist, playlistType, playlistId, queryClient, showToast, t]);
 
   const onConfirmRename = useCallback(async (newTitle: string) => {
     setIsRenameOpen(false);
@@ -756,7 +799,7 @@ export const MainView = memo<MainViewProps>(({
       setIsHeaderActionLoading('rename');
       const success = await editPlaylist(playlistMetadata.id, { title: newTitle });
       if (success) {
-        showToast('Playlist renamed', 'success');
+        showToast(t('Playlist renamed'), 'success');
         queryClient.invalidateQueries({ queryKey: ['library-playlists'] });
         queryClient.setQueryData(['playlist-infinite', playlistType, playlistId], (old: any) => {
           if (!old) return old;
@@ -764,10 +807,10 @@ export const MainView = memo<MainViewProps>(({
           updatedPages[0] = { ...updatedPages[0], metadata: { ...updatedPages[0].metadata, title: newTitle } };
           return { ...old, pages: updatedPages };
         });
-      } else showToast('Failed to rename playlist', 'error');
+      } else showToast(t('Failed to rename playlist'), 'error');
       setIsHeaderActionLoading(null);
     }
-  }, [playlistMetadata, playlistType, playlistId, queryClient, showToast]);
+  }, [playlistMetadata, playlistType, playlistId, queryClient, showToast, t]);
 
   const onConfirmDelete = useCallback(async () => {
     setIsDeleteOpen(false);
@@ -775,16 +818,23 @@ export const MainView = memo<MainViewProps>(({
       setIsHeaderActionLoading('delete');
       const success = await deletePlaylist(playlistMetadata.id);
       if (success) {
-        showToast('Playlist deleted', 'success');
+        showToast(t('Playlist deleted'), 'success');
         queryClient.invalidateQueries({ queryKey: ['library-playlists'] });
         onSelectHome();
-      } else showToast('Failed to delete playlist', 'error');
+      } else showToast(t('Failed to delete playlist'), 'error');
       setIsHeaderActionLoading(null);
     }
-  }, [playlistMetadata, queryClient, showToast, onSelectHome]);
+  }, [playlistMetadata, queryClient, showToast, onSelectHome, t]);
 
-  const viewTitle = playlistMetadata?.title || 'Loading...';
-  const viewLabel = playlistMetadata?.type || 'PLAYLIST';
+  const rawTitle = playlistMetadata?.title;
+  const viewTitle = !rawTitle
+    ? t('Loading...')
+    : isLikedSongsView && rawTitle === 'Liked Songs'
+      ? t('Liked Songs')
+      : playlistId === LOCAL_PLAYLIST_ID && rawTitle === 'Local'
+        ? t('Local')
+        : rawTitle;
+  const viewLabel = translateMetadataType(playlistMetadata?.type, t) || t('PLAYLIST');
   // Query loading is initial-fetch only; keep cached albums visible during refresh or app initialization.
   const showSkeletons = isDeckAlbum ? isPlaylistLoading : isPlaylistLoading || isInitializing;
   const isAlbumLoading = isDeckAlbum && showSkeletons;
@@ -826,7 +876,7 @@ export const MainView = memo<MainViewProps>(({
     return mergedLikedTracks.filter((t: YTMTrack) => effectiveLikedSources.includes(resolveSource(t.source)));
   }, [mergedLikedTracks, isLikedSongsView, showSkeletons, effectiveLikedSources]);
   // Source filters and cached tracks describe the table, not the YouTube import.
-  const likedCountLabel = isLikedSongsView ? mirrorLabel ?? `${displayTracks.length} songs` : null;
+  const likedCountLabel = isLikedSongsView ? mirrorLabel ?? t('{n} song|{n} songs', { n: displayTracks.length }) : null;
 
   const handleContextMenu = useCallback((e: any, track: any) => trackMenuRef.current?.open(e, track), []);
   const handlePlayTrack = useCallback((idx: number) => player.playTrackList(displayTracks, idx, playlistId || playlistType), [displayTracks, playlistId, playlistType]);
@@ -881,7 +931,7 @@ export const MainView = memo<MainViewProps>(({
     const source = playlistTracks[sourceIdx]?.setVideoId;
     const target = playlistTracks[targetIdx];
     if (!source || !target?.setVideoId) {
-      showToast('Playlist entry unavailable', 'error');
+      showToast(t('Playlist entry unavailable'), 'error');
       return;
     }
     setMovingTrack(true);
@@ -893,13 +943,13 @@ export const MainView = memo<MainViewProps>(({
         const entries: YTMTrack[] = next.data?.pages.flatMap(page => page.tracks) ?? [];
         const position = entries.findIndex(entry => entry.setVideoId === target.setVideoId);
         if (position === -1 || !entries[position + 1]) {
-          showToast('Load more playlist tracks before moving here', 'error');
+          showToast(t('Load more playlist tracks before moving here'), 'error');
           return;
         }
         successor = entries[position + 1];
       }
       if ((successor && !successor.setVideoId) || (!successor && totalReportedCount > playlistTracks.length)) {
-        showToast('Playlist entry unavailable', 'error');
+        showToast(t('Playlist entry unavailable'), 'error');
         return;
       }
       const success = await editPlaylist(playlistId, {
@@ -908,13 +958,13 @@ export const MainView = memo<MainViewProps>(({
       if (!success) throw new Error('Playlist edit rejected');
       // Keep the server's page boundaries and never publish a rejected move.
       await queryClient.invalidateQueries({ queryKey: playlistQueryKey(playlistType, playlistId), exact: true });
-      showToast('Playlist reordered', 'success');
+      showToast(t('Playlist reordered'), 'success');
     } catch {
-      showToast('Failed to move track', 'error');
+      showToast(t('Failed to move track'), 'error');
     } finally {
       setMovingTrack(false);
     }
-  }, [draggedIdx, isEditable, playlistId, playlistTracks, hasNextPage, fetchNextPage, totalReportedCount, queryClient, playlistType, showToast, stopAutoScroll]);
+  }, [draggedIdx, isEditable, playlistId, playlistTracks, hasNextPage, fetchNextPage, totalReportedCount, queryClient, playlistType, showToast, stopAutoScroll, t]);
 
   const virtuosoComponents = useMemo(() => ({
     Scroller: isDeck ? undefined : VirtuosoScroller,
@@ -959,7 +1009,7 @@ export const MainView = memo<MainViewProps>(({
         data-testid={isAlbumLoading ? 'album-skeleton' : undefined}
         aria-busy={collectionHero ? !!showSkeletons : undefined}
         role={isAlbumLoading ? 'status' : undefined}
-        aria-label={isAlbumLoading ? 'Loading album' : undefined}
+        aria-label={isAlbumLoading ? t('Loading album') : undefined}
         ref={isDeck ? attachDeckScroller : undefined}
         onDragOver={isDeck ? handleDragOverContainer : undefined}
       >
@@ -984,8 +1034,8 @@ export const MainView = memo<MainViewProps>(({
         />}
       </div>
       <TrackContextMenu ref={trackMenuRef} onSelectArtist={onSelectArtist} onSelectAlbum={onSelectAlbum} onSelectPlaylist={onSelectPlaylist} playlistId={playlistId || undefined} isOwnedPlaylist={!!playlistMetadata?.owned} />
-      <InputDialog isOpen={isRenameOpen} title="Rename Playlist" defaultValue={playlistMetadata?.title} onConfirm={onConfirmRename} onCancel={() => setIsRenameOpen(false)} />
-      <ConfirmDialog isOpen={isDeleteOpen} title="Delete Playlist" message={`Are you sure you want to delete "${playlistMetadata?.title}"? This action cannot be undone.`} confirmLabel="Delete" isDanger={true} onConfirm={onConfirmDelete} onCancel={() => setIsDeleteOpen(false)} />
+      <InputDialog isOpen={isRenameOpen} title={t('Rename Playlist')} defaultValue={playlistMetadata?.title} onConfirm={onConfirmRename} onCancel={() => setIsRenameOpen(false)} />
+      <ConfirmDialog isOpen={isDeleteOpen} title={t('Delete Playlist')} message={t('Are you sure you want to delete "{title}"? This action cannot be undone.', { title: playlistMetadata?.title ?? '' })} confirmLabel={t('Delete')} isDanger={true} onConfirm={onConfirmDelete} onCancel={() => setIsDeleteOpen(false)} />
     </div>
   );
 });

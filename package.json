@@ -42,6 +42,10 @@
           "!__pycache__/**",
           "!test_moods.py"
         ]
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
       }
     ],
     "win": {

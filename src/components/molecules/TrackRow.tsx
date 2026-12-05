@@ -12,6 +12,7 @@ import { SourceBadge } from '../atoms/SourceBadge';
 import { resolveSource } from '../../api/source';
 import { formatStatValue } from '../../utils/formatStatValue';
 import { TrackCredits } from './TrackCredits';
+import { useT } from '../../i18n';
 
 interface TrackRowProps {
   id?: string;
@@ -57,6 +58,7 @@ const MemoizedPauseIcon = memo(() => <Pause size={14} className={styles.playIcon
 
 // Isolated Playback Indicator - only re-renders itself on player state changes
 const PlaybackIndicator = memo(({ id, index, isAvailable, isActive: propIsActive, isPlaying: propIsPlaying }: { id?: string, index: number, isAvailable: boolean, isActive?: boolean, isPlaying?: boolean }) => {
+  const t = useT();
   const [isActive, setIsActive] = useState(player.currentTrack?.id === id);
   const [isPlaying, setIsPlaying] = useState(player.isPlaying);
 
@@ -78,7 +80,7 @@ const PlaybackIndicator = memo(({ id, index, isAvailable, isActive: propIsActive
     });
   }, [id, propIsActive]);
 
-  if (!isAvailable) return <span className={styles.indexText} data-tooltip="Unavailable">!</span>;
+  if (!isAvailable) return <span className={styles.indexText} data-tooltip={t('Unavailable')}>!</span>;
   
   const active = propIsActive !== undefined ? propIsActive : isActive;
   const playing = propIsPlaying !== undefined ? propIsPlaying : isPlaying;
@@ -95,6 +97,7 @@ const PlaybackIndicator = memo(({ id, index, isAvailable, isActive: propIsActive
 
 // Isolated Like/Dislike Buttons - only re-renders itself on global like events
 const LikeButton = memo(({ trackData, hideDislike }: { trackData: any, hideDislike?: boolean }) => {
+  const t = useT();
   const [likeStatus, setLikeStatus] = useState<string | undefined>(trackData.likeStatus);
   const [loadingAction, setLoadingAction] = useState<'like' | 'dislike' | null>(null);
 
@@ -162,7 +165,7 @@ const LikeButton = memo(({ trackData, hideDislike }: { trackData: any, hideDisli
       <button
         className={`${styles.likeBtn} ${isLiked ? styles.isLiked : ''} ${loadingAction === 'like' ? styles.isLiking : ''}`}
         onClick={handleLike}
-        aria-label={isLiked ? 'Unlike' : 'Like'}
+        aria-label={isLiked ? t('Unlike') : t('Like')}
         aria-pressed={isLiked}
         aria-busy={loadingAction === 'like'}
         disabled={!!loadingAction}
@@ -176,7 +179,7 @@ const LikeButton = memo(({ trackData, hideDislike }: { trackData: any, hideDisli
       {!hideDislike && <button
         className={`${styles.likeBtn} ${isDisliked ? styles.isDisliked : ''} ${loadingAction === 'dislike' ? styles.isLiking : ''}`}
         onClick={handleDislike}
-        aria-label={isDisliked ? 'Remove dislike' : 'Dislike'}
+        aria-label={isDisliked ? t('Remove dislike') : t('Dislike')}
         aria-pressed={isDisliked}
         aria-busy={loadingAction === 'dislike'}
         disabled={!!loadingAction}
@@ -192,6 +195,7 @@ const LikeButton = memo(({ trackData, hideDislike }: { trackData: any, hideDisli
 });
 
 const OverrideIndicator = memo(({ id }: { id?: string }) => {
+  const t = useT();
   const [has, setHas] = useState(false);
 
   useEffect(() => {
@@ -209,7 +213,7 @@ const OverrideIndicator = memo(({ id }: { id?: string }) => {
 
   if (!id || !has) return null;
   return (
-    <span data-tooltip="Has local override" style={{ display: 'flex', alignItems: 'center' }}>
+    <span data-tooltip={t('Has local override')} style={{ display: 'flex', alignItems: 'center' }}>
       <HardDriveDownload size={14} className={styles.overrideIcon} />
     </span>
   );
@@ -229,6 +233,7 @@ export const TrackColumnGroup = memo(({ hideAlbum }: { hideAlbum?: boolean }) =>
 ));
 
 export const TrackRow = memo(forwardRef<HTMLTableRowElement, TrackRowProps>((props, ref) => {
+  const t = useT();
   const { 
     id, index, title, artists = [], artistIds = [], album, albumId, duration, thumbUrl,
     isAvailable = true, isActive: externalIsActive, isPlaying: externalIsPlaying,
@@ -303,7 +308,7 @@ export const TrackRow = memo(forwardRef<HTMLTableRowElement, TrackRowProps>((pro
           size={14}
           className={`${styles.bestBadge} ${tier ? styles[tier] : ''}`}
           fill={tier ? 'currentColor' : 'none'}
-          data-tooltip={tier === 'top' ? 'Top hit' : tier === 'hot' ? 'Hit' : 'Popular'}
+          data-tooltip={tier === 'top' ? t('Top hit') : tier === 'hot' ? t('Hit') : t('Popular')}
         />
       )}
       <span className={styles.durationText}>{duration}</span>
@@ -348,7 +353,7 @@ export const TrackRow = memo(forwardRef<HTMLTableRowElement, TrackRowProps>((pro
                   linkClass={styles.link} onSelectArtist={onSelectArtist} />
               </div>
               {views && (
-                <span className={styles.plays} data-tooltip="Plays">
+                <span className={styles.plays} data-tooltip={t('Plays')}>
                   <Headphones size={11} />
                   {formatStatValue(views)}
                 </span>

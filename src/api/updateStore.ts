@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { t } from '../i18n';
 
 export type UpdateStatus =
   | 'idle'
@@ -195,7 +196,7 @@ export function createUpdateStore(bridge?: UpdateBridge | null): UpdateStore {
         setState({
           status: 'error',
           progress: 0,
-          errorMessage: err?.message || 'Update failed',
+          errorMessage: err?.message || t('Update failed'),
         });
       })
     );
@@ -275,7 +276,7 @@ export function createUpdateStore(bridge?: UpdateBridge | null): UpdateStore {
           setState({
             currentVersion,
             status: 'error',
-            errorMessage: result.message || 'Failed to check for updates',
+            errorMessage: result.message || t('Failed to check for updates'),
             isDevBuild: false,
           });
           break;
@@ -287,7 +288,7 @@ export function createUpdateStore(bridge?: UpdateBridge | null): UpdateStore {
       }
       setState({
         status: 'error',
-        errorMessage: getErrorMessage(err, 'Failed to check for updates'),
+        errorMessage: getErrorMessage(err, t('Failed to check for updates')),
       });
     }
   }
@@ -307,7 +308,7 @@ export function createUpdateStore(bridge?: UpdateBridge | null): UpdateStore {
       setState({
         status: 'error',
         progress: 0,
-        errorMessage: 'Updater bridge is not available',
+        errorMessage: t('Updater bridge is not available'),
       });
       return;
     }
@@ -319,7 +320,7 @@ export function createUpdateStore(bridge?: UpdateBridge | null): UpdateStore {
       setState({
         status: 'error',
         progress: 0,
-        errorMessage: getErrorMessage(err, 'Failed to download update'),
+        errorMessage: getErrorMessage(err, t('Failed to download update')),
       });
     }
   }
@@ -331,7 +332,7 @@ export function createUpdateStore(bridge?: UpdateBridge | null): UpdateStore {
     } catch (err) {
       setState({
         status: 'error',
-        errorMessage: getErrorMessage(err, 'Failed to install update'),
+        errorMessage: getErrorMessage(err, t('Failed to install update')),
       });
     }
   }

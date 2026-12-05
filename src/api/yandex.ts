@@ -3,6 +3,7 @@ import type { YandexLikedEntry } from './likedStore';
 import { likedStore } from './likedStore';
 import { tracksStore } from './tracks';
 import { registerYandexTrack } from './stream';
+import { t } from '../i18n';
 
 export interface YandexSearchEntry {
   yandexId: string;
@@ -64,7 +65,7 @@ export function yandexEntryToTrack(entry: YandexSearchEntry): YTMTrack {
   registerYandexTrack(`yandex:${entry.yandexId}`, entry.yandexId, entry.loudness ?? undefined);
   return {
     id: `yandex:${entry.yandexId}`,
-    title: entry.title || 'Unknown',
+    title: entry.title || t('Unknown'),
     artists: entry.artists?.length ? entry.artists : (entry.artist ? [entry.artist] : []),
     artistIds: entry.artistIds?.length ? entry.artistIds.map(id => yandexArtistId(id)) : (entry.artistId ? [yandexArtistId(entry.artistId)] : undefined),
     album: entry.album || '',
@@ -136,7 +137,7 @@ export async function yandexAuthPoll(deviceCode: string): Promise<YandexAuthPoll
       return { status: 'ok', login: res.login || '' };
     }
     if (res?.status === 'pending') return { status: 'pending' };
-    return { status: 'error', message: res?.message || 'Unknown error' };
+    return { status: 'error', message: res?.message || t('Unknown error') };
   } catch (e: any) {
     return { status: 'error', message: e?.message || String(e) };
   }
@@ -203,7 +204,12 @@ export async function yandexSetLiked(yandexId: string | undefined, liked: boolea
       return true;
     }
     window.dispatchEvent(new CustomEvent('app-toast', {
-      detail: { message: res?.message ? `Не удалось поставить лайк Yandex Music: ${res.message}` : 'Не удалось поставить лайк Yandex Music', type: 'error' },
+      detail: {
+        message: res?.message
+          ? t('Failed to like on Yandex Music: {message}', { message: res.message })
+          : t('Failed to like on Yandex Music'),
+        type: 'error',
+      },
     }));
   } catch (e) {
     console.warn('[yandex] yandexSetLiked failed', e);
@@ -653,7 +659,12 @@ export async function yandexSetAlbumLiked(albumId: string, liked: boolean): Prom
     const res = await (window as any).bridge.pyCall('yandex_album_like', { albumId: albumId.replace(/^yandex:/, ''), liked });
     if (res?.status === 'ok') return true;
     window.dispatchEvent(new CustomEvent('app-toast', {
-      detail: { message: res?.message ? `Не удалось поставить лайк альбому Yandex Music: ${res.message}` : 'Не удалось поставить лайк альбому Yandex Music', type: 'error' },
+      detail: {
+        message: res?.message
+          ? t('Failed to like album on Yandex Music: {message}', { message: res.message })
+          : t('Failed to like album on Yandex Music'),
+        type: 'error',
+      },
     }));
   } catch (e) {
     console.warn('[yandex] yandexSetAlbumLiked failed', e);

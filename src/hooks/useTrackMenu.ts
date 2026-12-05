@@ -12,6 +12,7 @@ import { useToast } from '../components/atoms/Toast';
 import { useQueryClient } from '@tanstack/react-query';
 import { ContextMenuItem } from '../components/molecules/ContextMenu';
 import { useLibrary } from './useLibrary';
+import { useT } from '../i18n';
 
 export interface UseTrackMenuOptions {
   track: YTMTrack | null;
@@ -43,6 +44,7 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
     onRemoveFromQueue, onPlayFromQueue, onRemoveFromHistory, onOpenOverrideDialog, onOpenShareDialog
   } = options;
 
+  const t = useT();
   const { showToast } = useToast();
   const queryClient = useQueryClient();
   
@@ -57,11 +59,11 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
     // 1. Управление воспроизведением
     if (type === 'queue' && index !== undefined) {
       items.push({
-        label: 'Play Now', icon: Play,
+        label: t('Play Now'), icon: Play,
         onClick: () => onPlayFromQueue?.(index)
       });
       items.push({
-        label: 'Play Next', icon: ListVideo,
+        label: t('Play Next'), icon: ListVideo,
         onClick: () => {
           player.removeFromQueue(index);
           player.playNext(track);
@@ -69,7 +71,7 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
       });
     } else {
       items.push({
-        label: 'Play Now', icon: Play,
+        label: t('Play Now'), icon: Play,
         onClick: () => {
           if (type === 'now-playing') {
             if (player.currentTrack?.id !== track.id) return;
@@ -83,18 +85,18 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
         }
       });
       items.push({
-        label: 'Play Next', icon: ListVideo,
+        label: t('Play Next'), icon: ListVideo,
         onClick: () => player.playNext(track)
       });
       items.push({
-        label: 'Add to Queue', icon: PlusCircle,
+        label: t('Add to Queue'), icon: PlusCircle,
         onClick: () => player.addToQueue(track)
       });
     }
 
     // Radio
     items.push({
-      label: 'Start Radio', icon: Radio,
+      label: t('Start Radio'), icon: Radio,
       onClick: () => { player.startRadio(track); }
     });
 
@@ -102,14 +104,14 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
     const artistNavId = track.artistIds?.[0] || (track as any).artistId;
     if (artistNavId) {
       items.push({
-        label: 'Go to Artist', icon: ListMusic,
+        label: t('Go to Artist'), icon: ListMusic,
         onClick: () => onSelectArtist?.(artistNavId)
       });
     }
 
     if (track.albumId) {
       items.push({
-        label: 'Go to Album', icon: ListMusic,
+        label: t('Go to Album'), icon: ListMusic,
         onClick: () => onSelectAlbum?.(track.albumId!)
       });
     }
@@ -117,8 +119,8 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
     const tid = track.playlistId || track.audioPlaylistId;
     if (tid) {
       items.push({
-        label: 'Go to Playlist', icon: ListMusic,
-        onClick: () => onSelectPlaylist?.(tid, track.album || 'Playlist')
+        label: t('Go to Playlist'), icon: ListMusic,
+        onClick: () => onSelectPlaylist?.(tid, track.album || t('Playlist'))
       });
     }
 
@@ -128,20 +130,20 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
         onClick: async () => {
           try {
             await navigator.clipboard.writeText(text);
-            showToast('Copied to clipboard', 'success');
+            showToast(t('Copied to clipboard'), 'success');
           } catch {
-            showToast('Could not copy to clipboard', 'error');
+            showToast(t('Could not copy to clipboard'), 'error');
           }
         },
       });
-      if (track.title) items.push(copyItem('Copy Title', track.title));
-      if (track.artists?.length) items.push(copyItem('Copy Artist', track.artists.join(', ')));
+      if (track.title) items.push(copyItem(t('Copy Title'), track.title));
+      if (track.artists?.length) items.push(copyItem(t('Copy Artist'), track.artists.join(', ')));
     }
 
     // Copy Link
     if (track.id) {
       items.push({
-        label: 'Copy Link',
+        label: t('Copy Link'),
         icon: Link,
         onClick: () => {
           onOpenShareDialog?.(track);
@@ -164,7 +166,7 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
         onClick: async () => {
           const success = await addPlaylistItems(p.id, [track.id]);
           if (success) {
-            showToast(`Added to ${p.title}`, 'success');
+            showToast(t('Added to {title}', { title: p.title }), 'success');
             
             // Оптимистичное обновление: если мы сейчас смотрим этот плейлист, добавляем трек в начало
             queryClient.setQueriesData({ queryKey: ['playlist-infinite', 'playlist', p.id] }, (old: any) => {
@@ -191,7 +193,7 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
               };
             });
           }
-          else showToast('Failed to add to playlist', 'error');
+          else showToast(t('Failed to add to playlist'), 'error');
         }
       })));
     }
@@ -199,17 +201,17 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
     // Разделитель и кнопка создания (если не загрузка)
     if (!isLoading) {
       playlistChildren.push({
-        label: 'Create New Playlist...',
+        label: t('Create New Playlist...'),
         icon: Plus,
         onClick: async () => {
-          const title = window.prompt('Enter playlist title:');
+          const title = window.prompt(t('Enter playlist title:'));
           if (title) {
             const newId = await createPlaylist(title, [track.id]);
             if (newId) {
-              showToast(`Created "${title}" with this track`, 'success');
+              showToast(t('Created "{title}" with this track', { title }), 'success');
               queryClient.invalidateQueries({ queryKey: ['library-playlists'] });
             } else {
-              showToast('Failed to create playlist', 'error');
+              showToast(t('Failed to create playlist'), 'error');
             }
           }
         }
@@ -217,7 +219,7 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
     }
 
     items.push({
-      label: 'Add to Playlist',
+      label: t('Add to Playlist'),
       icon: Plus,
       children: playlistChildren
     });
@@ -225,7 +227,7 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
     // 4. Локальный оверрайд
     if (track.id && onOpenOverrideDialog) {
       items.push({
-        label: 'Find Alternative',
+        label: t('Find Alternative'),
         icon: HardDriveDownload,
         onClick: () => onOpenOverrideDialog(track)
       });
@@ -234,18 +236,18 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
     // 5. Удаление (если это свой плейлист или очередь или ИСТОРИЯ)
     if (type === 'queue' && index !== undefined) {
       items.push({
-        label: 'Remove from Queue', icon: Trash2,
+        label: t('Remove from Queue'), icon: Trash2,
         isDanger: true,
         onClick: () => onRemoveFromQueue?.(index)
       });
     } else if (isOwnedPlaylist && playlistId && track.setVideoId) {
       items.push({
-        label: 'Remove from Playlist', icon: Trash2,
+        label: t('Remove from Playlist'), icon: Trash2,
         isDanger: true,
         onClick: async () => {
           const success = await removePlaylistItems(playlistId, [{ videoId: track.id, setVideoId: track.setVideoId! }]);
           if (success) {
-            showToast('Removed from playlist', 'success');
+            showToast(t('Removed from playlist'), 'success');
             // Удаляем из кэша текущей страницы
             queryClient.setQueriesData({ queryKey: ['playlist-infinite', 'playlist', playlistId] }, (old: any) => {
               if (!old || !old.pages) return old;
@@ -253,7 +255,7 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
                 ...old,
                 pages: old.pages.map((page: any) => ({
                   ...page,
-                  tracks: page.tracks.filter((t: YTMTrack) => t.setVideoId !== track.setVideoId),
+                  tracks: page.tracks.filter((tr: YTMTrack) => tr.setVideoId !== track.setVideoId),
                   metadata: {
                     ...page.metadata,
                     trackCount: Math.max(0, (page.metadata.trackCount || 0) - 1)
@@ -262,7 +264,7 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
               };
             });
           } else {
-            showToast('Failed to remove track', 'error');
+            showToast(t('Failed to remove track'), 'error');
           }
         }
       });
@@ -270,18 +272,18 @@ export const useTrackMenu = (options: UseTrackMenuOptions) => {
 
     if (timestamp !== undefined) {
       items.push({
-        label: 'Remove from History', icon: Trash2,
+        label: t('Remove from History'), icon: Trash2,
         isDanger: true,
         onClick: async () => {
           await historyStore.deleteEntry(timestamp);
-          showToast('Removed from history', 'success');
+          showToast(t('Removed from history'), 'success');
           onRemoveFromHistory?.(timestamp);
         }
       });
     }
 
     return items;
-  }, [track, ownedPlaylists, isLoading, type, index, timestamp, playlistId, isOwnedPlaylist, onPlayFromQueue, onRemoveFromQueue, onRemoveFromHistory, onOpenOverrideDialog, onOpenShareDialog, onSelectArtist, onSelectAlbum, onSelectPlaylist, queryClient, showToast]);
+  }, [track, ownedPlaylists, isLoading, type, index, timestamp, playlistId, isOwnedPlaylist, onPlayFromQueue, onRemoveFromQueue, onRemoveFromHistory, onOpenOverrideDialog, onOpenShareDialog, onSelectArtist, onSelectAlbum, onSelectPlaylist, queryClient, showToast, t]);
 
   return menuItems;
 };
