@@ -7,10 +7,37 @@ export interface StreamLikeEntry {
   liked: boolean | null
 }
 
+export interface LikeableTrack {
+  videoId: string
+  likeTargetId?: string
+  liked?: boolean
+}
+
 /**
- * Слияние страницы плейлиста лайков (VLLM) с текущим множеством и локальными мутациями.
- * Если пагинация завершилась полностью (complete = true), устаревшие id из localStorage удаляются,
- * но локально поставленные лайки (mutations.get(id) === true) сохраняются, а снятые (false) не возвращаются.
+ * Единое разрешение статуса лайка трека с приоритетом:
+ * 1. Явная локальная мутация пользователя (лайк/снятие/дизлайк)
+ * 2. Синхронизированное или наблюденное множество лайков (по videoId или likeTargetId)
+ * 3. Факт положительного лайка с YouTube на самом объекте трека (track.liked === true),
+ *    если VLLM еще не синхронизировался или трек не попал в загруженные страницы
+ */
+export function resolveTrackLiked(
+  track: LikeableTrack,
+  likedIds: ReadonlySet<string>,
+  localMutations?: ReadonlyMap<string, boolean>,
+): boolean {
+  const id = track.videoId
+  const targetId = track.likeTargetId
+  if (localMutations?.has(id)) return localMutations.get(id)!
+  if (targetId && localMutations?.has(targetId)) return localMutations.get(targetId)!
+  if (likedIds.has(id) || (targetId && likedIds.has(targetId))) return true
+  return track.liked === true
+}
+
+/**
+ * Слияние страницы плейлиста лайков (VLLM) с текущим множеством, наблюденными YT-лайками и локальными мутациями.
+ * Если пагинация завершилась полностью (complete = true) и сервер вернул непустой список, устаревшие id из localStorage
+ * удаляются, но подтвержденные YouTube в сессии лайки (observed) и локальные мутации (mutations) сохраняются.
+ * Пустой allFetched при непустом current не стирает кэш (защита от обрезанного/сбойного ответа VLLM).
  */
 export function mergeLikedPage(
   current: ReadonlySet<string>,
@@ -18,10 +45,17 @@ export function mergeLikedPage(
   mutations: ReadonlyMap<string, boolean>,
   complete: boolean,
   allFetched?: ReadonlySet<string>,
+  observed?: ReadonlySet<string>,
 ): Set<string> {
-  const next = complete && allFetched ? new Set(allFetched) : new Set(current)
+  const canReplace = complete && !!allFetched && (allFetched.size > 0 || current.size === 0)
+  const next = canReplace ? new Set(allFetched) : new Set(current)
   for (const id of pageIds) {
     if (id) next.add(id)
+  }
+  if (observed) {
+    for (const id of observed) {
+      if (id) next.add(id)
+    }
   }
   for (const [id, liked] of mutations) {
     if (liked) next.add(id)
@@ -30,36 +64,51 @@ export function mergeLikedPage(
   return next
 }
 
+const DEFAULT_MUTATION_STICKY_MS = 60_000
+
 /**
- * Трекер локальных мутаций лайка для защиты кэша StreamInfo и in-flight запросов streamOf/getTracking.
- * Решает две гонки:
+ * Трекер локальных мутаций лайка для защиты кэша StreamInfo и ответов streamOf/getTracking.
+ * Решает три гонки:
  * 1. Кэшированный StreamInfo со старым liked: false не стирает лайк при переключении трека туда-обратно.
  * 2. Запрос потока, запущенный до клика по лайку, не откатывает свежий локальный статус при завершении.
+ * 3. Повторный запрос /next вскоре после клика (read-after-write задержка YouTube) не перезаписывает локальное решение.
  */
-export function createStreamLikeTracker() {
+export function createStreamLikeTracker(
+  now: () => number = () => Date.now(),
+  stickyMs = DEFAULT_MUTATION_STICKY_MS,
+) {
   const versions = new Map<string, number>()
-  const mutated = new Map<string, boolean>()
+  const mutated = new Map<string, { liked: boolean; at: number }>()
 
   const versionOf = (videoId: string): number => versions.get(videoId) ?? 0
 
   const recordMutation = (videoId: string, liked: boolean): number => {
     const next = versionOf(videoId) + 1
     versions.set(videoId, next)
-    mutated.set(videoId, liked)
+    mutated.set(videoId, { liked, at: now() })
     return next
   }
 
   /**
-   * Сверка свежеполученного ответа потока/трекинга с версией на момент старта запроса.
-   * Если за время запроса пользователь успел изменить лайк, возвращаем локальное значение.
+   * Сверка свежеполученного ответа потока/трекинга с версией на момент старта запроса
+   * и окном защиты после недавнего локального клика.
    */
   const resolveIncomingLike = (
     videoId: string,
     startedVersion: number,
     incomingLiked: boolean | null,
   ): { liked: boolean | null; stale: boolean } => {
-    if (versionOf(videoId) !== startedVersion && mutated.has(videoId)) {
-      return { liked: mutated.get(videoId)!, stale: true }
+    const entry = mutated.get(videoId)
+    if (entry) {
+      if (versionOf(videoId) !== startedVersion) {
+        return { liked: entry.liked, stale: true }
+      }
+      if (incomingLiked === entry.liked) {
+        return { liked: incomingLiked, stale: false }
+      }
+      if (incomingLiked != null && incomingLiked !== entry.liked && (now() - entry.at) < stickyMs) {
+        return { liked: entry.liked, stale: true }
+      }
     }
     return { liked: incomingLiked, stale: false }
   }

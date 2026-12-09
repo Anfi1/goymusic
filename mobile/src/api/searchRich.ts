@@ -235,7 +235,57 @@ function menuItemsOf(menu: any): any[] {
   return []
 }
 
-function extractMenuExtras(menu: any): { albumId?: string; radioPlaylistId?: string; shufflePlaylistId?: string } {
+function extractLikeInfo(menu: any): { liked?: boolean; likeTargetId?: string } {
+  if (!menu) return {}
+  const topButtons: any[] =
+    (Array.isArray(menu.top_level_buttons) ? menu.top_level_buttons : null) ??
+    (Array.isArray(menu.menuRenderer?.topLevelButtons) ? menu.menuRenderer.topLevelButtons : null) ??
+    []
+
+  let liked: boolean | undefined
+  let likeTargetId: string | undefined
+
+  for (const rawBtn of topButtons) {
+    const btn = rawBtn?.likeButtonRenderer ?? rawBtn
+    if (!btn) continue
+    const status = btn.like_status ?? btn.likeStatus
+    const targetId = btn.target?.video_id ?? btn.target?.videoId
+    if (typeof targetId === 'string' && targetId) likeTargetId ??= targetId
+    if (status === 'LIKE') {
+      liked = true
+      if (typeof targetId === 'string' && targetId) likeTargetId = targetId
+      break
+    }
+  }
+
+  if (liked == null) {
+    for (const entry of menuItemsOf(menu)) {
+      const item = entry?.toggleMenuServiceItemRenderer ?? entry
+      if (!item) continue
+      const isToggle = item.type === 'ToggleMenuServiceItem' || !!entry?.toggleMenuServiceItemRenderer
+      if (!isToggle) continue
+      const icon: string = item.icon_type ?? item.defaultIcon?.iconType ?? ''
+      if (icon === 'UNFAVORITE') {
+        liked = true
+        break
+      }
+      if (icon === 'FAVORITE' && (item.is_toggled === true || item.isToggled === true)) {
+        liked = true
+        break
+      }
+    }
+  }
+
+  return { liked, likeTargetId }
+}
+
+function extractMenuExtras(menu: any): {
+  albumId?: string
+  radioPlaylistId?: string
+  shufflePlaylistId?: string
+  liked?: boolean
+  likeTargetId?: string
+} {
   let albumId: string | undefined
   let radioPlaylistId: string | undefined
   let shufflePlaylistId: string | undefined
@@ -258,7 +308,8 @@ function extractMenuExtras(menu: any): { albumId?: string; radioPlaylistId?: str
     }
   }
 
-  return { albumId, radioPlaylistId, shufflePlaylistId }
+  const { liked, likeTargetId } = extractLikeInfo(menu)
+  return { albumId, radioPlaylistId, shufflePlaylistId, liked, likeTargetId }
 }
 
 function flexColumnTextNode(x: any, idx: number): any {
@@ -372,6 +423,8 @@ export function parseYouTubeListItem(rawNode: any): { item: MediaItem; label: st
       albumId: x.album?.id ?? sub.album?.id ?? extraParts.album?.id ?? menuExtras.albumId,
       thumbnail,
       duration,
+      liked: menuExtras.liked,
+      likeTargetId: menuExtras.likeTargetId,
     }
     const views = sub.views ?? extraParts.views
     return {
@@ -383,6 +436,7 @@ export function parseYouTubeListItem(rawNode: any): { item: MediaItem; label: st
         subtitle: cleanSubtitle || artist,
         thumbnail,
         track,
+        liked: menuExtras.liked,
         views,
       },
     }
@@ -487,6 +541,8 @@ export function parseYouTubeTopResult(rawCard: any): SearchTopResult | null {
       albumId: sub.album?.id ?? menuExtras.albumId,
       thumbnail,
       duration: sub.duration,
+      liked: menuExtras.liked,
+      likeTargetId: menuExtras.likeTargetId,
     }
     item = {
       kind,
@@ -495,6 +551,7 @@ export function parseYouTubeTopResult(rawCard: any): SearchTopResult | null {
       subtitle: meta || artist,
       thumbnail,
       track,
+      liked: menuExtras.liked,
       views: sub.views,
     }
   } else {
@@ -913,16 +970,41 @@ export function mergeSuggestions(
 
 // --- Сетевые вызовы YouTube Music (ленивый импорт ./yt, чтобы чистые парсеры работали в node --test)
 
+function collectSearchTracks(res: SearchResponse): Track[] {
+  const out: Track[] = []
+  if (res.top?.item.track) out.push(res.top.item.track)
+  for (const rel of res.top?.related ?? []) {
+    if (rel.track) out.push(rel.track)
+  }
+  for (const item of res.items) {
+    if (item.track) out.push(item.track)
+  }
+  for (const sec of res.sections ?? []) {
+    for (const item of sec.items) {
+      if (item.track) out.push(item.track)
+    }
+  }
+  return out
+}
+
 export async function searchYouTubeRich(query: string, type: SearchFilter): Promise<SearchResponse> {
-  const { getYT } = await import('./yt')
+  const [{ getYT }, { observeTrackLikes }] = await Promise.all([import('./yt'), import('./music')])
   const yt = await getYT()
   const res = type === 'all' ? await yt.music.search(query) : await yt.music.search(query, { type })
-  return parseYouTubeSearch(res, type, query)
+  const parsed = parseYouTubeSearch(res, type, query)
+  observeTrackLikes(collectSearchTracks(parsed))
+  return parsed
 }
 
 export async function getYouTubeRichSuggestions(query: string): Promise<SearchSuggestionItem[]> {
-  const { getYT } = await import('./yt')
+  const [{ getYT }, { observeTrackLikes }] = await Promise.all([import('./yt'), import('./music')])
   const yt = await getYT()
   const sections = await yt.music.getSearchSuggestions(query)
-  return parseYouTubeRichSuggestions(sections)
+  const parsed = parseYouTubeRichSuggestions(sections)
+  const tracks: Track[] = []
+  for (const s of parsed) {
+    if (s.kind === 'entity' && s.item.track) tracks.push(s.item.track)
+  }
+  observeTrackLikes(tracks)
+  return parsed
 }

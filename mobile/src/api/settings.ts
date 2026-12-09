@@ -1,5 +1,6 @@
 import { persisted } from './persisted.ts'
 import type { QualitySetting } from './quality.ts'
+import type { TrackSortMode } from '../utils/sortTracks.ts'
 
 export type RadioSource = 'youtube' | 'yandex'
 export type ShareLinksMode = 'goymusic' | 'source'
@@ -24,6 +25,8 @@ export interface Settings {
   radioSources: RadioSource[]
   /** формат ссылок в «Поделиться»: goymusic.vercel.app по умолчанию или исходный сервис */
   shareLinks: ShareLinksMode
+  /** сортировка понравившихся треков: по дате добавления или по альбому */
+  likedSort: TrackSortMode
 }
 
 export const settings = persisted<Settings>('gm-settings', {
@@ -37,6 +40,7 @@ export const settings = persisted<Settings>('gm-settings', {
   mode: 'youtube',
   radioSources: [],
   shareLinks: 'goymusic',
+  likedSort: 'default',
 })
 
 export const updateSettings = (patch: Partial<Settings>) => settings.set({ ...settings.get(), ...patch })

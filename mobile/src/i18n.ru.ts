@@ -424,4 +424,9 @@ export const ru: Record<string, string> = {
   'Clear recent searches': 'Очистить историю поиска',
   'GoyMusic share links': 'Ссылки через GoyMusic',
   'Share tracks and albums via goymusic.vercel.app instead of YouTube Music or Yandex Music': 'Делиться треками и альбомами через goymusic.vercel.app вместо YouTube Music и Яндекс Музыки',
+  'Sort': 'Сортировка',
+  'By date': 'По дате',
+  'Default order': 'По порядку',
+  'By album': 'По альбому',
+  'Loading all tracks ({n})...': 'Загрузка всех треков ({n})...',
 }

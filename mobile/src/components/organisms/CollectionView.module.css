@@ -72,3 +72,46 @@
 .artist:active {
   opacity: 0.6;
 }
+
+.sortRow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 var(--space-md) var(--space-sm);
+}
+
+.sortChips {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sortChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: var(--hover);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-sub);
+}
+
+.sortChip:active {
+  transform: scale(0.97);
+}
+
+.sortChipActive {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.sortStatus {
+  font-size: 12px;
+  color: var(--text-sub);
+  padding-left: 2px;
+}

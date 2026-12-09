@@ -46,6 +46,7 @@ export const resolveAlbum = (track: Track): Promise<string | undefined> => (isYa
 
 type LikeMutationListener = (videoId: string, liked: boolean) => void
 const likeMutationListeners = new Set<LikeMutationListener>()
+const likeMutationSeq = new Map<string, number>()
 
 export function onLikeMutation(fn: LikeMutationListener): () => void {
   likeMutationListeners.add(fn)
@@ -57,15 +58,25 @@ export function emitLikeMutation(videoId: string, liked: boolean): void {
 }
 
 export const isLiked = (videoId: string): boolean => byId(videoId, yt.isLiked, ya.isLiked)(videoId)
-export const setLikedLocal = (videoId: string, liked: boolean): void => byId(videoId, yt.setLikedLocal, ya.setLikedLocal)(videoId, liked)
+export const isTrackLiked = (track: Pick<Track, 'videoId' | 'likeTargetId' | 'liked'>): boolean =>
+  isYandexId(track.videoId) ? ya.isLiked(track.videoId) : yt.isTrackLiked(track)
+export const setLikedLocal = (videoId: string, liked: boolean, userAction = false): void =>
+  (isYandexId(videoId) ? ya.setLikedLocal(videoId, liked) : yt.setLikedLocal(videoId, liked, userAction))
+export const invalidateYouTubeLiked = (): void => yt.invalidateLiked()
+export const clearYouTubeLiked = (): void => yt.clearLiked()
+
 export async function setLike(target: string | { playlistId: string }, liked: boolean): Promise<void> {
   const id = typeof target === 'string' ? target : target.playlistId
   const trackId = typeof target === 'string' ? target : null
-  if (trackId) emitLikeMutation(trackId, liked)
+  const seq = trackId ? ((likeMutationSeq.get(trackId) ?? 0) + 1) : 0
+  if (trackId) {
+    likeMutationSeq.set(trackId, seq)
+    emitLikeMutation(trackId, liked)
+  }
   try {
     await byId(id, yt.setLike, ya.setLike)(target, liked)
   } catch (e) {
-    if (trackId) emitLikeMutation(trackId, !liked)
+    if (trackId && likeMutationSeq.get(trackId) === seq) emitLikeMutation(trackId, !liked)
     throw e
   }
 }

@@ -38,26 +38,58 @@ export function useLoad<T>(key: string | null, fn: () => Promise<T>) {
   return { ...state, reload }
 }
 
-/** Накопление страниц Page<T> для бесконечной прокрутки */
-export function usePages<T>(first: Page<T> | undefined) {
-  const [pages, setPages] = useState<{ items: T[]; next?: Page<T>['next']; busy: boolean; failed: boolean }>({ items: [], busy: false, failed: false })
+/** Накопление страниц Page<T> для бесконечной прокрутки (с опциональной автодогрузкой всех страниц) */
+export function usePages<T>(first: Page<T> | undefined, opts?: { loadAll?: boolean; maxPages?: number }) {
+  const maxPages = opts?.maxPages ?? 50
+  const loadAll = !!opts?.loadAll
+  const [pages, setPages] = useState<{ items: T[]; next?: Page<T>['next']; busy: boolean; failed: boolean; pageCount: number }>({
+    items: [],
+    busy: false,
+    failed: false,
+    pageCount: 0,
+  })
   // запрос уходит вне функции-обновлятора: в StrictMode её вызывают дважды
   const current = useRef(pages)
   current.current = pages
+  const genRef = useRef(0)
 
-  useEffect(() => { setPages({ items: first?.items ?? [], next: first?.next, busy: false, failed: false }) }, [first])
+  useEffect(() => {
+    genRef.current += 1
+    const initial = { items: first?.items ?? [], next: first?.next, busy: false, failed: false, pageCount: first ? 1 : 0 }
+    current.current = initial
+    setPages(initial)
+  }, [first])
 
   const loadMore = useCallback(() => {
     const p = current.current
     if (!p.next || p.busy) return
+    const gen = genRef.current
     current.current = { ...p, busy: true, failed: false }
     setPages(current.current)
     p.next().then(
-      page => setPages(q => ({ items: [...q.items, ...page.items], next: page.next, busy: false, failed: false })),
+      page => {
+        if (genRef.current !== gen) return
+        setPages(q => ({
+          items: [...q.items, ...page.items],
+          next: page.next,
+          busy: false,
+          failed: false,
+          pageCount: q.pageCount + 1,
+        }))
+      },
       // порция не пришла: next остаётся, LoadMore показывает Retry вместо тихого конца списка
-      () => setPages(q => ({ ...q, busy: false, failed: true })),
+      () => {
+        if (genRef.current !== gen) return
+        setPages(q => ({ ...q, busy: false, failed: true }))
+      },
     )
   }, [])
 
-  return { items: pages.items, next: pages.next, hasMore: !!pages.next, busy: pages.busy, failed: pages.failed, loadMore }
+  useEffect(() => {
+    if (!loadAll || !pages.next || pages.busy || pages.failed || pages.pageCount >= maxPages) return
+    loadMore()
+  }, [loadAll, pages.next, pages.busy, pages.failed, pages.pageCount, maxPages, loadMore])
+
+  const loadingAll = loadAll && !!pages.next && !pages.failed && pages.pageCount < maxPages
+  return { items: pages.items, next: pages.next, hasMore: !!pages.next, busy: pages.busy, failed: pages.failed, loadingAll, loadMore }
 }

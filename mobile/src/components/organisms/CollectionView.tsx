@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Download, Eye, MoreVertical, Shuffle, X } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { ArrowDownAZ, Calendar, Download, Eye, ListOrdered, MoreVertical, Shuffle, X } from 'lucide-react'
 import { HeaderButton, PageHeader } from '../molecules/PageHeader'
 import { PinToggle, SaveToggle } from '../molecules/HeaderToggles'
 import { BottomSheet, SheetAction } from '../molecules/BottomSheet'
@@ -11,13 +11,32 @@ import { useLoad, usePages } from '../../hooks/useLoad'
 import { getCollection } from '../../api/source'
 import { playCollection } from '../../api/player'
 import { cancelBatch, collapseBatch, downloadBatch, useBatch } from '../../api/offline'
+import { settings, updateSettings } from '../../api/settings'
+import { isLikedCollectionId, sortTracksByAlbum, type TrackSortMode } from '../../utils/sortTracks'
 import { useNav, useOpenArtist } from '../../nav'
 import { t } from '../../i18n'
 import styles from './CollectionView.module.css'
 
 export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'playlist' }) {
+  const isLiked = kind === 'playlist' && isLikedCollectionId(id)
+  const likedSort = settings.use(s => s.likedSort)
+  const [localSort, setLocalSort] = useState<TrackSortMode>('default')
+  useEffect(() => { setLocalSort('default') }, [id])
+
+  const sortMode: TrackSortMode = kind === 'playlist' ? (isLiked ? likedSort : localSort) : 'default'
+  const setSortMode = (mode: TrackSortMode) => {
+    if (isLiked) updateSettings({ likedSort: mode })
+    else setLocalSort(mode)
+  }
+
   const col = useLoad(`collection:${id}`, () => getCollection(id, kind))
-  const { items, next, hasMore, busy, failed, loadMore } = usePages(col.data?.tracks)
+  const { items, next, hasMore, busy, failed, loadingAll, loadMore } = usePages(col.data?.tracks, {
+    loadAll: sortMode === 'album',
+  })
+  const displayItems = useMemo(
+    () => (sortMode === 'album' ? sortTracksByAlbum(items) : items),
+    [items, sortMode],
+  )
   const c = col.data
   const nav = useNav()
   const open = useOpenArtist()
@@ -25,7 +44,13 @@ export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'play
   const [menu, setMenu] = useState(false)
   const mine = !!batch && !batch.finished && batch.title === c?.title
 
-  const play = (shuffle: boolean, start = 0) => playCollection(id, { items, next }, shuffle, start)
+  const play = (shuffle: boolean, start = 0) =>
+    playCollection(
+      id,
+      { items: displayItems, next: sortMode === 'album' && !shuffle ? undefined : next },
+      shuffle,
+      start,
+    )
 
   return (
     <>
@@ -50,7 +75,32 @@ export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'play
           </div>
         </div>
       )}
-      {items.map((t, i) => <TrackRow key={t.videoId + i} track={t} showPlays onClick={() => play(false, i)} />)}
+      {c && kind === 'playlist' && items.length > 1 && (
+        <div className={styles.sortRow}>
+          <div className={styles.sortChips} role="group" aria-label={t('Sort')}>
+            <button
+              className={`${styles.sortChip} ${sortMode === 'default' ? styles.sortChipActive : ''}`}
+              aria-pressed={sortMode === 'default'}
+              onClick={() => setSortMode('default')}
+            >
+              {isLiked ? <Calendar size={15} /> : <ListOrdered size={15} />}
+              {t(isLiked ? 'By date' : 'Default order')}
+            </button>
+            <button
+              className={`${styles.sortChip} ${sortMode === 'album' ? styles.sortChipActive : ''}`}
+              aria-pressed={sortMode === 'album'}
+              onClick={() => setSortMode('album')}
+            >
+              <ArrowDownAZ size={15} />
+              {t('By album')}
+            </button>
+          </div>
+          {loadingAll && (
+            <span className={styles.sortStatus}>{t('Loading all tracks ({n})...', { n: items.length })}</span>
+          )}
+        </div>
+      )}
+      {displayItems.map((track, i) => <TrackRow key={track.videoId + i} track={track} showPlays onClick={() => play(false, i)} />)}
       {hasMore && <LoadMore onVisible={loadMore} busy={busy} failed={failed} />}
       {menu && c && (
         <BottomSheet onClose={() => setMenu(false)}>

@@ -7,7 +7,7 @@ import { listenDeepLinks } from './api/deeplink'
 import { applyTrackColors } from './utils/trackColors'
 import { getYT } from './api/yt'
 import { forgetAccount } from './api/music'
-import { useMode } from './api/source'
+import { clearYouTubeLiked, invalidateYouTubeLiked, useMode } from './api/source'
 import { resolveAutoMode, type AuthState } from './api/sourceMode'
 import { settings, updateSettings } from './api/settings'
 import { signOutYandex, yandexAccount } from './api/yandex'
@@ -217,6 +217,8 @@ export default function App() {
       .then(r => {
         getYT(r.cookies)
         setAuth(r.loggedIn ? 'in' : localStorage.getItem(GUEST) ? 'guest' : 'out')
+        if (r.loggedIn) invalidateYouTubeLiked()
+        else clearYouTubeLiked()
       })
   }, [])
 

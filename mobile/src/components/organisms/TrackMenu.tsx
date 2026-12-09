@@ -6,7 +6,7 @@ import { Cover } from '../atoms/Cover'
 import { ErrorState, Spinner } from '../atoms/Status'
 import { addToQueue, playList, playNext, playTrack, removeAt, setSleepAt, setStopAtTrackEnd, streamQuality, toggleLike, usePlayer } from '../../api/player'
 import { addToPlaylist, getPlaylistOptions } from '../../api/music'
-import { getPanelTrack, getRadio, isYandexId, setLike, useLikedSet } from '../../api/source'
+import { getPanelTrack, getRadio, isTrackLiked, isYandexId, setLike, useLikedSet } from '../../api/source'
 import { downloadTrack, removeDownload, useDownloadState } from '../../api/offline'
 import { LikeToggle, PinToggle } from '../molecules/HeaderToggles'
 import { useLoad } from '../../hooks/useLoad'
@@ -54,7 +54,7 @@ export function PlaylistPicker({ track, onDone, onPick }: { track: Track; onDone
  *  Закрепление приходит с элементом ленты (Top songs, полки), с самим треком (альбом, очередь) или из панели (fallback). */
 function useTrackState(track: Track, item?: MediaItem, fallback?: Track) {
   const { queue, index, liked } = usePlayer()
-  const likedIds = useLikedSet()
+  useLikedSet()
   const current = queue[index]?.videoId === track.videoId && liked != null
   // цель закрепления обязана быть тем же объектом, который лежит в кэше страниц, иначе PinToggle не сохранит состояние
   const pinTarget = useMemo(() => {
@@ -62,8 +62,9 @@ function useTrackState(track: Track, item?: MediaItem, fallback?: Track) {
     const source = track.pin ? track : fallback
     return source?.pin ? { pin: source.pin, pinned: item?.pinned ?? source.pinned } : null
   }, [item, track, fallback])
+  const effectiveTrack = fallback?.liked && !track.liked ? { ...track, liked: fallback.liked, likeTargetId: track.likeTargetId ?? fallback.likeTargetId } : track
   return {
-    liked: current ? liked : likedIds.has(track.videoId),
+    liked: current ? liked : isTrackLiked(effectiveTrack),
     toggleLike: current ? toggleLike : (v: boolean) => setLike(track.videoId, v),
     pinTarget,
   }

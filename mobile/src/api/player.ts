@@ -4,7 +4,7 @@ import { App as CapApp } from '@capacitor/app'
 import { getTracking, warmPoToken, type StreamInfo } from './yt'
 import type Hls from 'hls.js'
 import { dislike, getLastPlayed } from './music'
-import { emitLikeMutation, getPlaylistQueue, getRadio, isLiked, loadLiked, onLikeMutation, searchIn, setLike, setLikedLocal } from './source'
+import { emitLikeMutation, getPlaylistQueue, getRadio, isLiked, isTrackLiked, loadLiked, onLikeMutation, searchIn, setLike, setLikedLocal } from './source'
 import { createStreamLikeTracker } from './likeSync'
 import { mixRadio, pickMatch } from './matching'
 import { listenTick, pauseListen } from './history'
@@ -298,8 +298,12 @@ let listenRun = 0
  *  источник, и play() продолжает отсюда, а не с нуля */
 let lastLoad = { id: '', at: 0 }
 
-/** Сердце трека до ответа сервера: у Яндекса потока со статусом нет, «нет» известно сразу из множества лайков */
-const likeOf = (id: string): boolean | null => isLiked(id) || (isYandexId(id) ? false : null)
+/** Сердце трека до ответа сервера: учитываем кэш, наблюденные YT-лайки и track.liked; в офлайне/Яндексе не блокируем кнопку */
+const likeOf = (t: Track): boolean | null => {
+  if (isTrackLiked(t)) return true
+  if (isYandexId(t.videoId) || !navigator.onLine) return false
+  return null
+}
 
 async function load(index: number, autoplay = true, startAt = 0, fresh = false) {
   const t = state.queue[index]
@@ -312,7 +316,7 @@ async function load(index: number, autoplay = true, startAt = 0, fresh = false) 
   // до set(): он шлёт в шторку позицию, а пока чужой трек в элементе, она была бы от прежнего трека
   loadedId = ''
   // перерезолв того же трека (startAt) отрезок сохраняет
-  set({ index, loading: true, error: null, liked: likeOf(t.videoId), playing: false, fromElsewhere: false, ...(startAt ? {} : { abLoop: null }) })
+  set({ index, loading: true, error: null, liked: likeOf(t), playing: false, fromElsewhere: false, ...(startAt ? {} : { abLoop: null }) })
   // хвост очереди зависит только от очереди: не ждём потока, иначе при битом треке радио не придёт вовсе
   extendWithRadio()
   updateSession(t)
@@ -327,14 +331,20 @@ async function load(index: number, autoplay = true, startAt = 0, fresh = false) 
   const tracking = navigator.onLine && !isYandexId(t.videoId) && (getOverride(t.videoId) || localStream(t.videoId)) ? getTracking(t.videoId).catch(() => null) : null
   // статус лайка приходит со ссылкой, не ждем старта звука; у заготовленного следующего трека он есть сразу
   Promise.resolve(tracking ?? stream).then(tr => {
-    if (!tr || token !== loadToken) return
-    const { liked } = likeTracker.resolveIncomingLike(t.videoId, likeVer, tr.liked)
-    if (liked == null) return
+    if (token !== loadToken) return
+    const { liked } = likeTracker.resolveIncomingLike(t.videoId, likeVer, tr ? tr.liked : null)
+    if (liked == null) {
+      // Если сервер не прислал LikeButton или трекинг не удался, не оставляем кнопку сердца навечно заблокированной
+      if (state.liked == null) set({ liked: isTrackLiked(t) })
+      return
+    }
     likeSeen = true
     set({ liked })
     // строки списков берут сердечко из общего множества: без этого оно гаснет, когда трек перестал играть
     setLikedLocal(t.videoId, liked)
-  }, () => {})
+  }, () => {
+    if (token === loadToken && state.liked == null) set({ liked: isTrackLiked(t) })
+  })
   await fadeOut()
   if (token !== loadToken) return
   // учёт нового трека может прийти позже старта: хвост прежнего отправляем сейчас, чтобы он не ушёл с новыми позициями
@@ -563,7 +573,7 @@ export async function adoptLastPlayed() {
   updateSession(top)
   // позиция в шторке осталась от прежнего трека, а syncPosition без загруженного источника молчит
   if (top.duration) MediaSession.setPositionState({ duration: top.duration, position: 0, playbackRate: 1 }).catch(() => {})
-  set({ queue, index, error: null, liked: likeOf(top.videoId), abLoop: null, fromElsewhere: true })
+  set({ queue, index, error: null, liked: likeOf(top), abLoop: null, fromElsewhere: true })
   // прогрев на старте (setTimeout ниже) достался прежнему треку, а первый тап «play» запустит этот
   if (navigator.onLine) resolve(top).then(warmConnection, () => {})
 }
@@ -717,11 +727,10 @@ export function dislikeCurrent() {
   const t = current()
   // у Яндекса дизлайка нет (вне объема)
   if (!t || isYandexId(t.videoId)) return
-  // сервер лайк снимает вместе с дизлайком, поэтому в множество строк и кэш потоков пишем сами
-  dislike(t.videoId).then(() => {
-    setLikedLocal(t.videoId, false)
-    emitLikeMutation(t.videoId, false)
-  }).catch(() => {})
+  // Сразу фиксируем снятие лайка как явную пользовательскую мутацию, чтобы VLLM/кэш не вернули его обратно
+  setLikedLocal(t.videoId, false, true)
+  emitLikeMutation(t.videoId, false)
+  dislike(t.videoId).catch(() => {})
   next()
 }
 
@@ -733,7 +742,7 @@ export async function toggleLike() {
   try {
     await setLike(t.videoId, liked)
   } catch {
-    if (current()?.videoId === t.videoId) set({ liked: !liked })
+    // setLike сам откатывает последнюю мутацию через emitLikeMutation, если не было более нового клика
   }
 }
 
@@ -991,7 +1000,12 @@ connection?.addEventListener('change', () => {
 // Поток восстановленного трека и соединение с ним тоже заранее: первый тап «play» стартует сразу
 setTimeout(() => {
   warmPoToken()
-  if (navigator.onLine) loadLiked().catch(() => {})
+  if (navigator.onLine) {
+    loadLiked().then(() => {
+      const cur = current()
+      if (cur && state.liked == null && isTrackLiked(cur)) set({ liked: true })
+    }, () => {})
+  }
   const t = current()
   if (t && navigator.onLine) resolve(t).then(warmConnection, () => {})
 }, 3000)

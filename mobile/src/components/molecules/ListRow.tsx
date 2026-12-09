@@ -4,7 +4,7 @@ import { StrictPlayIcon } from '../atoms/StrictPlayIcon'
 import { useNav, useOpenItem } from '../../nav'
 import { longPress, warmCover } from '../../hooks/gestures'
 import { toggle, usePlayer, useProgress } from '../../api/player'
-import { isYandexId, useLikedSet, useMode } from '../../api/source'
+import { isTrackLiked, isYandexId, useLikedSet, useMode } from '../../api/source'
 import { YandexIcon } from '../atoms/YandexIcon'
 import { parsePlays } from '../../utils/popular'
 import { HeartGlyph } from './HeaderToggles'
@@ -76,12 +76,13 @@ function MoreButton({ track, item }: { track: Track; item?: MediaItem }) {
   )
 }
 
-/** Лайк трека: у играющего состояние знает плеер, у остальных — кэшированное множество лайкнутых id */
+/** Лайк трека: у играющего состояние знает плеер, у остальных - кэш, наблюденные YT-лайки и track.liked */
 function useLiked(track: Track) {
   const { queue, index, liked } = usePlayer()
-  const likedIds = useLikedSet()
+  // подписка нужна, чтобы строка перерисовывалась при синхронизации/мутации лайков
+  useLikedSet()
   const current = queue[index]?.videoId === track.videoId && liked != null
-  return { on: current ? liked : likedIds.has(track.videoId), current }
+  return { on: current ? liked : isTrackLiked(track), current }
 }
 
 const POPULARITY_LABEL = { popular: 'Popular', hot: 'Hit', top: 'Top hit' } as const

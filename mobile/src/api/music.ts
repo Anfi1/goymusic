@@ -7,7 +7,7 @@ import { persisted } from './persisted'
 import { t } from '../i18n'
 import { parsePlays, popularityOf } from '../utils/popular'
 import { normalize } from './matching'
-import { loadStoredLikedIds, mergeLikedPage, saveStoredLikedIds } from './likeSync'
+import { loadStoredLikedIds, mergeLikedPage, resolveTrackLiked, saveStoredLikedIds } from './likeSync'
 import {
   fetchChannelUploadsCollection,
   fetchChannelUploadsQueue,
@@ -111,8 +111,9 @@ export function toTrack(x: any, fallback: Partial<Track> = {}): Track | null {
   const subtitle = text(x.subtitle) || flex(x, 1)
   const { pin, pinned } = pinOf(x.menu)
   const liked = likedOf(x.menu)
+  const likeTargetId = likeTargetOf(x.menu)
   // строки рисуют сердечко из общего множества: старых лайков нет в первой странице плейлиста лайков
-  if (liked) setLikedLocal(videoId, true)
+  if (liked) observeLiked(videoId, likeTargetId)
   return {
     videoId,
     title: text(x.title) || flex(x, 0),
@@ -127,7 +128,8 @@ export function toTrack(x: any, fallback: Partial<Track> = {}): Track | null {
     duration: seconds(x.duration?.text ?? '')
       || seconds(x.flex_columns?.[1]?.title?.runs?.map((r: any) => r.text).find((t: string) => seconds(t)) ?? '')
       || seconds(text(x.fixed_columns?.[0]?.title)),
-    liked: liked ?? likedIn(videoId),
+    liked: liked === true ? (localLikeMutations.get(videoId) ?? true) : likedIn(videoId, likeTargetId),
+    likeTargetId,
     plays: playsOf(x),
     pin,
     pinned,
@@ -184,6 +186,11 @@ const likedOf = (menu: any): boolean | undefined => {
   if (menu?.top_level_buttons?.some((b: any) => b.like_status === 'LIKE')) return true
   const icon = toggle(menu, /FAVORITE$/)?.icon_type
   return icon ? icon === 'UNFAVORITE' : undefined
+}
+
+const likeTargetOf = (menu: any): string | undefined => {
+  const btn = menu?.top_level_buttons?.find((b: any) => typeof b?.target?.video_id === 'string' && b.target.video_id)
+  return btn?.target?.video_id
 }
 
 const items = (list: any[] | undefined) => (list ?? []).map(toItem).filter((i): i is MediaItem => !!i)
@@ -515,7 +522,9 @@ let likedIds = loadStoredLikedIds(safeStorage(), LIKED_STORAGE_KEY)
 let likedLoaded = false
 let likedFetch: Promise<void> | null = null
 let likedRun = 0
+const observedYtLikedIds = new Set<string>()
 const localLikeMutations = new Map<string, boolean>()
+const likeRequestSeq = new Map<string, number>()
 const likedListeners = new Set<() => void>()
 
 // снимок меняется ссылкой: useSyncExternalStore перерисовывает подписчиков только по новому объекту
@@ -526,6 +535,56 @@ const publishLiked = (ids: Set<string>, persist = false) => {
 }
 const subscribeLiked = (l: () => void) => { likedListeners.add(l); return () => { likedListeners.delete(l) } }
 
+/** Наблюденный лайк с YouTube (альбом, поиск, страница артиста): не перебивает явное локальное снятие лайка */
+export function observeLiked(videoId: string, likeTargetId?: string): void {
+  if (!videoId) return
+  if (localLikeMutations.get(videoId) === false) return
+  if (likeTargetId && localLikeMutations.get(likeTargetId) === false) return
+
+  let changed = false
+  observedYtLikedIds.add(videoId)
+  if (!likedIds.has(videoId)) changed = true
+  if (likeTargetId && likeTargetId !== videoId) {
+    observedYtLikedIds.add(likeTargetId)
+    if (!likedIds.has(likeTargetId)) changed = true
+  }
+  if (!changed) return
+  const next = new Set(likedIds)
+  next.add(videoId)
+  if (likeTargetId) next.add(likeTargetId)
+  publishLiked(next, true)
+}
+
+/** Пакетная фиксация YT-лайков из результатов поиска и подсказок */
+export function observeTrackLikes(list: readonly Track[]): void {
+  const toAdd: string[] = []
+  for (const track of list) {
+    if (track.liked !== true || !track.videoId) continue
+    if (localLikeMutations.get(track.videoId) === false) continue
+    if (track.likeTargetId && localLikeMutations.get(track.likeTargetId) === false) continue
+    observedYtLikedIds.add(track.videoId)
+    if (!likedIds.has(track.videoId)) toAdd.push(track.videoId)
+    if (track.likeTargetId && track.likeTargetId !== track.videoId) {
+      observedYtLikedIds.add(track.likeTargetId)
+      if (!likedIds.has(track.likeTargetId)) toAdd.push(track.likeTargetId)
+    }
+  }
+  if (!toAdd.length) return
+  const next = new Set(likedIds)
+  for (const id of toAdd) next.add(id)
+  publishLiked(next, true)
+}
+
+/** Очистить YT-лайки при подтвержденном выходе / гостевом режиме (не на стартовой гонке до загрузки кук) */
+export function clearLiked(): void {
+  likedRun++
+  likedFetch = null
+  likedLoaded = false
+  observedYtLikedIds.clear()
+  localLikeMutations.clear()
+  if (likedIds.size > 0) publishLiked(new Set(), true)
+}
+
 /** Плейлист лайков читаем постранично в фоне: первая страница публикуется сразу, остальные догружаются следом. */
 export const loadLiked = () => likedFetch ??= (async () => {
   const run = ++likedRun
@@ -533,9 +592,8 @@ export const loadLiked = () => likedFetch ??= (async () => {
     const yt = await getYT()
     if (run !== likedRun) return
     if (!yt.session.logged_in) {
-      likedLoaded = false
-      localLikeMutations.clear()
-      publishLiked(new Set(), true)
+      // Не фиксируем пустой промис и не стираем кэш: куки AuthBridge могли еще не успеть подтянуться
+      likedFetch = null
       return
     }
     const c = await getCollection(LIKED_PLAYLIST, 'playlist')
@@ -548,11 +606,23 @@ export const loadLiked = () => likedFetch ??= (async () => {
 
     while (page && pages < MAX_LIKED_PAGES) {
       pages++
-      const pageIds = page.items.map(t => t.videoId).filter(Boolean)
-      for (const id of pageIds) fetched.add(id)
+      const pageIds: string[] = []
+      for (const item of page.items) {
+        if (item.videoId) {
+          pageIds.push(item.videoId)
+          fetched.add(item.videoId)
+        }
+        if (item.likeTargetId && item.likeTargetId !== item.videoId) {
+          pageIds.push(item.likeTargetId)
+          fetched.add(item.likeTargetId)
+        }
+      }
       const hasNext = typeof page.next === 'function'
       complete = !hasNext
-      publishLiked(mergeLikedPage(likedIds, pageIds, localLikeMutations, complete, fetched), true)
+      publishLiked(
+        mergeLikedPage(likedIds, pageIds, localLikeMutations, complete, fetched, observedYtLikedIds),
+        true,
+      )
       if (!hasNext) break
       try {
         page = await page.next!()
@@ -573,19 +643,38 @@ export function useLikedSet(): ReadonlySet<string> {
   return useSyncExternalStore(subscribeLiked, () => likedIds)
 }
 
-/** Лайкнут ли трек: до загрузки плейлиста лайков опирается на кэш localStorage */
-export const isLiked = (videoId: string): boolean => likedIds.has(videoId)
+/** Лайкнут ли трек по id: до загрузки плейлиста лайков опирается на кэш localStorage и наблюденные YT-лайки */
+export const isLiked = (videoId: string): boolean => {
+  if (localLikeMutations.has(videoId)) return localLikeMutations.get(videoId)!
+  return likedIds.has(videoId)
+}
+
+/** Лайкнут ли объект трека: учитывает локальные мутации, кэш/VLLM, likeTargetId и факт track.liked с YouTube */
+export const isTrackLiked = (track: Pick<Track, 'videoId' | 'likeTargetId' | 'liked'>): boolean =>
+  resolveTrackLiked(track, likedIds, localLikeMutations)
 
 /** Забыть кэш и перечитать плейлист лайков: смена аккаунта, обновление экрана. Прежние id
  *  остаются видны до ответа, чтобы сердечки не мигали. Логин и выход перезагружают приложение целиком */
 export const invalidateLiked = (): void => { likedFetch = null; loadLiked() }
 
 /** Лайк для toTrack/toItem: пока плейлист не пришел, состояние неизвестно, и «не лайкнуто» врать нельзя */
-const likedIn = (videoId: string): boolean | undefined => (likedLoaded ? likedIds.has(videoId) : undefined)
+const likedIn = (videoId: string, likeTargetId?: string): boolean | undefined => {
+  if (localLikeMutations.has(videoId)) return localLikeMutations.get(videoId)
+  if (likeTargetId && localLikeMutations.has(likeTargetId)) return localLikeMutations.get(likeTargetId)
+  if (likedIds.has(videoId) || (likeTargetId && likedIds.has(likeTargetId))) return true
+  return likedLoaded ? false : undefined
+}
 
 /** Поставить или снять лайк в множестве без запроса: сервер уже знает (например, дизлайк снял его сам) */
 export function setLikedLocal(videoId: string, liked: boolean, userAction = false): void {
-  if (userAction) localLikeMutations.set(videoId, liked)
+  if (userAction) {
+    localLikeMutations.set(videoId, liked)
+  } else if (localLikeMutations.has(videoId) && localLikeMutations.get(videoId) !== liked) {
+    // Не даем устаревшему ответу сервера перезаписать явный локальный клик пользователя
+    return
+  }
+  if (liked) observedYtLikedIds.add(videoId)
+  else observedYtLikedIds.delete(videoId)
   if (likedIds.has(videoId) === liked) return
   const ids = new Set(likedIds)
   liked ? ids.add(videoId) : ids.delete(videoId)
@@ -596,7 +685,14 @@ export function setLikedLocal(videoId: string, liked: boolean, userAction = fals
 export async function setLike(target: string | { playlistId: string }, liked: boolean): Promise<void> {
   const trackId = typeof target === 'string' ? target : null
   const prevLiked = trackId ? likedIds.has(trackId) : false
-  if (trackId) setLikedLocal(trackId, liked, true)
+  const prevHasMutation = trackId ? localLikeMutations.has(trackId) : false
+  const prevMutation = trackId ? localLikeMutations.get(trackId) : undefined
+  const prevObserved = trackId ? observedYtLikedIds.has(trackId) : false
+  const seq = trackId ? ((likeRequestSeq.get(trackId) ?? 0) + 1) : 0
+  if (trackId) {
+    likeRequestSeq.set(trackId, seq)
+    setLikedLocal(trackId, liked, true)
+  }
   try {
     const yt = await getYT()
     // не yt.interact.like: youtubei.js 17 шлет target строкой, сервер отвечает 400
@@ -605,7 +701,17 @@ export async function setLike(target: string | { playlistId: string }, liked: bo
       client: 'YTMUSIC',
     })
   } catch (e) {
-    if (trackId) setLikedLocal(trackId, prevLiked, true)
+    if (trackId && likeRequestSeq.get(trackId) === seq) {
+      if (prevHasMutation && prevMutation !== undefined) localLikeMutations.set(trackId, prevMutation)
+      else localLikeMutations.delete(trackId)
+      if (prevObserved) observedYtLikedIds.add(trackId)
+      else observedYtLikedIds.delete(trackId)
+      if (likedIds.has(trackId) !== prevLiked) {
+        const ids = new Set(likedIds)
+        prevLiked ? ids.add(trackId) : ids.delete(trackId)
+        publishLiked(ids, true)
+      }
+    }
     throw e
   }
 }

@@ -13,8 +13,10 @@ export interface Track {
   duration: number
   /** 30-секундный отрывок SoundCloud вместо полного трека (нет Go+) */
   preview?: boolean
-  /** лайк песни: из множества лайкнутых id (useLikedSet), пока плейлист лайков не загружен — undefined */
+  /** лайк песни: из ответа YouTube или множества лайкнутых id (useLikedSet) */
   liked?: boolean
+  /** альтернативный videoId цели лайка из LikeButton (у видео/треков-дублей YouTube может отличаться от videoId) */
+  likeTargetId?: string
   /** токены закрепления в «Listen again», если элемент можно закрепить */
   pin?: MediaItem['pin']
   pinned?: boolean

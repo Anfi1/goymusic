@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { createStreamLikeTracker, loadStoredLikedIds, mergeLikedPage, saveStoredLikedIds } from './likeSync.ts'
+import { createStreamLikeTracker, loadStoredLikedIds, mergeLikedPage, resolveTrackLiked, saveStoredLikedIds } from './likeSync.ts'
 
 describe('createStreamLikeTracker', () => {
   it('patches cached stream so switching back and forth keeps the like', () => {
@@ -32,6 +32,23 @@ describe('createStreamLikeTracker', () => {
 
     const resolved = tracker.resolveIncomingLike('labyrinth', startedVer, true)
     assert.deepEqual(resolved, { liked: true, stale: false })
+  })
+
+  it('ignores stale subsequent /next INDIFFERENT within sticky window after local like', () => {
+    let clock = 10_000
+    const tracker = createStreamLikeTracker(() => clock, 60_000)
+
+    tracker.recordMutation('trackA', true)
+    // Запрос /next стартовал уже после клика (версия совпадает), но YouTube еще отдает старый INDIFFERENT
+    const startedVer = tracker.versionOf('trackA')
+    clock += 5_000
+
+    assert.deepEqual(tracker.resolveIncomingLike('trackA', startedVer, false), { liked: true, stale: true })
+    // Как только сервер догнал, ответ принимается как свежий
+    assert.deepEqual(tracker.resolveIncomingLike('trackA', startedVer, true), { liked: true, stale: false })
+    // После истечения окна защиты серверному ответу снова можно верить
+    clock += 65_000
+    assert.deepEqual(tracker.resolveIncomingLike('trackA', startedVer, false), { liked: false, stale: false })
   })
 
   it('rolls back cleanly if like request fails and user did not toggle again', () => {
@@ -76,6 +93,44 @@ describe('mergeLikedPage', () => {
     const next = mergeLikedPage(new Set(['cachedOlderLike']), ['recent1'], new Map(), false)
     assert.equal(next.has('cachedOlderLike'), true)
     assert.equal(next.has('recent1'), true)
+  })
+
+  it('preserves observed YT likes across complete VLLM sync unless explicitly unliked', () => {
+    const observed = new Set(['ytAlbumLike', 'unlikedByUser'])
+    const mutations = new Map<string, boolean>([['unlikedByUser', false]])
+    const allFetched = new Set(['vllmTrack'])
+    const next = mergeLikedPage(new Set(['staleOld']), ['vllmTrack'], mutations, true, allFetched, observed)
+
+    assert.equal(next.has('vllmTrack'), true)
+    assert.equal(next.has('ytAlbumLike'), true)
+    assert.equal(next.has('unlikedByUser'), false)
+    assert.equal(next.has('staleOld'), false)
+  })
+
+  it('does not wipe non-empty cache when VLLM returns an empty response', () => {
+    const next = mergeLikedPage(new Set(['existing1', 'existing2']), [], new Map(), true, new Set())
+    assert.equal(next.has('existing1'), true)
+    assert.equal(next.has('existing2'), true)
+  })
+})
+
+describe('resolveTrackLiked', () => {
+  it('trusts YouTube track.liked when not synced yet, but local unlike always overrides', () => {
+    const emptySet = new Set<string>()
+    assert.equal(resolveTrackLiked({ videoId: 'a', liked: true }, emptySet), true)
+    assert.equal(resolveTrackLiked({ videoId: 'a', liked: false }, emptySet), false)
+    assert.equal(resolveTrackLiked({ videoId: 'a', liked: true }, emptySet, new Map([['a', false]])), false)
+  })
+
+  it('matches counterpart likeTargetId in synced/observed set and local mutations', () => {
+    assert.equal(
+      resolveTrackLiked({ videoId: 'omv1', likeTargetId: 'atv1' }, new Set(['atv1'])),
+      true,
+    )
+    assert.equal(
+      resolveTrackLiked({ videoId: 'omv1', likeTargetId: 'atv1', liked: true }, new Set(['atv1']), new Map([['atv1', false]])),
+      false,
+    )
   })
 })
 

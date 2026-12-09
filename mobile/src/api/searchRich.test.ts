@@ -8,6 +8,7 @@ import {
   parseYandexBest,
   parseYandexSearch,
   parseYandexSuggestions,
+  parseYouTubeListItem,
   parseYouTubeRichSuggestions,
   parseYouTubeSearch,
   parseYouTubeTopResult,
@@ -486,5 +487,38 @@ describe('search history and suggestion merging', () => {
     assert.equal(queries[0].fromHistory, true)
     assert.equal(queries[0].text, 'Daft Punk')
     assert.equal(entities.length, 1)
+  })
+
+  it('extracts YouTube like_status and likeTargetId from search items and top result menus', () => {
+    const listItem = parseYouTubeListItem({
+      item_type: 'song',
+      video_id: 'song123',
+      title: { text: 'Liked Song' },
+      artists: [{ name: 'Artist', channel_id: 'UC123' }],
+      menu: {
+        top_level_buttons: [
+          { like_status: 'LIKE', target: { video_id: 'atv123' } },
+        ],
+      },
+    })
+    assert.equal(listItem?.item.liked, true)
+    assert.equal(listItem?.item.track?.liked, true)
+    assert.equal(listItem?.item.track?.likeTargetId, 'atv123')
+
+    const rawTopResult = parseYouTubeTopResult({
+      title: { runs: [{ text: 'Raw Liked Song' }] },
+      subtitle: { runs: [{ text: 'Song' }, { text: ' • ' }, { text: 'Artist' }] },
+      onTap: { watchEndpoint: { videoId: 'rawSong1' } },
+      menu: {
+        menuRenderer: {
+          topLevelButtons: [
+            { likeButtonRenderer: { likeStatus: 'LIKE', target: { videoId: 'rawAtv1' } } },
+          ],
+        },
+      },
+    })
+    assert.equal(rawTopResult?.item.liked, true)
+    assert.equal(rawTopResult?.item.track?.liked, true)
+    assert.equal(rawTopResult?.item.track?.likeTargetId, 'rawAtv1')
   })
 })
