@@ -1,6 +1,6 @@
 {
   "name": "goymusic",
-  "version": "7.1.39",
+  "version": "7.1.40",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
