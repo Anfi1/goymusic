@@ -8,6 +8,7 @@ import { t } from '../i18n'
 import { parsePlays, popularityOf } from '../utils/popular'
 import { normalize } from './matching'
 import { loadStoredLikedIds, mergeLikedPage, resolveTrackLiked, saveStoredLikedIds } from './likeSync'
+import { parseLibraryBrowseResponse } from './libraryParser'
 import {
   fetchChannelUploadsCollection,
   fetchChannelUploadsQueue,
@@ -287,11 +288,36 @@ export async function getSuggestions(query: string): Promise<string[]> {
 
 export async function getLibrary(): Promise<Page<MediaItem>> {
   const yt = await getYT()
-  const wrap = (lib: any): Page<MediaItem> => ({
-    items: items(lib.contents?.flatMap((c: any) => c.contents ?? c.items ?? [])),
-    next: lib.has_continuation ? async () => wrap(await lib.getContinuation()) : undefined,
+  if (!yt.session.logged_in) {
+    throw new Error('You must be signed in to view your library.')
+  }
+  const seen = new Set<string>()
+  const wrap = (page: any): Page<MediaItem> => {
+    const { rawItems, continuation } = parseLibraryBrowseResponse(page)
+    const unique = items(rawItems).filter(item => {
+      const key = `${item.kind}:${item.id}`
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    return {
+      items: unique,
+      next: continuation
+        ? async () => {
+            const nextPage = typeof continuation === 'string'
+              ? await yt.actions.execute('/browse', { client: 'YTMUSIC', continuation, parse: true })
+              : await continuation.endpoint.call(yt.actions, { client: 'YTMUSIC', parse: true })
+            return wrap(nextPage)
+          }
+        : undefined,
+    }
+  }
+  const initial = await yt.actions.execute('/browse', {
+    browseId: 'FEmusic_library_landing',
+    client: 'YTMUSIC',
+    parse: true,
   })
-  return wrap(await yt.music.getLibrary())
+  return wrap(initial)
 }
 
 export async function getCollection(id: string, kind: 'album' | 'playlist'): Promise<Collection> {

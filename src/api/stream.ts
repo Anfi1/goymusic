@@ -334,10 +334,14 @@ export async function getStreamUrl(videoId: string, forceBypassCache: boolean = 
             (async () => {
                 try {
                     const songsPath = await (window as any).bridge.getSongsPath();
+                    const scToken = override.sourceUrl.includes('soundcloud.com') && typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
+                        ? (localStorage.getItem('sc-oauth-token') || '')
+                        : '';
                     const res = await (window as any).bridge.pyCall('download_track', {
                         url: override.sourceUrl,
                         videoId: override.videoId,
                         songsPath,
+                        token: scToken || undefined,
                         callId: createCallId(),
                     });
                     if (res.status === 'ok') {

@@ -17,6 +17,7 @@ import { player } from '../../api/player';
 import { requestPrefetch, cancelPrefetchRequest } from '../../api/stream';
 import { getAlbumLink } from '../../api/trackLink';
 import { playlistQueryKey, usePlaylist, PlaylistType } from '../../hooks/usePlaylist';
+import { mergeAlbumSortedTracks, sortLikedTracksByAlbum } from '../../utils/sortLikedTracks';
 import { likedSyncLabel } from '../../api/likedManager';
 import { likedStore } from '../../api/likedStore';
 import { LOCAL_PLAYLIST_ID } from '../../api/localOverrides';
@@ -841,6 +842,9 @@ export const MainView = memo<MainViewProps>(({
   const mergedLikedTracks = useMemo(() => {
     if (showSkeletons && !isDeckAlbum) return Array(20).fill({});
     if (!isLikedSongsView || yandexLikedTracks.length === 0) return playlistTracks;
+    if (sortMode === 'album') {
+      return mergeAlbumSortedTracks(playlistTracks, sortLikedTracksByAlbum(yandexLikedTracks));
+    }
     // Оба списка уже отсортированы по дате лайка (свежие сверху), поэтому сливаем их
     // слиянием, а не склейкой -- иначе весь Яндекс оказывался в хвосте под YouTube.
     // У YT-треков даты в этом списке нет: держим их порядок, подставляя дату
@@ -854,7 +858,7 @@ export const MainView = memo<MainViewProps>(({
       else merged.push(yandexLikedTracks[j++]);
     }
     return [...merged, ...playlistTracks.slice(i), ...yandexLikedTracks.slice(j)];
-  }, [showSkeletons, isDeckAlbum, playlistTracks, isLikedSongsView, yandexLikedTracks, ytLikedAt]);
+  }, [showSkeletons, isDeckAlbum, playlistTracks, isLikedSongsView, yandexLikedTracks, ytLikedAt, sortMode]);
 
   // Доступные источники: выключенная интеграция не должна ни показывать свою кнопку,
   // ни оставлять свои треки в списке (в кэше лайков они остаются и после отключения).

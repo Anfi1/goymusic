@@ -11,6 +11,7 @@ import { scLikedManager } from '../api/scLikedManager';
 import { hydrateTracksLikeStatus, observeServerLikedTracks, useLikedLookup } from '../api/likedIndex';
 import { tracksStore } from '../api/tracks';
 import { LOCAL_PLAYLIST_ID, getAllOverrides, onOverrideChanged } from '../api/localOverrides';
+import { sortLikedTracksByAlbum } from '../utils/sortLikedTracks';
 
 export type PlaylistType = 'liked' | 'playlist' | 'album';
 export type SortMode = 'date' | 'album';
@@ -328,31 +329,11 @@ export const usePlaylist = (type: PlaylistType, id?: string) => {
     if (!isLiked || localTracks.length === 0) return baseTracks;
 
     const indexMap = new Map<string, number>();
-    const lowerAlbumMap = new Map<string, string>();
-    
     for (let i = 0; i < localTracks.length; i++) {
-      const track = localTracks[i].track;
-      indexMap.set(track.id, localTracks[i].originalIndex);
-      if (track.album && !lowerAlbumMap.has(track.album)) {
-        lowerAlbumMap.set(track.album, track.album.toLowerCase());
-      }
+      indexMap.set(localTracks[i].track.id, localTracks[i].originalIndex);
     }
 
-    return [...baseTracks].sort((a, b) => {
-      const albumA = a.album;
-      const albumB = b.album;
-      if (!albumA && albumB) return 1;
-      if (albumA && !albumB) return -1;
-      if (!albumA && !albumB) return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
-      
-      const lowerA = lowerAlbumMap.get(albumA!) || '';
-      const lowerB = lowerAlbumMap.get(albumB!) || '';
-      
-      if (lowerA < lowerB) return -1;
-      if (lowerA > lowerB) return 1;
-      
-      return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
-    });
+    return sortLikedTracksByAlbum(baseTracks, indexMap);
   }, [baseTracks, localTracks, isLiked]);
 
   const allTracks = sortMode === 'album' ? albumSortedTracks : baseTracks;

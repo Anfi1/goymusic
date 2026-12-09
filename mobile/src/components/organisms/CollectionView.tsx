@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowDownAZ, Calendar, Download, Eye, ListOrdered, MoreVertical, Shuffle, X } from 'lucide-react'
+import { ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpZA, Calendar, Download, Eye, ListOrdered, MoreVertical, Shuffle, X } from 'lucide-react'
 import { HeaderButton, PageHeader } from '../molecules/PageHeader'
 import { PinToggle, SaveToggle } from '../molecules/HeaderToggles'
 import { BottomSheet, SheetAction } from '../molecules/BottomSheet'
@@ -12,14 +12,14 @@ import { getCollection } from '../../api/source'
 import { playCollection } from '../../api/player'
 import { cancelBatch, collapseBatch, downloadBatch, useBatch } from '../../api/offline'
 import { settings, updateSettings } from '../../api/settings'
-import { isLikedCollectionId, sortTracksByAlbum, type TrackSortMode } from '../../utils/sortTracks'
+import { isAlbumSortMode, isLikedCollectionId, normalizeTrackSortMode, sortTracks, type TrackSortMode } from '../../utils/sortTracks'
 import { useNav, useOpenArtist } from '../../nav'
 import { t } from '../../i18n'
 import styles from './CollectionView.module.css'
 
 export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'playlist' }) {
   const isLiked = kind === 'playlist' && isLikedCollectionId(id)
-  const likedSort = settings.use(s => s.likedSort)
+  const likedSort = normalizeTrackSortMode(settings.use(s => s.likedSort))
   const [localSort, setLocalSort] = useState<TrackSortMode>('default')
   useEffect(() => { setLocalSort('default') }, [id])
 
@@ -28,14 +28,16 @@ export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'play
     if (isLiked) updateSettings({ likedSort: mode })
     else setLocalSort(mode)
   }
+  const onDateChip = () => setSortMode(sortMode === 'default' ? 'date-asc' : 'default')
+  const onAlbumChip = () => setSortMode(sortMode === 'album-asc' ? 'album-desc' : 'album-asc')
 
   const col = useLoad(`collection:${id}`, () => getCollection(id, kind))
   const { items, next, hasMore, busy, failed, loadingAll, loadMore } = usePages(col.data?.tracks, {
-    loadAll: sortMode === 'album',
+    loadAll: sortMode !== 'default',
   })
   const displayItems = useMemo(
-    () => (sortMode === 'album' ? sortTracksByAlbum(items) : items),
-    [items, sortMode],
+    () => sortTracks(items, sortMode, { reverseWithinAlbum: isLiked }),
+    [items, sortMode, isLiked],
   )
   const c = col.data
   const nav = useNav()
@@ -47,7 +49,7 @@ export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'play
   const play = (shuffle: boolean, start = 0) =>
     playCollection(
       id,
-      { items: displayItems, next: sortMode === 'album' && !shuffle ? undefined : next },
+      { items: displayItems, next: sortMode !== 'default' && !shuffle ? undefined : next },
       shuffle,
       start,
     )
@@ -79,20 +81,22 @@ export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'play
         <div className={styles.sortRow}>
           <div className={styles.sortChips} role="group" aria-label={t('Sort')}>
             <button
-              className={`${styles.sortChip} ${sortMode === 'default' ? styles.sortChipActive : ''}`}
-              aria-pressed={sortMode === 'default'}
-              onClick={() => setSortMode('default')}
+              className={`${styles.sortChip} ${!isAlbumSortMode(sortMode) ? styles.sortChipActive : ''}`}
+              aria-pressed={!isAlbumSortMode(sortMode)}
+              onClick={onDateChip}
             >
               {isLiked ? <Calendar size={15} /> : <ListOrdered size={15} />}
               {t(isLiked ? 'By date' : 'Default order')}
+              {!isAlbumSortMode(sortMode) && (sortMode === 'date-asc' ? <ArrowUp size={14} /> : <ArrowDown size={14} />)}
             </button>
             <button
-              className={`${styles.sortChip} ${sortMode === 'album' ? styles.sortChipActive : ''}`}
-              aria-pressed={sortMode === 'album'}
-              onClick={() => setSortMode('album')}
+              className={`${styles.sortChip} ${isAlbumSortMode(sortMode) ? styles.sortChipActive : ''}`}
+              aria-pressed={isAlbumSortMode(sortMode)}
+              onClick={onAlbumChip}
             >
-              <ArrowDownAZ size={15} />
+              {sortMode === 'album-desc' ? <ArrowUpZA size={15} /> : <ArrowDownAZ size={15} />}
               {t('By album')}
+              {isAlbumSortMode(sortMode) && (sortMode === 'album-desc' ? <ArrowUp size={14} /> : <ArrowDown size={14} />)}
             </button>
           </div>
           {loadingAll && (

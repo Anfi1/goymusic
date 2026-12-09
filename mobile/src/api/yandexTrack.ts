@@ -20,12 +20,14 @@ export const knownLoudness = (id: string) => loudness.get(id)
 export const cover = (uri?: string, size = '400x400') => (uri ? 'https://' + uri.replace('%%', size) : '')
 
 export function toYandexTrack(raw: RawTrack): Track {
-  const album = raw.albums?.[0]
+  const album = raw.albums?.[0] as (NonNullable<RawTrack['albums']>[number] & { trackPosition?: { volume?: number; index?: number } }) | undefined
   const artists = (raw.artists ?? []).map(a => ({ name: a.name, id: yandexId(a.id) }))
   // у треков из волны своя обложка часто пустая, обложка альбома надёжнее
   const thumbnail = cover(raw.coverUri || raw.ogImage || album?.coverUri || album?.ogImage)
   // r128.i в LUFS, шкала приложения целится в -7 LUFS (loudness.gainFor)
   if (raw.r128?.i != null) loudness.set(String(raw.id), raw.r128.i + 7)
+  const tp = album?.trackPosition
+  const albumTrackNumber = typeof tp?.index === 'number' ? ((tp.volume ?? 1) * 10000) + tp.index : undefined
   return {
     videoId: yandexId(raw.id),
     title: raw.version ? `${raw.title} (${raw.version})` : raw.title ?? '',
@@ -34,6 +36,7 @@ export function toYandexTrack(raw: RawTrack): Track {
     artists,
     album: album?.title,
     albumId: album && yandexId(album.id),
+    albumTrackNumber,
     thumbnail,
     duration: Math.round((raw.durationMs ?? 0) / 1000),
   }

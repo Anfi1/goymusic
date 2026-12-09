@@ -4,6 +4,7 @@ import { Search, Link, HardDriveDownload, FolderOpen, Trash2, X, Loader2, Save, 
 import { YTMTrack } from '../../api/yt';
 import { player } from '../../api/player';
 import { streamCache } from '../../api/cache';
+import { getStreamUrl } from '../../api/stream';
 import { getOverride, setOverride, deleteOverride, LocalOverride, songFileId } from '../../api/localOverrides';
 import { buildSavedStreamOverride, resolveMeasuredGain, OverrideWithGainMeasured } from '../../api/overrideSave';
 import { createCallId } from '../../api/callId';
@@ -139,19 +140,32 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
   }, [isOpen, existingOverride, activeTab, dialogState, searchQuery]);
 
   const handleSaveCurrentStream = async () => {
-    const cached = await streamCache.get(track.id);
-    if (!cached) {
-      setErrorMsg(t('Stream unavailable: no cached URL found.'));
-      return;
-    }
     const callId = createCallId();
     setActiveCallId(callId);
     setDialogState('saving-current');
     setStatusText(t('Saving stream...'));
+    setErrorMsg('');
     try {
+      let cached = await streamCache.get(track.id);
+      if (!cached) {
+        // У Яндекса ссылка живет ~60с, у SoundCloud Policy ~4.5м: при протухании перерезолвим поток заново
+        const fresh = await getStreamUrl(track.id);
+        if (fresh?.url) {
+          cached = fresh;
+        }
+      }
+      if (!cached?.url) {
+        setErrorMsg(t('Stream unavailable: no cached URL found.'));
+        setDialogState('idle');
+        return;
+      }
       const songsPath = await (window as any).bridge.getSongsPath();
+      const scUrl = track.scUrl || (track.id.includes('soundcloud.com') ? track.id : undefined);
+      const scToken = scUrl ? (localStorage.getItem('sc-oauth-token') || '') : '';
       const res = await (window as any).bridge.pyCall('download_direct', {
         streamUrl: cached.url,
+        url: scUrl,
+        token: scToken || undefined,
         videoId: track.id,
         songsPath,
         callId,
@@ -273,10 +287,12 @@ export const TrackOverrideDialog: React.FC<Props> = ({ track, isOpen, onClose })
     setErrorMsg('');
     try {
       const songsPath = await (window as any).bridge.getSongsPath();
+      const scToken = previewInfo.sourceUrl.includes('soundcloud.com') ? (localStorage.getItem('sc-oauth-token') || '') : '';
       const res = await (window as any).bridge.pyCall('download_track', {
         url: previewInfo.sourceUrl,
         videoId: track.id,
         songsPath,
+        token: scToken || undefined,
         callId
       });
       if (res.status !== 'ok') throw new Error(res.message || t('Download failed'));

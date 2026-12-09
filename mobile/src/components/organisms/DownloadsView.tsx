@@ -1,11 +1,11 @@
 import { useMemo, useState } from 'react'
-import { ArrowDownAZ, Calendar, Trash2 } from 'lucide-react'
+import { ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpZA, Calendar, Trash2 } from 'lucide-react'
 import { PageHeader } from '../molecules/PageHeader'
 import { ListRow } from '../molecules/ListRow'
 import { EmptyState } from '../atoms/Status'
 import { removeDownload, useDownloads } from '../../api/offline'
 import { playList, usePlayer } from '../../api/player'
-import { sortTracksByAlbum, type TrackSortMode } from '../../utils/sortTracks'
+import { isAlbumSortMode, sortTracks, type TrackSortMode } from '../../utils/sortTracks'
 import { useNav } from '../../nav'
 import { fmtSize } from '../../utils/format'
 import { t } from '../../i18n'
@@ -18,9 +18,9 @@ export function DownloadedTracks({ limit, sortMode = 'default' }: { limit?: numb
   const { queue, index } = usePlayer()
   const downloads = useDownloads()
   const ordered = useMemo(() => {
-    if (sortMode !== 'album') return downloads
+    if (sortMode === 'default') return downloads
     const byId = new Map(downloads.map(d => [d.track.videoId, d]))
-    return sortTracksByAlbum(downloads.map(d => d.track))
+    return sortTracks(downloads.map(d => d.track), sortMode)
       .map(track => byId.get(track.videoId))
       .filter((d): d is NonNullable<typeof d> => !!d)
   }, [downloads, sortMode])
@@ -56,20 +56,22 @@ export function DownloadsView() {
         <div className={collectionStyles.sortRow}>
           <div className={collectionStyles.sortChips} role="group" aria-label={t('Sort')}>
             <button
-              className={`${collectionStyles.sortChip} ${sortMode === 'default' ? collectionStyles.sortChipActive : ''}`}
-              aria-pressed={sortMode === 'default'}
-              onClick={() => setSortMode('default')}
+              className={`${collectionStyles.sortChip} ${!isAlbumSortMode(sortMode) ? collectionStyles.sortChipActive : ''}`}
+              aria-pressed={!isAlbumSortMode(sortMode)}
+              onClick={() => setSortMode(sortMode === 'default' ? 'date-asc' : 'default')}
             >
               <Calendar size={15} />
               {t('By date')}
+              {!isAlbumSortMode(sortMode) && (sortMode === 'date-asc' ? <ArrowUp size={14} /> : <ArrowDown size={14} />)}
             </button>
             <button
-              className={`${collectionStyles.sortChip} ${sortMode === 'album' ? collectionStyles.sortChipActive : ''}`}
-              aria-pressed={sortMode === 'album'}
-              onClick={() => setSortMode('album')}
+              className={`${collectionStyles.sortChip} ${isAlbumSortMode(sortMode) ? collectionStyles.sortChipActive : ''}`}
+              aria-pressed={isAlbumSortMode(sortMode)}
+              onClick={() => setSortMode(sortMode === 'album-asc' ? 'album-desc' : 'album-asc')}
             >
-              <ArrowDownAZ size={15} />
+              {sortMode === 'album-desc' ? <ArrowUpZA size={15} /> : <ArrowDownAZ size={15} />}
               {t('By album')}
+              {isAlbumSortMode(sortMode) && (sortMode === 'album-desc' ? <ArrowUp size={14} /> : <ArrowDown size={14} />)}
             </button>
           </div>
         </div>

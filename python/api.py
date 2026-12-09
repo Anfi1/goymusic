@@ -2774,6 +2774,7 @@ def download_track(request, ctx):
                 print(f"[warn] download_track fast path failed for {yt_vid}, falling back to yt-dlp: {e}", file=sys.stderr)
 
         is_sc = url and 'soundcloud.com' in url
+        sc_token = (request.get('token') or '').strip()
         output_template = os.path.join(songs_path, f"{safe_id.replace('%', '%%')}_{suffix}.%(ext)s")
 
         ydl_opts = {
@@ -2788,10 +2789,13 @@ def download_track(request, ctx):
             **_yt_dlp_js_runtime_opts(),
         }
         if is_sc:
-            ydl_opts['http_headers'] = {
+            sc_headers = {
                 'Referer': 'https://soundcloud.com/',
                 'Origin': 'https://soundcloud.com',
             }
+            if sc_token:
+                sc_headers['Authorization'] = f'OAuth {sc_token}'
+            ydl_opts['http_headers'] = sc_headers
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -2829,16 +2833,18 @@ def download_direct(request, ctx):
 
     video_id_sanitized = sanitize(raw_video_id)
     suffix = str(int(time.time() * 1000))
-    output_template = os.path.join(songs_path, f'dl_direct_{video_id_sanitized}_{suffix}.%(ext)s')
+    output_template = os.path.join(songs_path, f"dl_direct_{video_id_sanitized.replace('%', '%%')}_{suffix}.%(ext)s")
 
     download_url = (
         request.get('url', '')
         or (raw_video_id if any(x in raw_video_id for x in ['soundcloud.com', 'youtube.com', 'youtu.be']) else None)
         or stream_url
     )
-    is_sc = download_url and 'soundcloud.com' in download_url
+    sc_token = (request.get('token') or '').strip()
+    is_sc = bool(download_url and 'soundcloud.com' in download_url)
     is_googlevideo = bool(download_url and 'googlevideo.com' in download_url)
     is_yt_api = bool(download_url and 'youtube.com/api' in download_url)
+    is_yandex_direct = bool(download_url and ('yandex.net' in download_url or 'storage.yandex' in download_url))
     yt_vid = (
         raw_video_id
         if _is_youtube_video_id(raw_video_id)
@@ -2898,11 +2904,11 @@ def download_direct(request, ctx):
                 return
             print(f"[error] download_direct chunked failed for {video_id_sanitized}: {e}", file=sys.stderr)
 
-    elif is_yt_api:
+    elif is_yt_api or is_yandex_direct:
         filepath = ''
         try:
-            headers = _yt_download_headers()
-            ext = _infer_audio_ext(download_url)
+            headers = {'User-Agent': _CHROME_UA} if is_yandex_direct else _yt_download_headers()
+            ext = 'mp3' if is_yandex_direct else _infer_audio_ext(download_url)
             filepath = os.path.join(songs_path, f'dl_direct_{video_id_sanitized}_{suffix}.{ext}')
             downloaded = 0
             start_mono = time.monotonic()
@@ -2979,7 +2985,10 @@ def download_direct(request, ctx):
         **_yt_dlp_js_runtime_opts(),
     }
     if is_sc:
-        ydl_opts['http_headers'] = {'Referer': 'https://soundcloud.com/', 'Origin': 'https://soundcloud.com', 'User-Agent': _CHROME_UA}
+        sc_headers = {'Referer': 'https://soundcloud.com/', 'Origin': 'https://soundcloud.com', 'User-Agent': _CHROME_UA}
+        if sc_token:
+            sc_headers['Authorization'] = f'OAuth {sc_token}'
+        ydl_opts['http_headers'] = sc_headers
 
     def progress_hook(d):
         if d['status'] == 'downloading':
@@ -3002,6 +3011,9 @@ def download_direct(request, ctx):
                 filename = f
                 filepath = os.path.join(songs_path, f)
                 break
+
+        if not filename or not os.path.exists(filepath):
+            raise FileNotFoundError('Downloaded audio file not found')
 
         gain_db, gain_measured = _measure_local_gain(filepath)
         safe_print({

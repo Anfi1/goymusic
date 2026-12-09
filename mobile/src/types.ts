@@ -9,6 +9,8 @@ export interface Track {
   artists?: TrackArtist[]
   album?: string
   albumId?: string
+  /** порядковый номер трека внутри альбома (например volume*10000 + index из Яндекс Музыки) */
+  albumTrackNumber?: number
   thumbnail: string
   duration: number
   /** 30-секундный отрывок SoundCloud вместо полного трека (нет Go+) */
