@@ -1,10 +1,11 @@
+import { memo, useCallback, useMemo } from 'react'
 import { MoreVertical, Zap } from 'lucide-react'
 import { Cover } from '../atoms/Cover'
 import { StrictPlayIcon } from '../atoms/StrictPlayIcon'
 import { useNav, useOpenItem } from '../../nav'
 import { longPress, warmCover } from '../../hooks/gestures'
-import { toggle, usePlayer, useProgress } from '../../api/player'
-import { isTrackLiked, isYandexId, useLikedSet, useMode } from '../../api/source'
+import { toggle, usePlayerSelector, useProgress } from '../../api/player'
+import { isYandexId, useMode, useTrackLiked } from '../../api/source'
 import { YandexIcon } from '../atoms/YandexIcon'
 import { parsePlays } from '../../utils/popular'
 import { HeartGlyph } from './HeaderToggles'
@@ -32,12 +33,14 @@ interface Props {
   eagerCover?: boolean
 }
 
-export function ListRow({ cover, title, subtitle, round, active, onClick, onLongPress, trailing, badge, now, dim, eagerCover }: Props) {
+export const ListRow = memo(function ListRow({ cover, title, subtitle, round, active, onClick, onLongPress, trailing, badge, now, dim, eagerCover }: Props) {
+  const coverUrl = typeof cover === 'string' ? cover : undefined
+  const lp = useMemo(() => (onLongPress ? longPress(onLongPress, coverUrl) : undefined), [onLongPress, coverUrl])
   return (
-    <div className={`${styles.row} ${active ? styles.active : ''} ${dim ? styles.dim : ''}`} onClick={onClick} {...(onLongPress && longPress(onLongPress, typeof cover === 'string' ? cover : undefined))}>
+    <div className={`${styles.row} ${active ? styles.active : ''} ${dim ? styles.dim : ''}`} onClick={onClick} {...lp}>
       {now && <ProgressFill />}
       {typeof cover === 'string'
-        ? <div className={styles.coverBox}><Cover src={cover} size={48} round={round} eager={eagerCover} />{now && <NowBars />}</div>
+        ? <div className={styles.coverBox}><Cover src={cover} size={48} round={round} eager={eagerCover} noFade />{now && <NowBars />}</div>
         : <div className={styles.iconBox}>{cover}</div>}
       <div className={styles.text}>
         <div className={styles.title}>{title}</div>
@@ -46,7 +49,7 @@ export function ListRow({ cover, title, subtitle, round, active, onClick, onLong
       {trailing}
     </div>
   )
-}
+})
 
 // отдельные компоненты: timeupdate перерисовывает только играющую строку, а не весь список
 export function ProgressFill() {
@@ -56,7 +59,7 @@ export function ProgressFill() {
 
 /** На обложке играющей строки: эквалайзер, пока играет, и значок play на паузе */
 export function NowBars({ className = '' }: { className?: string }) {
-  const { playing } = usePlayer()
+  const playing = usePlayerSelector(s => s.playing)
   return (
     <div className={`${styles.bars} ${className}`} aria-label={t(playing ? 'Playing' : 'Paused')}>
       {playing ? <><span /><span /><span /></> : <StrictPlayIcon playing={false} size={20} className={styles.pausedIcon} />}
@@ -64,7 +67,7 @@ export function NowBars({ className = '' }: { className?: string }) {
   )
 }
 
-function MoreButton({ track, item }: { track: Track; item?: MediaItem }) {
+const MoreButton = memo(function MoreButton({ track, item }: { track: Track; item?: MediaItem }) {
   const nav = useNav()
   return (
     <button className={styles.more} aria-label={t('More')} onPointerDown={() => warmCover(track.thumbnail)} onClick={e => {
@@ -74,22 +77,20 @@ function MoreButton({ track, item }: { track: Track; item?: MediaItem }) {
       <MoreVertical size={20} />
     </button>
   )
-}
+})
 
-/** Лайк трека: у играющего состояние знает плеер, у остальных - кэш, наблюденные YT-лайки и track.liked */
-function useLiked(track: Track) {
-  const { queue, index, liked } = usePlayer()
-  // подписка нужна, чтобы строка перерисовывалась при синхронизации/мутации лайков
-  useLikedSet()
-  const current = queue[index]?.videoId === track.videoId && liked != null
-  return { on: current ? liked : isTrackLiked(track), current }
+/** Лайк трека: у играющего состояние знает плеер, у остальных - точечная подписка boolean без перерисовки соседей */
+function useLiked(track: Track): boolean {
+  const playerLiked = usePlayerSelector(s => (s.queue[s.index]?.videoId === track.videoId ? s.liked : undefined))
+  const storeLiked = useTrackLiked(track)
+  return playerLiked != null ? playerLiked : storeLiked
 }
 
 const POPULARITY_LABEL = { popular: 'Popular', hot: 'Hit', top: 'Top hit' } as const
 
 /** Значки перед подписью: лайк (только показывает, ставится из меню) и молния популярности в альбоме */
-export function TrackBadges({ track }: { track: Track }) {
-  const { on } = useLiked(track)
+export const TrackBadges = memo(function TrackBadges({ track }: { track: Track }) {
+  const on = useLiked(track)
   // трек Яндекса среди YouTube (очередь, история): отличаем значком; в режиме Яндекса он везде свой
   const foreign = useMode() === 'youtube' && isYandexId(track.videoId)
   const p = track.popularity
@@ -105,7 +106,7 @@ export function TrackBadges({ track }: { track: Track }) {
       )}
     </>
   )
-}
+})
 
 // «1.2M plays» → «1.2M прослушиваний»: число остаётся сжатым от YouTube, склоняется по полному значению
 const playsText = (raw: string) => /plays?$/.test(raw)
@@ -114,11 +115,37 @@ const playsText = (raw: string) => /plays?$/.test(raw)
 
 /** item: элемент ленты, если строка из него, чтобы меню знало лайк и закрепление;
  *  showPlays: страницы коллекций показывают число прослушиваний из самой строки */
-export function TrackRow({ track, item, showPlays, onClick }: { track: Track; item?: MediaItem; showPlays?: boolean; onClick: () => void }) {
-  const { queue, index } = usePlayer()
+export const TrackRow = memo(function TrackRow({
+  track,
+  item,
+  showPlays,
+  onClick,
+  index,
+  onPlayIndex,
+}: {
+  track: Track
+  item?: MediaItem
+  showPlays?: boolean
+  onClick?: () => void
+  index?: number
+  onPlayIndex?: (index: number) => void
+}) {
+  const now = usePlayerSelector(s => s.queue[s.index]?.videoId === track.videoId)
   const nav = useNav()
-  const now = queue[index]?.videoId === track.videoId
   const count = item?.views ?? (showPlays ? track.plays : undefined)
+  const handleClick = useCallback(() => {
+    if (now) {
+      toggle()
+      return
+    }
+    if (onPlayIndex && index !== undefined) onPlayIndex(index)
+    else onClick?.()
+  }, [now, onPlayIndex, index, onClick])
+  const handleLongPress = useCallback(() => {
+    nav.openTrackMenu(track, { item })
+  }, [nav, track, item])
+  const badge = useMemo(() => <TrackBadges track={track} />, [track])
+  const trailing = useMemo(() => <MoreButton track={track} item={item} />, [track, item])
   return (
     <ListRow
       cover={track.thumbnail}
@@ -128,26 +155,28 @@ export function TrackRow({ track, item, showPlays, onClick }: { track: Track; it
       now={now}
       dim={track.greyed}
       // повторный тап по играющему треку ставит паузу, а не перезапускает его
-      onClick={now ? toggle : onClick}
-      onLongPress={() => nav.openTrackMenu(track, { item })}
-      badge={<TrackBadges track={track} />}
-      trailing={<MoreButton track={track} item={item} />}
+      onClick={handleClick}
+      onLongPress={handleLongPress}
+      badge={badge}
+      trailing={trailing}
     />
   )
-}
+})
 
-export function MediaRow({ item }: { item: MediaItem }) {
+export const MediaRow = memo(function MediaRow({ item }: { item: MediaItem }) {
   const open = useOpenItem()
   const nav = useNav()
-  if (item.track) return <TrackRow track={item.track} item={item} onClick={() => open(item)} />
+  const onOpen = useCallback(() => open(item), [open, item])
+  const onLongPress = useCallback(() => nav.openMediaMenu(item), [nav, item])
+  if (item.track) return <TrackRow track={item.track} item={item} onClick={onOpen} />
   return (
     <ListRow
       cover={item.thumbnail}
       title={item.title}
       subtitle={item.subtitle}
       round={item.kind === 'artist'}
-      onClick={() => open(item)}
-      onLongPress={() => nav.openMediaMenu(item)}
+      onClick={onOpen}
+      onLongPress={onLongPress}
     />
   )
-}
+})

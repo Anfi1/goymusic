@@ -9,9 +9,9 @@ const listeners = new Set<() => void>()
 
 // снимок меняется ссылкой: useSyncExternalStore перерисовывает подписчиков только по новому объекту
 const publish = (next: Set<string>) => { ids = next; listeners.forEach(l => l()) }
-const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l) } }
+export const subscribeLiked = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l) } }
 
-export const useLikedIds = (): ReadonlySet<string> => useSyncExternalStore(subscribe, () => ids)
+export const useLikedIds = (): ReadonlySet<string> => useSyncExternalStore(subscribeLiked, () => ids)
 export const isLiked = (videoId: string): boolean => ids.has(videoId)
 
 /** Ответ сервера заменяет множество, кроме треков, которые пользователь успел тронуть за время запроса */

@@ -18,6 +18,7 @@ import { yandexAccount } from './yandex'
 import { endType, fromOfStation, isYandexId, stationOfSource } from './yandexTrack'
 import { playAudio, rotorFeedback, stationPage } from './yandexWave'
 import { effectiveQuality, type Connection, type Quality } from './quality'
+import { sliceQueueForStorage } from '../utils/virtualList'
 // tr: имя t здесь повсюду занято треком
 import { t as tr } from '../i18n'
 import type { Page, Track } from '../types'
@@ -65,20 +66,57 @@ let state: PlayerState = {
 }
 
 const listeners = new Set<() => void>()
+let persistTimer: ReturnType<typeof setTimeout> | null = null
+let persistDirty = false
+
+function flushPersistedState() {
+  if (!persistDirty) return
+  persistDirty = false
+  if (persistTimer) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
+  const { queue, index, shuffle, repeat, source } = state
+  const compact = sliceQueueForStorage(queue, index)
+  try {
+    localStorage.setItem(SAVED, JSON.stringify({ queue: compact.queue, index: compact.index, shuffle, repeat, source }))
+  } catch { /* квота */ }
+}
+
+function schedulePersistState() {
+  persistDirty = true
+  if (persistTimer) return
+  persistTimer = setTimeout(() => {
+    persistTimer = null
+    flushPersistedState()
+  }, 400)
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushPersistedState)
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushPersistedState()
+  })
+}
+
 function set(patch: Partial<PlayerState>) {
   if ('liked' in patch && patch.liked !== state.liked) setNotificationLike(patch.liked ?? null)
   if (patch.repeat && patch.repeat !== state.repeat) setNotificationRepeat(patch.repeat)
   state = { ...state, ...patch }
   listeners.forEach(l => l())
   if ('queue' in patch || 'index' in patch || 'shuffle' in patch || 'repeat' in patch) {
-    const { queue, index, shuffle, repeat, source } = state
-    try { localStorage.setItem(SAVED, JSON.stringify({ queue, index, shuffle, repeat, source })) } catch { /* квота */ }
+    schedulePersistState()
   }
 }
 const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l) } }
 
 export function usePlayer(): PlayerState {
   return useSyncExternalStore(subscribe, () => state)
+}
+
+/** Точечная подписка на часть PlayerState (сравнение Object.is): не перерисовывает список при чужих изменениях */
+export function usePlayerSelector<T>(selector: (s: PlayerState) => T): T {
+  return useSyncExternalStore(subscribe, () => selector(state))
 }
 
 // nav.ts импортирует player.ts, поэтому обратная ссылка на NavContext создала бы цикл: сообщения плеера

@@ -1,23 +1,28 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpZA, Calendar, Download, Eye, ListOrdered, MoreVertical, Shuffle, X } from 'lucide-react'
 import { HeaderButton, PageHeader } from '../molecules/PageHeader'
 import { PinToggle, SaveToggle } from '../molecules/HeaderToggles'
 import { BottomSheet, SheetAction } from '../molecules/BottomSheet'
 import { TrackRow } from '../molecules/ListRow'
+import { VirtualTrackList } from '../molecules/VirtualTrackList'
 import { Cover } from '../atoms/Cover'
 import { ErrorState, LoadMore, Spinner } from '../atoms/Status'
 import { StrictPlayIcon } from '../atoms/StrictPlayIcon'
 import { useLoad, usePages } from '../../hooks/useLoad'
+import { usePageHidden } from '../../hooks/pageVisibility'
 import { getCollection } from '../../api/source'
 import { playCollection } from '../../api/player'
 import { cancelBatch, collapseBatch, downloadBatch, useBatch } from '../../api/offline'
 import { settings, updateSettings } from '../../api/settings'
 import { isAlbumSortMode, isLikedCollectionId, normalizeTrackSortMode, sortTracks, type TrackSortMode } from '../../utils/sortTracks'
+import { buildStableTrackKeys } from '../../utils/virtualList'
 import { useNav, useOpenArtist } from '../../nav'
 import { t } from '../../i18n'
+import type { Track } from '../../types'
 import styles from './CollectionView.module.css'
 
-export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'playlist' }) {
+export const CollectionView = memo(function CollectionView({ id, kind }: { id: string; kind: 'album' | 'playlist' }) {
+  const hidden = usePageHidden()
   const isLiked = kind === 'playlist' && isLikedCollectionId(id)
   const likedSort = normalizeTrackSortMode(settings.use(s => s.likedSort))
   const [localSort, setLocalSort] = useState<TrackSortMode>('default')
@@ -31,14 +36,19 @@ export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'play
   const onDateChip = () => setSortMode(sortMode === 'default' ? 'date-asc' : 'default')
   const onAlbumChip = () => setSortMode(sortMode === 'album-asc' ? 'album-desc' : 'album-asc')
 
-  const col = useLoad(`collection:${id}`, () => getCollection(id, kind))
+  const colKey = `collection:${id}`
+  const col = useLoad(colKey, () => getCollection(id, kind))
   const { items, next, hasMore, busy, failed, loadingAll, loadMore } = usePages(col.data?.tracks, {
+    cacheKey: colKey,
     loadAll: sortMode !== 'default',
+    maxPages: isLiked ? 100 : 50,
+    paused: hidden,
   })
   const displayItems = useMemo(
     () => sortTracks(items, sortMode, { reverseWithinAlbum: isLiked }),
     [items, sortMode, isLiked],
   )
+  const trackKeys = useMemo(() => buildStableTrackKeys(displayItems), [displayItems])
   const c = col.data
   const nav = useNav()
   const open = useOpenArtist()
@@ -46,13 +56,30 @@ export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'play
   const [menu, setMenu] = useState(false)
   const mine = !!batch && !batch.finished && batch.title === c?.title
 
-  const play = (shuffle: boolean, start = 0) =>
+  // Ссылка на актуальный список для стабильного onPlayIndex: строки не перерисовываются при подгрузке страниц
+  const playContextRef = useRef({ id, displayItems, next, sortMode })
+  playContextRef.current = { id, displayItems, next, sortMode }
+
+  const play = useCallback((shuffle: boolean, start = 0) => {
+    const ctx = playContextRef.current
     playCollection(
-      id,
-      { items: displayItems, next: sortMode !== 'default' && !shuffle ? undefined : next },
+      ctx.id,
+      { items: ctx.displayItems, next: ctx.sortMode !== 'default' && !shuffle ? undefined : ctx.next },
       shuffle,
       start,
     )
+  }, [])
+
+  const playAt = useCallback((index: number) => {
+    play(false, index)
+  }, [play])
+
+  const renderTrack = useCallback(
+    (track: Track, i: number) => (
+      <TrackRow key={trackKeys[i]} track={track} index={i} showPlays onPlayIndex={playAt} />
+    ),
+    [trackKeys, playAt],
+  )
 
   return (
     <>
@@ -104,7 +131,7 @@ export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'play
           )}
         </div>
       )}
-      {displayItems.map((track, i) => <TrackRow key={track.videoId + i} track={track} showPlays onClick={() => play(false, i)} />)}
+      <VirtualTrackList items={displayItems} renderItem={renderTrack} />
       {hasMore && <LoadMore onVisible={loadMore} busy={busy} failed={failed} />}
       {menu && c && (
         <BottomSheet onClose={() => setMenu(false)}>
@@ -122,4 +149,4 @@ export function CollectionView({ id, kind }: { id: string; kind: 'album' | 'play
       )}
     </>
   )
-}
+})

@@ -1676,14 +1676,23 @@ def logout(request, ctx):
     safe_print({'status': 'ok', 'message': 'Logged out', 'callId': call_id})
 
 
+MIN_PO_TOKEN_LEN = 50
+_fast_consecutive_skips = 0
+_fast_last_skip_at = 0.0
+_fast_cooldown_until = 0.0
+
+
 def set_po_token(request, ctx):
     call_id = ctx.call_id
     global _yt_po_token, _yt_data_sync_id
     token = request.get('token')
     dsid = request.get('dataSyncId')
     if token:
-        _yt_po_token = token
-        print(f"[po_token] cached new token ({len(token)} chars)", file=sys.stderr)
+        if len(token) >= MIN_PO_TOKEN_LEN:
+            _yt_po_token = token
+            print(f"[po_token] cached new token ({len(token)} chars)", file=sys.stderr)
+        else:
+            print(f"[po_token] ignored short cold-start token ({len(token)} chars)", file=sys.stderr)
     if dsid:
         _yt_data_sync_id = dsid
         print(f"[po_token] cached dataSyncId from real browser session", file=sys.stderr)
@@ -1858,9 +1867,27 @@ def _resolve_youtube_audio_stream(video_id):
 
 
 def get_stream_url(request, ctx):
+    global _fast_consecutive_skips, _fast_last_skip_at, _fast_cooldown_until
     call_id = ctx.call_id
     start_time = time.time()
     video_id = request.get('videoId')
+    skip_fast = bool(request.get('skipFast'))
+
+    if skip_fast:
+        # Renderer получил ошибку воспроизведения (например 403 Format error на WEB_REMIX):
+        # сбрасываем кэш pot для этого видео и переводим fast-путь в cooldown после 2 подряд осечек.
+        _ptf_pot_cache.pop(video_id, None)
+        if start_time - _fast_last_skip_at > 60:
+            _fast_consecutive_skips = 0
+        _fast_consecutive_skips += 1
+        _fast_last_skip_at = start_time
+        if _fast_consecutive_skips >= 2:
+            _fast_cooldown_until = start_time + 600
+            print(f"[stream] fast path in 10m cooldown after {_fast_consecutive_skips} renderer retries", file=sys.stderr)
+    elif start_time - _fast_last_skip_at > 60:
+        _fast_consecutive_skips = 0
+
+    use_fast = (not skip_fast) and (start_time >= _fast_cooldown_until)
 
     stream_url = None
     loudness = None
@@ -1886,14 +1913,15 @@ def get_stream_url(request, ctx):
             print(f"[warn] player meta fetch failed for {video_id}: {e}", file=sys.stderr)
             return None, None, None
 
-    stream_url, fast_loudness, effective_id, _, fast_resp = _resolve_fast_full(video_id, expected_sec)
-    if stream_url:
-        method = 'fast'
-        if fast_loudness is not None:
-            loudness = fast_loudness
-        ld, watchtime_url, playback_url = _extract_player_meta(fast_resp)
-        if loudness is None and ld is not None:
-            loudness = ld
+    if use_fast:
+        stream_url, fast_loudness, effective_id, _, fast_resp = _resolve_fast_full(video_id, expected_sec)
+        if stream_url:
+            method = 'fast'
+            if fast_loudness is not None:
+                loudness = fast_loudness
+            ld, watchtime_url, playback_url = _extract_player_meta(fast_resp)
+            if loudness is None and ld is not None:
+                loudness = ld
 
     if not stream_url:
         meta_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)

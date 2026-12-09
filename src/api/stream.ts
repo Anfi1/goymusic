@@ -265,13 +265,14 @@ export function getExpirationFromUrl(url: string): number {
 /**
  * Выполняет реальный вызов к Python-мосту с защитой от дублей и поддержкой отмены.
  */
-async function fetchStreamFromPython(videoId: string, signal?: AbortSignal, expectedSec?: number): Promise<CacheEntry | null> {
+async function fetchStreamFromPython(videoId: string, signal?: AbortSignal, expectedSec?: number, skipFast: boolean = false): Promise<CacheEntry | null> {
     // SoundCloud/URL-shaped ids must never reach the YouTube get_stream_url path
     if (videoId.includes('://')) return null;
 
+    const pendingKey = skipFast ? `${videoId}:fallback` : videoId;
     // Если запрос для этого видео уже идет — просто подписываемся на него
-    if (pendingRequests.has(videoId)) {
-        return pendingRequests.get(videoId)!;
+    if (pendingRequests.has(pendingKey)) {
+        return pendingRequests.get(pendingKey)!;
     }
 
     const callId = createCallId();
@@ -285,10 +286,12 @@ async function fetchStreamFromPython(videoId: string, signal?: AbortSignal, expe
         }, { once: true });
     }
 
-    console.log(`[stream] Python fetch: ${videoId}`);
+    console.log(`[stream] Python fetch: ${videoId}${skipFast ? ' (skipFast fallback)' : ''}`);
     const requestPromise = (async () => {
         try {
-            const res = await (window as any).bridge.pyCall('get_stream_url', { videoId, callId, expectedDuration: expectedSec });
+            const payload: Record<string, unknown> = { videoId, callId, expectedDuration: expectedSec };
+            if (skipFast) payload.skipFast = true;
+            const res = await (window as any).bridge.pyCall('get_stream_url', payload);
             if (res.status === 'ok' && res.url) {
                 const expires = getExpirationFromUrl(res.url);
                 const loudness = res.loudness ?? null;
@@ -305,12 +308,12 @@ async function fetchStreamFromPython(videoId: string, signal?: AbortSignal, expe
         } catch (e) {
             console.error(`[stream] Python fetch: ${videoId} -> Error`, e);
         } finally {
-            pendingRequests.delete(videoId);
+            pendingRequests.delete(pendingKey);
         }
         return null;
     })();
 
-    pendingRequests.set(videoId, requestPromise);
+    pendingRequests.set(pendingKey, requestPromise);
     return requestPromise;
 }
 
@@ -417,7 +420,7 @@ export async function getStreamUrl(videoId: string, forceBypassCache: boolean = 
     currentAbortController = new AbortController();
 
     console.log(`[stream] SOURCE: youtube-fetch (${videoId})`);
-    const entry = await fetchStreamFromPython(videoId, currentAbortController.signal, expectedSec);
+    const entry = await fetchStreamFromPython(videoId, currentAbortController.signal, expectedSec, forceBypassCache);
     if (entry) console.log(`[stream] SOURCE: youtube-stream (${videoId})`);
     
     return entry;

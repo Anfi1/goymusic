@@ -4,6 +4,7 @@
   align-items: center;
   gap: 12px;
   padding: 8px var(--space-md);
+  height: 64px;
   min-height: 64px;
   transition: background-color 0.1s ease;
 }

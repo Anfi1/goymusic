@@ -2,7 +2,7 @@ import { useEffect } from 'react'
 import { yandexAccount, yandexApi, yandexUid } from './yandex'
 import { cover, toYandexTrack, YANDEX_PREFIX, yandexId } from './yandexTrack'
 import { albumItem, names, pagesOf, playlistCover, playlistId, shelf, trackIds, trackItem, type Short } from './yandexItems'
-import { isLiked, mergeLiked, resetLiked, setLikedLocal, useLikedIds } from './yandexLikes'
+import { isLiked, mergeLiked, resetLiked, setLikedLocal, subscribeLiked, useLikedIds } from './yandexLikes'
 import { settings } from './settings'
 import { shuffled } from './wave'
 import { parseYandexSearch, parseYandexSuggestions } from './searchRich'
@@ -13,7 +13,7 @@ import type { ArtistPage, BrowseRef, Collection, MediaItem, Page, SearchFilter, 
 // Те же формы, что у music.ts, но из api.music.yandex.net. Источник сущности определяется по префиксу id (source.ts):
 // трек и альбом 'ym:<id>', артист 'ym:<id>', плейлист 'ym:<uid>:<kind>'
 
-export { isLiked, setLikedLocal }
+export { isLiked, setLikedLocal, subscribeLiked }
 
 const LIKED = `${YANDEX_PREFIX}liked`
 // у любимых треков Яндекса своей обложки нет

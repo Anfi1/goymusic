@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 import * as yt from './music'
 import * as ya from './yandexMusic'
 import { getYouTubeRichSuggestions, searchYouTubeRich } from './searchRich'
@@ -84,8 +84,37 @@ export async function setLike(target: string | { playlistId: string }, liked: bo
 /** Оба источника сразу: id не пересекаются из-за префикса ym:, строки спрашивают одно множество */
 export const loadLiked = (): Promise<void> => Promise.all([yt.loadLiked(), ya.loadLiked()]).then(() => {})
 
+let cachedYtLiked: ReadonlySet<string> | null = null
+let cachedYaLiked: ReadonlySet<string> | null = null
+let cachedCombinedLiked: ReadonlySet<string> = new Set()
+
+function combineLikedSets(youtube: ReadonlySet<string>, yandex: ReadonlySet<string>): ReadonlySet<string> {
+  if (!yandex.size) return youtube
+  if (!youtube.size) return yandex
+  if (youtube === cachedYtLiked && yandex === cachedYaLiked) return cachedCombinedLiked
+  cachedYtLiked = youtube
+  cachedYaLiked = yandex
+  const merged = new Set(youtube)
+  for (const id of yandex) merged.add(id)
+  cachedCombinedLiked = merged
+  return merged
+}
+
 export function useLikedSet(): ReadonlySet<string> {
   const youtube = yt.useLikedSet()
   const yandex = ya.useLikedSet()
-  return useMemo(() => (yandex.size ? new Set([...youtube, ...yandex]) : youtube), [youtube, yandex])
+  return combineLikedSets(youtube, yandex)
+}
+
+/** Точечная подписка на лайк конкретного трека (boolean snapshot): не перерисовывает другие строки при синхронизации */
+export function useTrackLiked(track: Pick<Track, 'videoId' | 'likeTargetId' | 'liked'>): boolean {
+  const ym = isYandexId(track.videoId)
+  useEffect(() => {
+    if (ym) void ya.loadLiked()
+    else void yt.loadLiked()
+  }, [ym])
+  return useSyncExternalStore(
+    ym ? ya.subscribeLiked : yt.subscribeLiked,
+    () => (ym ? ya.isLiked(track.videoId) : yt.isTrackLiked(track)),
+  )
 }

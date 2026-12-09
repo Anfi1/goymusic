@@ -594,14 +594,34 @@ function createWindow() {
     callback({ requestHeaders: details.requestHeaders })
   })
 
-  // Handle incoming headers (Inject CORS)
+  // Handle incoming headers (Inject CORS) + диагностика HTTP-ошибок googlevideo.com
   session.defaultSession.webRequest.onHeadersReceived(filter, (details, callback) => {
+    if (details.statusCode >= 400 && details.url.includes('googlevideo.com')) {
+      try {
+        const u = new URL(details.url)
+        logToFile(
+          `[net] googlevideo HTTP ${details.statusCode} host=${u.hostname} itag=${u.searchParams.get('itag') || '?'} c=${u.searchParams.get('c') || '?'} ip=${u.searchParams.get('ip') || '?'}`
+        )
+      } catch {
+        logToFile(`[net] googlevideo HTTP ${details.statusCode}`)
+      }
+    }
     const responseHeaders = details.responseHeaders || {}
     responseHeaders['Access-Control-Allow-Origin'] = ['*']
     responseHeaders['Access-Control-Allow-Methods'] = ['GET, POST, OPTIONS']
     responseHeaders['Access-Control-Allow-Headers'] = ['Content-Type, Range, Authorization']
     responseHeaders['Access-Control-Expose-Headers'] = ['Content-Length, Content-Range']
     callback({ responseHeaders })
+  })
+
+  session.defaultSession.webRequest.onErrorOccurred({ urls: ['*://*.googlevideo.com/*'] }, (details) => {
+    if (details.error === 'net::ERR_ABORTED') return
+    try {
+      const u = new URL(details.url)
+      logToFile(`[net] googlevideo ${details.error} host=${u.hostname} itag=${u.searchParams.get('itag') || '?'} c=${u.searchParams.get('c') || '?'}`)
+    } catch {
+      logToFile(`[net] googlevideo ${details.error}`)
+    }
   })
 
   if (process.env.VITE_DEV_SERVER_URL) {
@@ -889,22 +909,39 @@ interface PoTokenResult { token: string | null; dataSyncId: string | null }
 
 let poTokenMintInFlight: Promise<PoTokenResult> | null = null;
 
+const MIN_PO_TOKEN_LEN = 50;
+
 function mintPoToken(): Promise<PoTokenResult> {
   if (poTokenMintInFlight) return poTokenMintInFlight;
 
   poTokenMintInFlight = (async () => {
     let win: BrowserWindow | null = null;
+    const sess = session.fromPartition('persist:google-auth', { cache: false });
+    const filter = { urls: ['*://*.googlevideo.com/videoplayback*'] };
+    const uaFilter = { urls: ['*://music.youtube.com/*', '*://*.googlevideo.com/*'] };
+    const cleanChromeUA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`;
     try {
-      const sess = session.fromPartition('persist:google-auth', { cache: false });
+      // Убираем Electron из UA/sec-ch-ua в скрытом окне, чтобы BotGuard выдал полноценный токен, а не 16-символьную заглушку
+      sess.webRequest.onBeforeSendHeaders(uaFilter, (details, callback) => {
+        details.requestHeaders['User-Agent'] = cleanChromeUA;
+        delete details.requestHeaders['sec-ch-ua'];
+        delete details.requestHeaders['sec-ch-ua-full-version-list'];
+        callback({ requestHeaders: details.requestHeaders });
+      });
 
-      // Обёртка-объект вместо голого let - TS иначе слишком агрессивно сужает
+      // Обертка-объект вместо голого let: TS иначе слишком агрессивно сужает
       // тип переменной, мутируемой из вложенного колбэка, до `never`.
       const box: { pot: string | null } = { pot: null };
-      const filter = { urls: ['*://*.googlevideo.com/videoplayback*'] };
       sess.webRequest.onBeforeRequest(filter, (details, callback) => {
         if (!box.pot) {
           const m = details.url.match(/[?&]pot=([^&]+)/);
-          if (m) box.pot = decodeURIComponent(m[1]);
+          if (m) {
+            const decoded = decodeURIComponent(m[1]);
+            // Короткие cold-start/ошибочные токены (~16 символов) пропускаем и ждем полноценный BotGuard-токен
+            if (decoded.length >= MIN_PO_TOKEN_LEN) {
+              box.pot = decoded;
+            }
+          }
         }
         // Сам медиафайл нам не нужен - экономим трафик и не грузим реальное аудио.
         callback({ cancel: true });
@@ -941,10 +978,6 @@ function mintPoToken(): Promise<PoTokenResult> {
         mintWindow.once('closed', finish)
       });
 
-      // Снимаем перехватчик, чтобы не мешать возможному параллельному логину
-      // через тот же partition.
-      sess.webRequest.onBeforeRequest(filter, null as any);
-
       // dataSyncId недоступен через голый API-запрос (ytmusicapi) - он кладётся
       // в ytcfg только настоящей отрендеренной страницей. Без него GVS PO Token
       // принимается CDN только для маленького "пробного" запроса, а на реальном
@@ -964,13 +997,16 @@ function mintPoToken(): Promise<PoTokenResult> {
       if (box.pot) {
         logToFile(`PO Token minted (${box.pot.length} chars), dataSyncId ${dataSyncId ? 'present' : 'MISSING'}`);
       } else {
-        logToFile('PO Token mint: timed out without capturing a token');
+        logToFile('PO Token mint: timed out without capturing a valid token');
       }
       return { token: box.pot, dataSyncId };
     } catch (e: any) {
       logToFile(`PO Token mint failed: ${e?.message || e}`);
       return { token: null, dataSyncId: null };
     } finally {
+      // Снимаем перехватчики, чтобы не мешать возможному параллельному логину
+      sess.webRequest.onBeforeRequest(filter, null as any);
+      sess.webRequest.onBeforeSendHeaders(uaFilter, null as any);
       if (win && !win.isDestroyed()) win.close();
       poTokenMintInFlight = null;
     }

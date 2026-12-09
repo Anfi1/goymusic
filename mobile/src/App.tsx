@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App as CapApp } from '@capacitor/app'
 import { LogIn, LogOut, Settings } from 'lucide-react'
 import { AuthBridge } from './api/auth'
@@ -43,6 +43,7 @@ import { t } from './i18n'
 import { Spinner } from './components/atoms/Status'
 import { Toast } from './components/atoms/Toast'
 import { useVerticalDrag } from './hooks/gestures'
+import { PageHiddenContext } from './hooks/pageVisibility'
 import type { MediaItem, Track, View } from './types'
 import styles from './App.module.css'
 
@@ -68,9 +69,53 @@ function TrackTheme() {
 
 const SETTLE_MS = 250
 
+const StackView = memo(function StackView({
+  view,
+  mode,
+  loggedIn,
+  onAccount,
+}: {
+  view: View
+  mode: 'youtube' | 'yandex'
+  loggedIn: boolean
+  onAccount: () => void
+}) {
+  switch (view.type) {
+    case 'home': return <HomeView loggedIn={loggedIn} onAccount={onAccount} />
+    case 'wave': return mode === 'yandex' ? <YandexWaveView loggedIn={loggedIn} onAccount={onAccount} /> : <WaveView loggedIn={loggedIn} onAccount={onAccount} />
+    case 'search': return <SearchView />
+    case 'library': return <LibraryView loggedIn={loggedIn} onAccount={onAccount} />
+    case 'history': return <HistoryView />
+    case 'collection': return <CollectionView id={view.id} kind={view.kind} />
+    case 'artist': return <ArtistView id={view.id} />
+    case 'explore': return <ExploreView loggedIn={loggedIn} onAccount={onAccount} />
+    case 'browse': return <BrowseView browseId={view.browseId} params={view.params} title={view.title} />
+    case 'downloads': return <DownloadsView />
+    case 'overrides': return <OverridesView />
+    case 'spotify-import': return <SpotifyImportView />
+    case 'settings': return <SettingsView />
+  }
+})
+
 /** Страница стека. Вложенную, прокрученную к самому верху, можно смахнуть вниз: она уезжает и открывает предыдущую.
  *  Начатый жест кончается только уходом или возвратом на место, как сворачивание плеера */
-function StackPage({ pushed, hidden, onBack, children }: { pushed: boolean; hidden: boolean; onBack: () => void; children: React.ReactNode }) {
+const StackPage = memo(function StackPage({
+  pushed,
+  hidden,
+  onBack,
+  view,
+  mode,
+  loggedIn,
+  onAccount,
+}: {
+  pushed: boolean
+  hidden: boolean
+  onBack: () => void
+  view: View
+  mode: 'youtube' | 'yandex'
+  loggedIn: boolean
+  onAccount: () => void
+}) {
   const ref = useRef<HTMLDivElement>(null)
   // armed: коснулись у самого верха; pulling: страница едет за пальцем; settling: доигрывает уход или возврат
   const state = useRef<'idle' | 'armed' | 'pulling' | 'settling'>('idle')
@@ -179,10 +224,12 @@ function StackPage({ pushed, hidden, onBack, children }: { pushed: boolean; hidd
         drag.onTouchStart(e)
       }}
     >
-      {children}
+      <PageHiddenContext.Provider value={hidden}>
+        <StackView view={view} mode={mode} loggedIn={loggedIn} onAccount={onAccount} />
+      </PageHiddenContext.Provider>
     </div>
   )
-}
+})
 
 export default function App() {
   const [auth, setAuth] = useState<Auth>('loading')
@@ -319,6 +366,8 @@ export default function App() {
     return () => { sub.then(s => s.remove()) }
   }, [onBack])
 
+  const openAccount = useCallback(() => setAccountOpen(true), [])
+
   if (auth === 'loading') return <div className={styles.app}><Spinner /></div>
   // вход в приложение: Google, гость или токен Яндекса; без Google YouTube работает как у гостя (loggedIn = false)
   if (auth === 'out' && !hasYandex) {
@@ -328,24 +377,6 @@ export default function App() {
   if (autoMode && autoMode !== mode) return <div className={styles.app}><Spinner /></div>
 
   const loggedIn = auth === 'in'
-  const openAccount = () => setAccountOpen(true)
-  const render = (v: View) => {
-    switch (v.type) {
-      case 'home': return <HomeView loggedIn={loggedIn} onAccount={openAccount} />
-      case 'wave': return mode === 'yandex' ? <YandexWaveView loggedIn={loggedIn} onAccount={openAccount} /> : <WaveView loggedIn={loggedIn} onAccount={openAccount} />
-      case 'search': return <SearchView />
-      case 'library': return <LibraryView loggedIn={loggedIn} onAccount={openAccount} />
-      case 'history': return <HistoryView />
-      case 'collection': return <CollectionView id={v.id} kind={v.kind} />
-      case 'artist': return <ArtistView id={v.id} />
-      case 'explore': return <ExploreView loggedIn={loggedIn} onAccount={openAccount} />
-      case 'browse': return <BrowseView browseId={v.browseId} params={v.params} title={v.title} />
-      case 'downloads': return <DownloadsView />
-      case 'overrides': return <OverridesView />
-      case 'spotify-import': return <SpotifyImportView />
-      case 'settings': return <SettingsView />
-    }
-  }
 
   return (
     <NavContext.Provider value={nav}>
@@ -359,9 +390,11 @@ export default function App() {
               pushed={i > 0}
               hidden={t !== tab || i !== stacks[t].length - 1}
               onBack={nav.back}
-            >
-              {render(v)}
-            </StackPage>
+              view={v}
+              mode={mode}
+              loggedIn={loggedIn}
+              onAccount={openAccount}
+            />
           )))}
         </main>
         <div className={styles.bottom}>

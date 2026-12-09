@@ -468,8 +468,18 @@ export function NowPlaying({ open, onClose, backRef }: Props) {
   // очередь открывается с текущего трека, сыгранные выше; выравниваем, пока ее не видно
   const alignQueue = () => {
     const list = scroller.current?.querySelector<HTMLElement>('[data-queue]')
-    const cur = list?.querySelector<HTMLElement>('[data-current]')
-    if (!list || !cur) return
+    if (!list) return
+    // Длинная очередь виртуализирована с фиксированной высотой строки 64px: считаем позицию за O(1)
+    if (queue.length > 50) {
+      const rowH = 64
+      const desired = Math.max(0, index - 2) * rowH
+      const maxTop = Math.max(0, list.scrollHeight - list.clientHeight)
+      const top = Math.min(desired, maxTop)
+      if (list.scrollTop !== top) list.scrollTop = top
+      return
+    }
+    const cur = list.querySelector<HTMLElement>('[data-current]')
+    if (!cur) return
     // короткий хвост не дает докрутить до текущего: встаем на границу строки, чтобы сверху не торчал обрезок
     const max = Math.min(cur.offsetTop, list.scrollHeight - list.clientHeight)
     let top = 0
@@ -716,7 +726,7 @@ export function NowPlaying({ open, onClose, backRef }: Props) {
 
         <section className={`${styles.page} ${styles.queuePage}`}>
           <div className={styles.queueLabel}>{t('Queue')}</div>
-          <QueuePanel />
+          <QueuePanel open={open} />
         </section>
       </div>
     </div>

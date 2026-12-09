@@ -8,6 +8,7 @@ import { t } from '../i18n'
 import { parsePlays, popularityOf } from '../utils/popular'
 import { normalize } from './matching'
 import { loadStoredLikedIds, mergeLikedPage, resolveTrackLiked, saveStoredLikedIds } from './likeSync'
+import { setsEqual } from '../utils/virtualList'
 import { parseLibraryBrowseResponse } from './libraryParser'
 import {
   fetchChannelUploadsCollection,
@@ -552,33 +553,97 @@ const observedYtLikedIds = new Set<string>()
 const localLikeMutations = new Map<string, boolean>()
 const likeRequestSeq = new Map<string, number>()
 const likedListeners = new Set<() => void>()
+let likedSaveTimer: ReturnType<typeof setTimeout> | null = null
+let likedSaveDirty = false
+const pendingObserved = new Set<string>()
+let observedFlushQueued = false
+
+function flushLikedStorage() {
+  if (!likedSaveDirty) return
+  likedSaveDirty = false
+  if (likedSaveTimer) {
+    clearTimeout(likedSaveTimer)
+    likedSaveTimer = null
+  }
+  saveStoredLikedIds(safeStorage(), LIKED_STORAGE_KEY, likedIds)
+}
+
+function scheduleLikedStorage(immediate = false) {
+  likedSaveDirty = true
+  if (immediate) {
+    flushLikedStorage()
+    return
+  }
+  if (likedSaveTimer) return
+  likedSaveTimer = setTimeout(() => {
+    likedSaveTimer = null
+    flushLikedStorage()
+  }, 500)
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushLikedStorage)
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushLikedStorage()
+  })
+}
 
 // снимок меняется ссылкой: useSyncExternalStore перерисовывает подписчиков только по новому объекту
-const publishLiked = (ids: Set<string>, persist = false) => {
+const publishLiked = (ids: Set<string>, persist: boolean | 'immediate' = false) => {
+  if (setsEqual(likedIds, ids)) {
+    if (persist) scheduleLikedStorage(persist === 'immediate')
+    return
+  }
   likedIds = ids
-  if (persist) saveStoredLikedIds(safeStorage(), LIKED_STORAGE_KEY, ids)
+  if (persist) scheduleLikedStorage(persist === 'immediate')
   likedListeners.forEach(l => l())
 }
-const subscribeLiked = (l: () => void) => { likedListeners.add(l); return () => { likedListeners.delete(l) } }
+export const subscribeLiked = (l: () => void) => { likedListeners.add(l); return () => { likedListeners.delete(l) } }
 
-/** Наблюденный лайк с YouTube (альбом, поиск, страница артиста): не перебивает явное локальное снятие лайка */
+function flushObservedLiked() {
+  observedFlushQueued = false
+  if (pendingObserved.size === 0) return
+  let changed = false
+  for (const id of pendingObserved) {
+    if (!likedIds.has(id) && localLikeMutations.get(id) !== false) {
+      changed = true
+      break
+    }
+  }
+  if (!changed) {
+    pendingObserved.clear()
+    return
+  }
+  const next = new Set(likedIds)
+  for (const id of pendingObserved) {
+    if (localLikeMutations.get(id) !== false) next.add(id)
+  }
+  pendingObserved.clear()
+  publishLiked(next, true)
+}
+
+/** Наблюденный лайк с YouTube (альбом, поиск, страница артиста): батчится в микротаске, не дергает DOM на каждый трек */
 export function observeLiked(videoId: string, likeTargetId?: string): void {
   if (!videoId) return
   if (localLikeMutations.get(videoId) === false) return
   if (likeTargetId && localLikeMutations.get(likeTargetId) === false) return
 
-  let changed = false
+  let added = false
   observedYtLikedIds.add(videoId)
-  if (!likedIds.has(videoId)) changed = true
+  if (!likedIds.has(videoId)) {
+    pendingObserved.add(videoId)
+    added = true
+  }
   if (likeTargetId && likeTargetId !== videoId) {
     observedYtLikedIds.add(likeTargetId)
-    if (!likedIds.has(likeTargetId)) changed = true
+    if (!likedIds.has(likeTargetId)) {
+      pendingObserved.add(likeTargetId)
+      added = true
+    }
   }
-  if (!changed) return
-  const next = new Set(likedIds)
-  next.add(videoId)
-  if (likeTargetId) next.add(likeTargetId)
-  publishLiked(next, true)
+  if (!added || observedFlushQueued) return
+  observedFlushQueued = true
+  queueMicrotask(flushObservedLiked)
 }
 
 /** Пакетная фиксация YT-лайков из результатов поиска и подсказок */
@@ -606,9 +671,10 @@ export function clearLiked(): void {
   likedRun++
   likedFetch = null
   likedLoaded = false
+  pendingObserved.clear()
   observedYtLikedIds.clear()
   localLikeMutations.clear()
-  if (likedIds.size > 0) publishLiked(new Set(), true)
+  if (likedIds.size > 0) publishLiked(new Set(), 'immediate')
 }
 
 /** Плейлист лайков читаем постранично в фоне: первая страница публикуется сразу, остальные догружаются следом. */
@@ -647,7 +713,7 @@ export const loadLiked = () => likedFetch ??= (async () => {
       complete = !hasNext
       publishLiked(
         mergeLikedPage(likedIds, pageIds, localLikeMutations, complete, fetched, observedYtLikedIds),
-        true,
+        complete ? 'immediate' : true,
       )
       if (!hasNext) break
       try {
