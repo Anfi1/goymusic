@@ -12,11 +12,14 @@ async function checkUpdate() {
   const browser = await chromium.connectOverCDP(endpoint);
   const context = browser.contexts()[0];
   const page = context.pages()[0] || await context.waitForEvent('page');
-  // Старая версия ещё без aria-label на иконках. Ищем кнопки только внутри уведомления.
-  const banner = page.locator('div').filter({ has: page.getByRole('button', { name: 'Позже', exact: true }) })
+  // Старая версия без aria-label на иконках; учитываем RU и EN локали (v7.1.38+ стартует с системным языком).
+  const banner = page.locator('div')
+    .filter({ has: page.getByRole('button', { name: /^(Позже|Later)$/ }) })
     .filter({ has: page.getByText(process.env.EXPECTED, { exact: true }) }).last();
   await banner.getByRole('button').first().click({ timeout: 120000 });
-  const downloaded = page.getByText('Обновление загружено — перезапустите', { exact: true });
+  const downloaded = page.getByText(
+    /^(Обновление загружено\s*\u2014\s*перезапустите|Обновление загружено\. Перезапустите приложение|Update downloaded\. Restart to install)$/
+  );
   await downloaded.waitFor({ timeout: 300000 });
   const install = downloaded.locator('..').getByRole('button');
   await install.click({ noWaitAfter: true }).catch(error => {

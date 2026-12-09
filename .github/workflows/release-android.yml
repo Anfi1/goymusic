@@ -162,7 +162,27 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew assembleRelease --build-cache --parallel -PandroidVersionName="$VERSION" -PandroidVersionCode="$VERSION_CODE"
+          INIT_SCRIPT="${RUNNER_TEMP}/maven-mirror.gradle"
+          cat > "$INIT_SCRIPT" <<'EOF'
+          gradle.beforeProject { proj ->
+            proj.buildscript.repositories.maven {
+              url 'https://maven-central.storage-download.googleapis.com/maven2/'
+            }
+            proj.repositories.maven {
+              url 'https://maven-central.storage-download.googleapis.com/maven2/'
+            }
+          }
+          EOF
+          for attempt in 1 2 3; do
+            if ./gradlew assembleRelease --init-script "$INIT_SCRIPT" --build-cache --parallel -PandroidVersionName="$VERSION" -PandroidVersionCode="$VERSION_CODE"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "Gradle attempt ${attempt} failed; retrying in 15s..."
+            sleep 15
+          done
 
       - name: Verify APK signature and rename artifact
         env:
