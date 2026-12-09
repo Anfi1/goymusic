@@ -576,7 +576,8 @@ function createWindow() {
     urls: [
       '*://*.googleusercontent.com/*',
       '*://*.ggpht.com/*',
-      '*://*.googlevideo.com/*'
+      '*://*.googlevideo.com/*',
+      '*://api.music.yandex.net/get-mp3/*'
     ]
   }
 
@@ -588,6 +589,14 @@ function createWindow() {
   // сделано для auth- и SoundCloud-сессий (см. ниже).
   const cleanChromeUA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`
   session.defaultSession.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
+    if (details.url.includes('api.music.yandex.net/get-mp3/')) {
+      // api.music.yandex.net/get-mp3 режет любой CORS Origin (file://, localhost) с 403
+      delete details.requestHeaders['Origin']
+      delete details.requestHeaders['Referer']
+      details.requestHeaders['User-Agent'] = cleanChromeUA
+      callback({ requestHeaders: details.requestHeaders })
+      return
+    }
     details.requestHeaders['Referer'] = 'https://music.youtube.com/'
     details.requestHeaders['Origin'] = 'https://music.youtube.com'
     details.requestHeaders['User-Agent'] = cleanChromeUA

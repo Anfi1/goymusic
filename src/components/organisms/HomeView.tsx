@@ -101,12 +101,18 @@ export const HomeView: React.FC<{
   const sentinelRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [homeSource, setHomeSourceState] = useState<HomeSource>(getHomeSource());
-  const yandexMode = homeSource === 'yandex';
+  const [yandexEnabled, setYandexEnabledState] = useState<boolean>(isYandexEnabled());
+  const yandexMode = homeSource === 'yandex' && yandexEnabled;
   const handleSourceChange = useCallback((v: HomeSource) => { setHomeSource(v); setHomeSourceState(v); }, []);
   useEffect(() => {
     const onChange = (e: Event) => setHomeSourceState((e as CustomEvent).detail.source);
+    const onYandex = (e: Event) => setYandexEnabledState(!!(e as CustomEvent).detail?.enabled);
     window.addEventListener('home-source-changed', onChange);
-    return () => window.removeEventListener('home-source-changed', onChange);
+    window.addEventListener('yandex-enabled-changed', onYandex);
+    return () => {
+      window.removeEventListener('home-source-changed', onChange);
+      window.removeEventListener('yandex-enabled-changed', onYandex);
+    };
   }, []);
 
   const {
@@ -214,7 +220,7 @@ export const HomeView: React.FC<{
   // Переключатель в углу: YT-главная <-> Yandex-главная (волна + новинки).
   // Видна только когда интеграция включена в настройках; выбор сохраняется
   // (ytm-home-source) и общий с New Releases / Коллекциями.
-  const yandexToggle = isYandexEnabled() ? (
+  const yandexToggle = yandexEnabled ? (
     <div className={styles.sourceToggle}>
       <HomeSourceToggle value={homeSource} onChange={handleSourceChange} />
     </div>

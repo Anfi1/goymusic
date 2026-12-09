@@ -290,11 +290,14 @@ const LargeHeader = memo(({
     showToast(t('Link copied to clipboard'), 'success');
   }, [metadata?.id, showToast, t]);
 
+  const fallbackTrackThumb = tracks[0]?.thumbUrl || '';
+  const coverUrl = metadata?.thumbUrl || fallbackTrackThumb;
+
   const handleZoomCover = useCallback((e: React.MouseEvent) => {
-    if (!metadata?.thumbUrl) return;
+    if (!coverUrl) return;
     e.stopPropagation();
-    openImageViewer(metadata.thumbUrl, metadata.title);
-  }, [metadata]);
+    openImageViewer(coverUrl, metadata?.title);
+  }, [coverUrl, metadata?.title]);
 
   const isLikedSongs = playlistType === 'liked' || metadata?.id === 'LM';
   const isAlbum = !!(metadata?.type?.match(/ALBUM|SINGLE|EP|COMPILATION/i));
@@ -363,10 +366,13 @@ const LargeHeader = memo(({
           ) : (
             <>
               <LazyImage 
-                src={metadata?.thumbUrl} 
+                src={coverUrl} 
                 alt={displayTitle} 
                 className={styles.cover} 
                 placeholder={<Skeleton width="100%" height="100%" />}
+                fallback={fallbackTrackThumb && fallbackTrackThumb !== coverUrl
+                  ? <LazyImage src={fallbackTrackThumb} alt={displayTitle} className={styles.cover} placeholder={<Skeleton width="100%" height="100%" />} />
+                  : undefined}
               />
               {isFetchingNextPage && (
                 <div className={styles.syncOverlay}>
@@ -464,7 +470,7 @@ const LargeHeader = memo(({
                 </div>
 
                 <div className={styles.headerActions}>
-                  {targetRatingId && (isYandexMeta ? true : (metadata.likeStatus === 'LIKE' || !isOwned)) && (
+                  {targetRatingId && !isYandexPlaylistRouteId(metadata?.id) && (isYandexMeta ? true : (metadata.likeStatus === 'LIKE' || !isOwned)) && (
                     <IconButton
                       icon={Heart}
                       size={actionSize}
@@ -880,7 +886,10 @@ export const MainView = memo<MainViewProps>(({
     return mergedLikedTracks.filter((t: YTMTrack) => effectiveLikedSources.includes(resolveSource(t.source)));
   }, [mergedLikedTracks, isLikedSongsView, showSkeletons, effectiveLikedSources]);
   // Source filters and cached tracks describe the table, not the YouTube import.
-  const likedCountLabel = isLikedSongsView ? mirrorLabel ?? t('{n} song|{n} songs', { n: displayTracks.length }) : null;
+  const showYoutubeSyncLabel = effectiveLikedSources.includes('youtube');
+  const likedCountLabel = isLikedSongsView
+    ? (showYoutubeSyncLabel ? mirrorLabel : null) ?? t('{n} song|{n} songs', { n: displayTracks.length })
+    : null;
 
   const handleContextMenu = useCallback((e: any, track: any) => trackMenuRef.current?.open(e, track), []);
   const handlePlayTrack = useCallback((idx: number) => player.playTrackList(displayTracks, idx, playlistId || playlistType), [displayTracks, playlistId, playlistType]);
@@ -1006,7 +1015,7 @@ export const MainView = memo<MainViewProps>(({
         '--album-art': isDeckAlbum && playlistMetadata?.thumbUrl ? `url(${JSON.stringify(playlistMetadata.thumbUrl)})` : undefined,
       } as React.CSSProperties : undefined}
     >
-      <StickyTitlePanel isVisible={isSticky} collectionHero={collectionHero} metadata={playlistMetadata} playlistTracks={playlistTracks} totalReportedCount={totalReportedCount} likedCountLabel={likedCountLabel} isFetchingNextPage={isSyncing} viewLabel={viewLabel} viewTitle={viewTitle} />
+      <StickyTitlePanel isVisible={isSticky} collectionHero={collectionHero} metadata={playlistMetadata} playlistTracks={isLikedSongsView ? displayTracks : playlistTracks} totalReportedCount={totalReportedCount} likedCountLabel={likedCountLabel} isFetchingNextPage={isSyncing} viewLabel={viewLabel} viewTitle={viewTitle} />
       <div
         className={isDeck ? `${styles.virtuosoWrapper} deck-scroll` : styles.virtuosoWrapper}
         data-collection-scroll={isDeck ? playlistType : undefined}

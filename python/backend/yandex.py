@@ -1,4 +1,5 @@
 """Yandex Music catalog, library, radio and playback commands."""
+import hashlib
 import sys
 import time
 
@@ -425,8 +426,11 @@ def yandex_album_tracks(request, ctx):
             album_artists = (getattr(album, 'artists', None) if album else None) or []
             liked = False
             try:
-                likes = client.users_likes_albums(album_ids=[int(album_id)])
-                liked = any(str(getattr(li.album, 'id', '')) == str(album_id) for li in (likes or []) if li.album)
+                likes = client.users_likes_albums(rich=False)
+                liked = any(
+                    str(getattr(li, 'id', '') or getattr(getattr(li, 'album', None), 'id', '')) == str(album_id)
+                    for li in (likes or [])
+                )
             except Exception:
                 liked = False
             # Тип релиза как у самого Яндекса: single с одним треком -- сингл,
@@ -543,6 +547,38 @@ def yandex_rotor_feedback(request, ctx):
         ctx.emit({'status': 'error', 'message': str(e)})
 
 
+def _resolve_plain_yandex_stream(token, track_id):
+    """Запрашивает download-info без X-Yandex-Music-Client: Яндекс отдает mds.storage.yandex.net
+    с Access-Control-Allow-Origin: *, тогда как api.music.yandex.net/get-mp3/ режет CORS Origin с 403."""
+    if not token:
+        return None
+    headers = {'Authorization': f'OAuth {token}'}
+    r = requests.get(f'https://api.music.yandex.net/tracks/{track_id}/download-info', headers=headers, timeout=10)
+    if r.status_code != 200:
+        return None
+    infos = (r.json() or {}).get('result') or []
+    if not infos:
+        return None
+    best = sorted(infos, key=lambda i: (i.get('codec') != 'mp3', -(i.get('bitrateInKbps') or 0)))[0]
+    info_url = best.get('downloadInfoUrl')
+    if not info_url:
+        return None
+    sep = '&' if '?' in info_url else '?'
+    r2 = requests.get(f'{info_url}{sep}format=json', headers=headers, timeout=10)
+    if r2.status_code != 200:
+        return None
+    data = r2.json() or {}
+    host, path, ts, s = data.get('host'), data.get('path'), data.get('ts'), data.get('s')
+    if not (host and path and ts and s):
+        return None
+    sign = hashlib.md5(f'XGRlBW9FXlekgbPrRHuSiA{path[1:]}{s}'.encode('utf-8')).hexdigest()
+    return {
+        'url': f'https://{host}/get-mp3/{sign}/{ts}{path}',
+        'bitrate': best.get('bitrateInKbps'),
+        'codec': best.get('codec'),
+    }
+
+
 def yandex_stream_url(request, ctx):
     # Прямая ссылка живёт ~1 минуту с момента получения -- не кэшировать надолго.
     track_id = request.get('yandexId', '')
@@ -551,6 +587,20 @@ def yandex_stream_url(request, ctx):
         if not client:
             ctx.emit({'status': 'error', 'message': 'not authenticated'})
         else:
+            plain = None
+            try:
+                plain = _resolve_plain_yandex_stream(getattr(client, 'token', None), track_id)
+            except Exception as pe:
+                print(f"[warn] yandex_stream_url plain failed for {track_id}: {pe}", file=sys.stderr)
+            if plain and plain.get('url'):
+                ctx.emit({
+                    'status': 'ok',
+                    'url': plain['url'],
+                    'expires': int(time.time()) + 45,
+                    'bitrate': plain.get('bitrate'),
+                    'codec': plain.get('codec'),
+                })
+                return
             infos = client.tracks_download_info(track_id, get_direct_links=True)
             if not infos:
                 ctx.emit({'status': 'error', 'message': 'no download info'})
@@ -717,7 +767,11 @@ def yandex_playlist_tracks(request, ctx):
             if pl:
                 shorts = pl.fetch_tracks() or []
                 ids = [str(s.id) for s in shorts]
-                full = client.tracks(ids) if ids else []
+                full = []
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i:i + 500]
+                    if chunk:
+                        full.extend(client.tracks(chunk) or [])
                 by_id = {str(t.id): t for t in full if t}
                 for s in shorts:
                     t = by_id.get(str(s.id))

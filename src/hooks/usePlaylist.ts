@@ -340,10 +340,23 @@ export const usePlaylist = (type: PlaylistType, id?: string) => {
 
   const metadata = useMemo(() => {
     const base = (data?.pages[0] as any)?.metadata as PlaylistMetadata | null;
-    if (isLiked && base) {
+    if (isLiked) {
+      const fallbackThumb = base?.thumbUrl
+        || localTracks[0]?.track.thumbUrl
+        || scEntries[0]?.track.thumbUrl
+        || '';
+      const trackCount = base
+        ? (useLocalLikes ? localTracks.length + scEntries.length : base.trackCount + scEntries.length)
+        : localTracks.length + scEntries.length;
       return {
+        id: 'LM',
+        title: 'Liked Songs',
+        type: 'AUTO PLAYLIST',
+        owned: true,
+        privacy: 'PRIVATE',
         ...base,
-        trackCount: useLocalLikes ? localTracks.length + scEntries.length : base.trackCount + scEntries.length,
+        thumbUrl: fallbackThumb,
+        trackCount,
       } as PlaylistMetadata;
     }
     return base;

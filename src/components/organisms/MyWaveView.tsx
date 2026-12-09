@@ -316,7 +316,8 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
     let cancelled = false;
     const loadStations = (forceReload = false) => {
       const missingSc = isSoundCloudEnabled() && !!stationsCache && !stationsCache.some(s => s.kind === 'sc');
-      if (stationsCache && !forceReload && !missingSc) return;
+      const missingYandex = isYandexEnabled() && !!stationsCache && !stationsCache.some(s => s.kind === 'yandex');
+      if (stationsCache && !forceReload && !missingSc && !missingYandex) return;
       Promise.all([
         getScWaveStations().catch(() => []),
         getMixedForYou().catch(() => []),
@@ -337,14 +338,16 @@ export const MyWaveView: React.FC<MyWaveViewProps> = ({
     };
 
     loadStations();
-    const onScChanged = () => {
+    const onSourceToggle = () => {
       stationsCache = null;
       loadStations(true);
     };
-    window.addEventListener('sc-enabled-changed', onScChanged);
+    window.addEventListener('sc-enabled-changed', onSourceToggle);
+    window.addEventListener('yandex-enabled-changed', onSourceToggle);
     return () => {
       cancelled = true;
-      window.removeEventListener('sc-enabled-changed', onScChanged);
+      window.removeEventListener('sc-enabled-changed', onSourceToggle);
+      window.removeEventListener('yandex-enabled-changed', onSourceToggle);
     };
   }, []);
 

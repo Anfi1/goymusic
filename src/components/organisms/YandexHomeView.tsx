@@ -4,7 +4,7 @@ import { MediaCard } from '../molecules/MediaCard';
 import { MediaCardSkeleton } from '../molecules/MediaCardSkeleton';
 import { AudioLines, Sparkles, Library, Heart, Disc, ListMusic } from 'lucide-react';
 import {
-  getYandexWaveTracks, getYandexNewReleases, getYandexAlbumTracks, YandexAlbumResult,
+  getYandexWaveTracks, yandexRotorFeedback, getYandexNewReleases, getYandexAlbumTracks, YandexAlbumResult,
   getYandexPlaylists, getYandexPlaylistTracks, YandexPlaylistResult,
   getCachedYandexLikedTracks, syncYandexLikedTracks,
   yandexAlbumRouteId, yandexPlaylistRouteId,
@@ -81,7 +81,10 @@ export const YandexHomeView: React.FC<{
   }, []);
 
   const playWave = useCallback((index: number) => {
-    if (waveTracks && waveTracks.length > 0) player.playTrackList(waveTracks, index, 'yandex-wave');
+    if (waveTracks && waveTracks.length > 0) {
+      void yandexRotorFeedback('user:onyourwave', 'radioStarted');
+      player.playTrackList(waveTracks, index, 'yandex-wave', undefined, 'user:onyourwave');
+    }
   }, [waveTracks]);
 
   const playAlbum = useCallback(async (albumId: string) => {

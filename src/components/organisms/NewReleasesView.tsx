@@ -22,12 +22,18 @@ export const NewReleasesView: React.FC<NewReleasesViewProps> = ({
 }) => {
   const t = useT();
   const [homeSource, setHomeSourceState] = useState<HomeSource>(getHomeSource());
-  const yandexMode = homeSource === 'yandex';
+  const [yandexEnabled, setYandexEnabledState] = useState<boolean>(isYandexEnabled());
+  const yandexMode = homeSource === 'yandex' && yandexEnabled;
   const handleSourceChange = useCallback((v: HomeSource) => { setHomeSource(v); setHomeSourceState(v); }, []);
   useEffect(() => {
     const onChange = (e: Event) => setHomeSourceState((e as CustomEvent).detail.source);
+    const onYandex = (e: Event) => setYandexEnabledState(!!(e as CustomEvent).detail?.enabled);
     window.addEventListener('home-source-changed', onChange);
-    return () => window.removeEventListener('home-source-changed', onChange);
+    window.addEventListener('yandex-enabled-changed', onYandex);
+    return () => {
+      window.removeEventListener('home-source-changed', onChange);
+      window.removeEventListener('yandex-enabled-changed', onYandex);
+    };
   }, []);
 
   const { data: rawSections, isLoading, isFetching } = useQuery({
@@ -106,7 +112,7 @@ export const NewReleasesView: React.FC<NewReleasesViewProps> = ({
 
   // Переключатель источника стоит вплотную к заголовку, а не улетает в правый край:
   // он относится именно к этой вкладке, а не к странице целиком.
-  const yandexToggle = isYandexEnabled() ? (
+  const yandexToggle = yandexEnabled ? (
     <HomeSourceToggle value={homeSource} onChange={handleSourceChange} />
   ) : null;
 
