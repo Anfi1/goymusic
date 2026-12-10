@@ -238,4 +238,7 @@ def parse_song_menu_data(data: JsonDict) -> JsonDict:
 
 def parse_like_status(service: JsonDict) -> str:
     status = ["LIKE", "INDIFFERENT"]
-    return status[status.index(service["likeEndpoint"]["status"]) - 1]
+    raw = nav(service, ["likeEndpoint", "status"], True) if isinstance(service, dict) else None
+    if raw not in status:
+        return "INDIFFERENT"
+    return status[status.index(raw) - 1]

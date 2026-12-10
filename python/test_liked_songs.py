@@ -361,5 +361,42 @@ class LikedSongsIPC(unittest.TestCase):
             self.assertNotIn('likeTargetId', by_id[vid])
 
 
+    def test_parse_header_menu_data_ignores_toggle_button_without_like_endpoint(self):
+        from ytmusicapi.parsers.playlists import parse_header_menu_data
+        from ytmusicapi.parsers.songs import parse_like_status
+
+        header = {
+            'buttons': [
+                {
+                    'toggleButtonRenderer': {
+                        'defaultIcon': {'iconType': 'OFFLINE_DOWNLOAD'},
+                        'defaultServiceEndpoint': {'modalEndpoint': {'modal': {}}},
+                    }
+                },
+                {
+                    'toggleButtonRenderer': {
+                        'defaultIcon': {'iconType': 'LIBRARY_ADD'},
+                        'defaultServiceEndpoint': {'likeEndpoint': {'status': 'INDIFFERENT'}},
+                    }
+                },
+            ]
+        }
+        parsed = parse_header_menu_data(header)
+        self.assertEqual(parsed['likeStatus'], 'LIKE')
+
+        no_like_header = {
+            'buttons': [
+                {
+                    'toggleButtonRenderer': {
+                        'defaultIcon': {'iconType': 'OFFLINE_DOWNLOAD'},
+                        'defaultServiceEndpoint': {'feedbackEndpoint': {'feedbackToken': 'abc'}},
+                    }
+                }
+            ]
+        }
+        self.assertEqual(parse_header_menu_data(no_like_header)['likeStatus'], 'INDIFFERENT')
+        self.assertEqual(parse_like_status({'feedbackEndpoint': {}}), 'INDIFFERENT')
+
+
 if __name__ == '__main__':
     unittest.main()

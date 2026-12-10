@@ -38,17 +38,19 @@ def parse_header_menu_data(header: JsonDict) -> JsonDict:
     buttons = header.get("buttons", [])
 
     # 1. Like Status (Toggle Button)
-    toggle_button = find_object_by_key(buttons, "toggleButtonRenderer")
-    if toggle_button:
-        renderer = toggle_button["toggleButtonRenderer"]
+    for btn in buttons:
+        if not isinstance(btn, dict) or "toggleButtonRenderer" not in btn:
+            continue
+        renderer = btn["toggleButtonRenderer"]
         default_icon = nav(renderer, ["defaultIcon", "iconType"], True)
         is_toggled = nav(renderer, ["isToggled"], True)
         if default_icon == "BOOKMARK" or (default_icon == "BOOKMARK_BORDER" and is_toggled):
             res["likeStatus"] = "LIKE"
-        else:
-            service = nav(renderer, ["defaultServiceEndpoint"], True)
-            if service:
-                res["likeStatus"] = parse_like_status(service)
+            break
+        service = nav(renderer, ["defaultServiceEndpoint"], True)
+        if isinstance(service, dict) and "likeEndpoint" in service:
+            res["likeStatus"] = parse_like_status(service)
+            break
 
     # 2. Pin tokens (Menu)
     menu = None

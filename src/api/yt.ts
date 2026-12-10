@@ -252,6 +252,7 @@ export async function getUserInfo(): Promise<YTMUser | null> {
 }
 
 export async function addToHistory(videoId: string): Promise<void> {
+    if (!videoId || videoId.startsWith('yandex:') || videoId.includes('://')) return;
     const res = await pyCall('add_history_item', { videoId });
     if (res.status === 'ok') {
         console.log(`%c[history] YT history sent for ${videoId}`, 'color: #a6e3a1; font-weight: bold;');

@@ -266,8 +266,8 @@ export function getExpirationFromUrl(url: string): number {
  * Выполняет реальный вызов к Python-мосту с защитой от дублей и поддержкой отмены.
  */
 async function fetchStreamFromPython(videoId: string, signal?: AbortSignal, expectedSec?: number, skipFast: boolean = false): Promise<CacheEntry | null> {
-    // SoundCloud/URL-shaped ids must never reach the YouTube get_stream_url path
-    if (videoId.includes('://')) return null;
+    // SoundCloud/URL-shaped и Yandex id никогда не должны идти в YouTube get_stream_url
+    if (videoId.includes('://') || videoId.startsWith('yandex:')) return null;
 
     const pendingKey = skipFast ? `${videoId}:fallback` : videoId;
     // Если запрос для этого видео уже идет — просто подписываемся на него
@@ -371,7 +371,7 @@ export async function getStreamUrl(videoId: string, forceBypassCache: boolean = 
 
     // Приоритет 2: Yandex Music (прямая ссылка живёт ~60с -- кэш почти всегда мимо,
     // но проверяем на случай мгновенного повторного вызова в пределах этого окна).
-    const yandexId = yandexRegistry.get(videoId);
+    const yandexId = yandexRegistry.get(videoId) ?? (videoId.startsWith('yandex:') ? videoId.slice(7) : undefined);
     if (yandexId) {
         if (!forceBypassCache) {
             const cached = await streamCache.get(videoId);
@@ -482,7 +482,7 @@ export async function prefetchStreamUrl(videoId: string, expectedSec?: number) {
 
     // Yandex-ссылка живет ~60с, префетч заранее почти гарантированно протухнет
     // к моменту реального воспроизведения, поэтому просто ждем getStreamUrl() при play.
-    if (yandexRegistry.has(videoId)) return;
+    if (yandexRegistry.has(videoId) || videoId.startsWith('yandex:')) return;
 
     const scUrlPrefetch = scRegistry.get(videoId);
     if (scUrlPrefetch) {
