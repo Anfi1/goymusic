@@ -25,6 +25,7 @@ import java.util.Iterator;
 public class AuthPlugin extends Plugin {
 
     static final String YT_URL = "https://music.youtube.com";
+    static final String YT_API_URL = "https://www.youtube.com";
 
     @PluginMethod
     public void loginWithGoogle(PluginCall call) {
@@ -87,7 +88,13 @@ public class AuthPlugin extends Plugin {
     }
 
     private JSObject cookieResult(boolean ok) {
-        String cookies = CookieManager.getInstance().getCookie(YT_URL);
+        // youtubei.js шлет запросы на www.youtube.com, и CapacitorCookieManager берет куки с этого хоста:
+        // берем SAPISID оттуда же, чтобы подпись SAPISIDHASH совпадала с реальным Cookie-заголовком.
+        CookieManager cm = CookieManager.getInstance();
+        String cookies = cm.getCookie(YT_API_URL);
+        if (cookies == null || !cookies.contains("SAPISID=")) {
+            cookies = cm.getCookie(YT_URL);
+        }
         boolean loggedIn = ok && cookies != null && cookies.contains("SAPISID=");
         JSObject ret = new JSObject();
         ret.put("cookies", loggedIn ? cookies : "");
