@@ -1,5 +1,19 @@
 import React, { useState, useRef, useEffect, memo, useCallback } from 'react';
 import { Settings, LogOut, PanelLeftClose, PanelLeftOpen, User as UserIcon, ChevronDown, Music, Plus, History, Home, Heart, Library, Zap, Radio, AudioLines, HardDrive } from 'lucide-react';
+import {
+  HomeOutlineIcon,
+  HomeSolidIcon,
+  ZapOutlineIcon,
+  ZapSolidIcon,
+  HeartOutlineIcon,
+  HeartSolidIcon,
+  HardDriveOutlineIcon,
+  HardDriveSolidIcon,
+  AudioLinesOutlineIcon,
+  AudioLinesActiveIcon,
+  HistoryOutlineIcon,
+  HistoryActiveIcon,
+} from '../atoms/DeckIcons';
 import { NavLink } from '../molecules/NavLink';
 import { IconButton } from '../atoms/IconButton';
 import { YTMPlaylist, YTMUser, createPlaylist } from '../../api/yt';
@@ -209,12 +223,14 @@ const PlaylistItem = memo(({
   playlist, 
   isActive, 
   collapsed, 
+  deck,
   onSelectView,
   onContextMenu
 }: { 
   playlist: YTMPlaylist, 
   isActive: boolean, 
   collapsed: boolean, 
+  deck: boolean,
   onSelectView?: (view: ActiveView) => void,
   onContextMenu?: (e: React.MouseEvent, playlist: YTMPlaylist) => void
 }) => {
@@ -232,6 +248,7 @@ const PlaylistItem = memo(({
     <div onContextMenu={handleContextMenu}>
       <NavLink
         icon={Music}
+        thumbUrl={deck ? playlist.thumbUrl : undefined}
         label={collapsed ? '' : playlist.title}
         active={isActive}
         onClick={handleClick}
@@ -245,6 +262,7 @@ const PlaylistList = memo(({
   playlists, 
   activePlaylistId, 
   collapsed, 
+  deck,
   isInitializing, 
   onSelectView,
   onContextMenu
@@ -252,6 +270,7 @@ const PlaylistList = memo(({
   playlists: YTMPlaylist[], 
   activePlaylistId?: string | null, 
   collapsed: boolean, 
+  deck: boolean,
   isInitializing: boolean, 
   onSelectView?: (view: ActiveView) => void,
   onContextMenu?: (e: React.MouseEvent, playlist: YTMPlaylist) => void
@@ -279,6 +298,7 @@ const PlaylistList = memo(({
           playlist={pl}
           isActive={activePlaylistId === pl.id}
           collapsed={collapsed}
+          deck={deck}
           onSelectView={onSelectView}
           onContextMenu={onContextMenu}
         />
@@ -380,35 +400,35 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
 
       <nav aria-label={t('Browse')} className={sidebarStyles.mainNav}>
         <NavLink
-          icon={Home}
+          icon={deck ? (activeViewType === 'home' ? HomeSolidIcon : HomeOutlineIcon) : Home}
           label={collapsed ? '' : t('Home')}
           active={activeViewType === 'home'}
           onClick={handleNavigateHome}
           tooltip={collapsed ? t('Home') : undefined}
         />
         <NavLink
-          icon={Zap}
+          icon={deck ? (activeViewType === 'new-releases' ? ZapSolidIcon : ZapOutlineIcon) : Zap}
           label={collapsed ? '' : t('New Releases')}
           active={activeViewType === 'new-releases'}
           onClick={handleNavigateNewReleases}
           tooltip={collapsed ? t('New Releases') : undefined}
         />
         <NavLink
-          icon={Heart}
+          icon={deck ? (isLikedActive ? HeartSolidIcon : HeartOutlineIcon) : Heart}
           label={collapsed ? '' : likedLabel}
           active={isLikedActive}
           onClick={handleNavigateLiked}
           tooltip={collapsed ? likedLabel : undefined}
         />
         <NavLink
-          icon={HardDrive}
+          icon={deck ? (activePlaylistId === LOCAL_PLAYLIST_ID ? HardDriveSolidIcon : HardDriveOutlineIcon) : HardDrive}
           label={collapsed ? '' : t('Local')}
           active={activePlaylistId === LOCAL_PLAYLIST_ID}
           onClick={() => onSelectView?.({ type: 'playlist', playlistId: LOCAL_PLAYLIST_ID, playlistTitle: t('Local') })}
           tooltip={collapsed ? t('Local') : undefined}
         />
         <NavLink
-          icon={AudioLines}
+          icon={deck ? (activeViewType === 'my-wave' ? AudioLinesActiveIcon : AudioLinesOutlineIcon) : AudioLines}
           label={collapsed ? '' : t('My Wave')}
           active={activeViewType === 'my-wave'}
           onClick={handleNavigateMyWave}
@@ -423,7 +443,7 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
           hidden
         />
         <NavLink
-          icon={History}
+          icon={deck ? (activeViewType === 'history' ? HistoryActiveIcon : HistoryOutlineIcon) : History}
           label={collapsed ? '' : t('History')}
           active={activeViewType === 'history'}
           onClick={handleNavigateHistory}
@@ -464,6 +484,7 @@ export const Sidebar: React.FC<SidebarProps> = memo(({
                 playlists={playlists}
                 activePlaylistId={activePlaylistId}
                 collapsed={collapsed}
+                deck={deck}
                 isInitializing={!!isInitializing}
                 onSelectView={onSelectView}
                 onContextMenu={handlePlaylistContextMenu}

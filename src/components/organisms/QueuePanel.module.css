@@ -210,8 +210,8 @@
 }
 
 :root[data-layout="deck"] .header {
-    padding: 18px 16px 10px;
-    gap: 8px;
+    padding: 12px 12px 6px;
+    gap: 6px;
     flex-wrap: wrap;
 }
 
@@ -220,11 +220,11 @@
 }
 
 :root[data-layout="deck"] :is(.queueItemWrapper, .section) {
-    padding-inline: 8px;
+    padding-inline: 6px;
 }
 
 :root[data-layout="deck"] .sectionHeader {
-    padding: 10px 8px 4px;
+    padding: 6px 6px 3px;
     color: var(--text-sub);
     opacity: 1;
     font-size: var(--fs-xs);

@@ -36,8 +36,24 @@
     text-overflow: ellipsis;
 }
 
+.iconWrap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
 .icon {
     flex-shrink: 0;
+}
+
+.thumb {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    object-fit: cover;
+    flex-shrink: 0;
+    background: var(--cover-placeholder-bg);
 }
 
 /* Collapsed state: center icon when label is empty */
@@ -48,9 +64,30 @@
 }
 
 :root[data-layout="deck"] .container {
+    position: relative;
     transition: background-color 0.15s ease, color 0.15s ease;
     opacity: 1;
     color: var(--text-sub);
+}
+
+:root[data-layout="deck"] .iconWrap {
+    opacity: 0.78;
+    transform: scale(1);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+}
+
+:root[data-layout="deck"] .container:hover .iconWrap {
+    opacity: 1;
+}
+
+:root[data-layout="deck"] .container.active .iconWrap {
+    opacity: 1;
+    transform: scale(1.12);
+}
+
+:root[data-layout="deck"] .withThumb {
+    gap: 10px;
+    padding: 5px 10px;
 }
 
 :root[data-sidebar-buttons="new"] .container {
@@ -64,4 +101,16 @@
 :root[data-layout="deck"] .container.active {
     background: var(--deck-selected);
     color: var(--text-main);
+    font-weight: 600;
+}
+
+:root[data-layout="deck"] .container.active::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 6px;
+    bottom: 6px;
+    width: 3px;
+    border-radius: 0 var(--radius-full) var(--radius-full) 0;
+    background: var(--text-main);
 }

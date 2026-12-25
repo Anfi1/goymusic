@@ -280,6 +280,10 @@
     opacity: 1;
 }
 
+.actionsSlot {
+    display: contents;
+}
+
 .likeBtnGroup {
     composes: group from './TrackActions.module.css';
     display: flex;
@@ -326,13 +330,34 @@ tr:is(:hover, :focus-within) .bestBadge {
 }
 }
 
-/* Молния отдает свое место второй кнопке с той же скоростью.
-   Уже выбранная оценка при этом остается на месте. */
+/* Фиксированная сетка колонок в Deck: лайк всегда стоит в своей вертикальной колонке
+   и не съезжает при наведении или наличии молнии; молния занимает слот дизлайка и
+   плавно уступает ему место без фантомного gap. */
+:root[data-layout="deck"] .actionsSlot {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+}
+
+:root[data-layout="deck"] .likeBtnGroup > button {
+    width: var(--track-action-width);
+}
+
 :root[data-layout="deck"] .bestBadge {
     --badge-visible: calc(1 - var(--track-actions-open, 0));
-    width: calc(var(--track-action-width) * var(--badge-visible));
+    position: absolute;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    width: var(--track-action-width);
     opacity: var(--badge-visible);
-    transition: width var(--track-action-reveal), opacity 120ms ease-out;
+    pointer-events: none;
+    transition: opacity 120ms ease-out;
+}
+
+:root[data-layout="deck"] .actionsSlot:has(button:nth-child(2)[aria-pressed="true"]) .bestBadge {
+    opacity: 0;
 }
 
 .likeBtn {

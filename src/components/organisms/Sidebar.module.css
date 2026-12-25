@@ -325,6 +325,16 @@
     .sectionTitle { font-size: var(--fs-base); text-transform: none; letter-spacing: normal; }
 }
 
+:root[data-layout="deck"] .sidebar:not(.collapsed) .header {
+    flex-wrap: nowrap;
+    overflow: hidden;
+}
+
+:root[data-layout="deck"] .sidebar:not(.collapsed) .logo {
+    min-width: 0;
+    overflow: hidden;
+}
+
 :root[data-layout="deck"] .collapsed .header {
     flex-direction: column;
 }
@@ -336,7 +346,7 @@
 
 :root[data-layout="deck"] .toggleBtn {
     opacity: 1;
-    color: var(--accent);
+    color: var(--text-main);
 }
 
 :root[data-layout="deck"] .toggleBtn:hover {
@@ -350,23 +360,43 @@
     background: var(--deck-popover);
 }
 
-:root[data-layout="deck"] .collectionButton {
-    border-radius: var(--radius-sm);
+:root[data-layout="deck"] .playlistSection {
+    margin-top: 6px;
 }
 
-:root[data-layout="deck"] .collectionButton:hover,
+:root[data-layout="deck"] .sectionHeader {
+    min-height: 24px;
+    padding-inline: 12px;
+    margin-bottom: 4px;
+}
+
+:root[data-layout="deck"] .collectionButton {
+    min-height: auto;
+    padding-inline: 0;
+    border-radius: 0;
+    transition: color 0.15s ease, opacity 0.15s ease;
+}
+
+:root[data-layout="deck"] .collectionButton:hover {
+    background: none;
+    color: var(--accent);
+}
+
 :root[data-layout="deck"] .userTrigger:hover,
 :root[data-layout="deck"] .menuItem:not(.logoutBtn):hover {
     background: var(--cover-hover);
 }
 
 :root[data-layout="deck"] .collectionButton[aria-current="page"] {
-    background: var(--deck-selected);
-    color: var(--text-main);
+    background: none;
+    color: var(--accent);
 }
 
 :root[data-layout="deck"] .sectionTitle {
-    color: var(--text-sub);
+    font-size: var(--fs-xs);
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    color: var(--text-dim);
     opacity: 1;
 }
 

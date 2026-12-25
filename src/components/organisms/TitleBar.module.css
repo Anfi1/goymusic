@@ -256,6 +256,10 @@
     height: 22px;
 }
 
+:root[data-layout="deck"] .searchInput:focus-visible {
+    outline: none;
+}
+
 :root[data-layout="deck"] .suggestionsDropdown {
     background: var(--deck-popover);
     backdrop-filter: none;

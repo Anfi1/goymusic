@@ -1,10 +1,11 @@
 import React from 'react';
-import { LucideIcon, Loader2 } from 'lucide-react';
+import { Loader2 } from 'lucide-react';
+import type { IconComponent } from './Icon';
 import { useT } from '../../i18n';
 import styles from './IconButton.module.css';
 
 export interface IconButtonProps {
-  icon: LucideIcon;
+  icon: IconComponent;
   onClick?: (e: React.MouseEvent) => void;
   size?: number;
   iconSize?: number;

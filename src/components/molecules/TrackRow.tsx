@@ -302,15 +302,17 @@ export const TrackRow = memo(forwardRef<HTMLTableRowElement, TrackRowProps>((pro
   const durationContent = (
     <>
       <OverrideIndicator id={id} />
-      {id && <div className={styles.likeBtnGroup}><LikeButton trackData={props} hideDislike={hideDislike || resolveSource(source) === 'soundcloud' || resolveSource(source) === 'yandex'} /></div>}
-      {best && (
-        <Zap
-          size={14}
-          className={`${styles.bestBadge} ${tier ? styles[tier] : ''}`}
-          fill={tier ? 'currentColor' : 'none'}
-          data-tooltip={tier === 'top' ? t('Top hit') : tier === 'hot' ? t('Hit') : t('Popular')}
-        />
-      )}
+      <div className={styles.actionsSlot}>
+        {id && <div className={styles.likeBtnGroup}><LikeButton trackData={props} hideDislike={hideDislike || resolveSource(source) === 'soundcloud' || resolveSource(source) === 'yandex'} /></div>}
+        {best && (
+          <Zap
+            size={14}
+            className={`${styles.bestBadge} ${tier ? styles[tier] : ''}`}
+            fill={tier ? 'currentColor' : 'none'}
+            data-tooltip={tier === 'top' ? t('Top hit') : tier === 'hot' ? t('Hit') : t('Popular')}
+          />
+        )}
+      </div>
       <span className={styles.durationText}>{duration}</span>
     </>
   );

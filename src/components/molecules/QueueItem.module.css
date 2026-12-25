@@ -231,8 +231,8 @@
 }
 
 :root[data-layout="deck"] .item {
-    gap: 10px;
-    padding: 6px 8px;
+    gap: 9px;
+    padding: 4px 6px;
     border-radius: var(--radius-sm);
     transition: background-color 0.15s;
 }

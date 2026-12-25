@@ -354,8 +354,8 @@
 }
 
 :root[data-layout="deck"] .buttons .playKey svg {
-    width: 24px;
-    height: 24px;
+    width: 26px;
+    height: 26px;
     fill: currentColor;
 }
 

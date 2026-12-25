@@ -1,10 +1,10 @@
-import React from 'react';
-import { LucideIcon } from 'lucide-react';
-import { Icon } from '../atoms/Icon';
+import React, { useEffect, useState } from 'react';
+import { Icon, IconComponent } from '../atoms/Icon';
 import styles from './NavLink.module.css';
 
 interface NavLinkProps {
-  icon?: LucideIcon;
+  icon?: IconComponent;
+  thumbUrl?: string;
   label: string;
   active?: boolean;
   onClick?: () => void;
@@ -18,23 +18,46 @@ interface NavLinkProps {
  */
 export const NavLink: React.FC<NavLinkProps> = React.memo(({
   icon,
+  thumbUrl,
   label,
   active = false,
   onClick,
   tooltip,
   hidden
 }) => {
+  const [thumbFailed, setThumbFailed] = useState(false);
+
+  useEffect(() => {
+    setThumbFailed(false);
+  }, [thumbUrl]);
+
   if (hidden) return null;
+  const showThumb = Boolean(thumbUrl && thumbUrl.trim() && !thumbFailed);
+
   return (
     <button
       type="button"
-      className={`${styles.container} ${active ? styles.active : ''}`}
+      className={`${styles.container} ${active ? styles.active : ''} ${showThumb ? styles.withThumb : ''}`}
       aria-label={label || tooltip}
       aria-current={active ? 'page' : undefined}
       onClick={onClick}
       data-tooltip={tooltip || undefined}
     >
-      {icon && <Icon icon={icon} size={18} className={styles.icon} />}
+      {showThumb ? (
+        <img
+          src={thumbUrl}
+          alt=""
+          loading="lazy"
+          className={styles.thumb}
+          onError={() => setThumbFailed(true)}
+        />
+      ) : (
+        icon && (
+          <span className={styles.iconWrap}>
+            <Icon icon={icon} size={18} className={styles.icon} />
+          </span>
+        )
+      )}
       <span className={styles.label}>{label}</span>
     </button>
   );

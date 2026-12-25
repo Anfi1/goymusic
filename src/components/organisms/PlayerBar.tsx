@@ -5,6 +5,7 @@ import {
   Infinity as InfinityIcon
 } from 'lucide-react';
 import { IconButton } from '../atoms/IconButton';
+import { SkipBackSolidIcon, SkipForwardSolidIcon, PlaySolidIcon, PauseSolidIcon } from '../atoms/DeckIcons';
 import { CoverPlaceholder } from '../atoms/CoverPlaceholder';
 import { SourceBadge } from '../atoms/SourceBadge';
 import { ProgressBar, ProgressBarRef } from '../atoms/ProgressBar';
@@ -520,7 +521,7 @@ const ShuffleButton = memo(() => {
   return <IconButton icon={Shuffle} size={32} iconSize={16} active={active} title={t('Shuffle')} onClick={() => player.toggleShuffle()} />;
 });
 
-const PlayPauseButton = memo(() => {
+const PlayPauseButton = memo(({ deck = false }: { deck?: boolean }) => {
   const t = useT();
   const [isPlaying, setIsPlaying] = useState(player.isPlaying);
   const [hasError, setHasError] = useState(player.hasStreamError);
@@ -531,9 +532,12 @@ const PlayPauseButton = memo(() => {
       if (player.hasStreamError !== hasError) setHasError(player.hasStreamError);
     });
   }, [isPlaying, hasError]);
+  const icon = deck
+    ? (isPlaying ? PauseSolidIcon : PlaySolidIcon)
+    : (isPlaying ? Pause : Play);
   return (
     <div style={{ position: 'relative', display: 'inline-flex', flexDirection: 'column', alignItems: 'center' }}>
-      <IconButton icon={isPlaying ? Pause : Play} size={44} iconSize={20} variant="solid" className={styles.playKey} title={isPlaying ? t('Pause') : t('Play')} onClick={() => player.togglePlay()} />
+      <IconButton icon={icon} size={44} iconSize={20} variant="solid" className={styles.playKey} title={isPlaying ? t('Pause') : t('Play')} onClick={() => player.togglePlay()} />
       {hasError && (
         <span style={{ position: 'absolute', bottom: -12, display: 'flex', alignItems: 'center', gap: 2, fontSize: 9, color: 'var(--danger)', whiteSpace: 'nowrap', pointerEvents: 'none' }}>
           <AlertCircle size={8} />
@@ -613,15 +617,15 @@ const OverrideButton = memo(({ onOpen }: { onOpen: (track: YTMTrack) => void }) 
   );
 });
 
-const PlayerControls = memo(() => {
+const PlayerControls = memo(({ deck = false }: { deck?: boolean }) => {
   const t = useT();
   return (
     <div className={styles.buttons}>
       <DislikeButton />
       <ShuffleButton />
-      <IconButton icon={SkipBack} size={32} iconSize={20} title={t('Previous track')} onClick={() => player.prev()} />
-      <PlayPauseButton />
-      <IconButton icon={SkipForward} size={32} iconSize={20} title={t('Next track')} onClick={() => player.next()} />
+      <IconButton icon={deck ? SkipBackSolidIcon : SkipBack} size={32} iconSize={20} title={t('Previous track')} onClick={() => player.prev()} />
+      <PlayPauseButton deck={deck} />
+      <IconButton icon={deck ? SkipForwardSolidIcon : SkipForward} size={32} iconSize={20} title={t('Next track')} onClick={() => player.next()} />
       <RepeatButton />
       <LikeButton />
     </div>
@@ -654,7 +658,7 @@ export const PlayerBar: React.FC<PlayerBarProps> = memo(({
       {infoSection}
       <div className={styles.controls}>
         {!deck && <TimeProgress />}
-        <PlayerControls />
+        <PlayerControls deck={deck} />
       </div>
       <div className={styles.extra}>
         <AutoplayButton />
