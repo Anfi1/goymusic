@@ -1,4 +1,4 @@
-use std::{fs, io, path::Path, process::{Child, Stdio}, time::{Duration, Instant}};
+use std::{fs, io, path::Path, process::Child, time::{Duration, Instant}};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum State {
@@ -23,8 +23,7 @@ impl Job {
         let directory = tempfile::Builder::new().prefix("update-").rand_bytes(12).tempdir_in(root)?;
         let mut command = crate::electron_handoff::command()?;
         command.arg("--native-update")
-            .env("GOYMUSIC_UPDATE_JOB", directory.path().file_name().unwrap())
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            .env("GOYMUSIC_UPDATE_JOB", directory.path().file_name().unwrap());
         if let Some(version) = target { command.env("GOYMUSIC_UPDATE_VERSION", version); }
         let child = command.spawn()?;
         let seconds = if target.is_some() { 30 * 60 } else { 45 };

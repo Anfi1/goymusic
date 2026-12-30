@@ -48,7 +48,7 @@ let logPath: string = '';
 function logToFile(msg: string) {
   const timestamp = new Date().toISOString();
   const logMsg = `[${timestamp}] ${msg}\n`;
-  console.log(msg);
+  if (!app.isPackaged) console.log(msg);
   try {
     if (logPath) appendFileSync(logPath, logMsg);
   } catch (e) {
@@ -96,11 +96,12 @@ if (!gotTheLock) {
       await runNativeUpdate()
       return
     }
+    let modeResetFailed = false
     if (app.isPackaged && process.platform === 'win32') {
       const profile = app.getPath('userData')
       const mode = savedNativeMode(profile)
       if (returnRequested || process.argv.includes('--return-to-electron')) {
-        if (!savePlayerMode(profile, 'electron')) console.warn('Cannot reset player mode')
+        modeResetFailed = !savePlayerMode(profile, 'electron')
       } else if (mode) {
         // До подтверждения от Rust не запускаем окно, трей, Python и фоновые службы Electron.
         nativeHandoff = new AbortController()
@@ -115,7 +116,7 @@ if (!gotTheLock) {
         }
         nativeHandoff = null
         // При поврежденной установке оставляем пользователю рабочий Electron.
-        savePlayerMode(profile, 'electron')
+        modeResetFailed = !savePlayerMode(profile, 'electron')
       }
     }
     // True portable logs: next to the executable/resources
@@ -126,6 +127,7 @@ if (!gotTheLock) {
     // Clear log on start
     try { writeFileSync(logPath, ''); } catch(e) {}
 
+    if (modeResetFailed) logToFile('Cannot reset player mode')
     logToFile(`App starting... Version: ${app.getVersion()}`);
     logToFile(`Platform: ${process.platform}, Arch: ${process.arch}`);
     logToFile(`Packaged: ${app.isPackaged}`);
@@ -274,6 +276,15 @@ function scheduleRPCRetry() {
 // Central dispatcher for Python responses
 const pendingCalls = new Map<string, { resolve: Function, reject: Function, timeout: NodeJS.Timeout }>()
 
+function rejectPendingPythonCalls(proc: ChildProcess) {
+  if (pyProc !== proc) return
+  for (const { timeout, reject } of pendingCalls.values()) {
+    clearTimeout(timeout)
+    reject(new Error('Python connection closed'))
+  }
+  pendingCalls.clear()
+}
+
 function createPyProc() {
   const root = getAppRoot();
   const scriptPath = join(root, 'python', 'api.py')
@@ -329,8 +340,11 @@ function tryNextPython(candidates: string[], index: number, scriptPath: string, 
     });
 
     pyProc = proc
+    // Дочерний процесс может завершиться между проверкой writable и записью запроса.
+    proc.stdin.on('error', () => rejectPendingPythonCalls(proc))
     const onStartError = (err: Error) => {
       if (pyProc !== proc) return
+      rejectPendingPythonCalls(proc)
       pyProc = null
       logToFile(`Failed to start with ${pyPath}: ${err.message}`)
       tryNextPython(candidates, index + 1, scriptPath, root)
@@ -386,6 +400,7 @@ function setupPyHandlers(proc: ChildProcess, usedPath: string) {
   proc.on('close', (code) => {
     logToFile(`Python process (${usedPath}) exited with code ${code}`);
     if (pyProc !== proc) return
+    rejectPendingPythonCalls(proc)
     pyProc = null
     stopPoTokenTimers()
     getLiveMainWindow()?.webContents.send('py:event', { event: 'backend_dead', code });
@@ -438,6 +453,7 @@ function killScChrome() {
 }
 
 function configureUpdater(installOnQuit: boolean) {
+  if (app.isPackaged) autoUpdater.logger = null
   autoUpdater.autoDownload = false
   autoUpdater.autoInstallOnAppQuit = installOnQuit
   // NSIS-апдейтер по умолчанию не знает, что юзер ставил приложение в кастомную
@@ -917,7 +933,7 @@ ipcMain.on('rpc:clear', () => {
 // (например, для отправки свежего PO Token без похода через renderer).
 function callPython(command: string, args: any = {}): Promise<any> {
   return new Promise((resolve, reject) => {
-    if (!pyProc || !pyProc.stdin || !pyProc.stdout) {
+    if (!pyProc?.stdin?.writable || !pyProc.stdout) {
       reject('Python process not available')
       return
     }
@@ -931,8 +947,17 @@ function callPython(command: string, args: any = {}): Promise<any> {
       reject(`Python call timeout: ${command} (${callId})`)
     }, timeoutMs)
 
+    const proc = pyProc
     pendingCalls.set(callId, { resolve, reject, timeout })
-    pyProc.stdin.write(JSON.stringify({ command, ...args, callId }) + '\n')
+    try {
+      pyProc.stdin.write(JSON.stringify({ command, ...args, callId }) + '\n', error => {
+        if (error) rejectPendingPythonCalls(proc)
+      })
+    } catch (error) {
+      clearTimeout(timeout)
+      pendingCalls.delete(callId)
+      reject(error)
+    }
   })
 }
 
@@ -942,7 +967,7 @@ ipcMain.handle('py:call', async (event, command, args = {}) => {
 })
 
 ipcMain.handle('py:cancel', async (event, callId) => {
-  if (pyProc && pyProc.stdin) {
+  if (pyProc?.stdin?.writable) {
     // If it's still pending in Electron, clean it up
     if (pendingCalls.has(callId)) {
       const { timeout, reject } = pendingCalls.get(callId)!

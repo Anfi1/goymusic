@@ -1814,6 +1814,7 @@ struct Deck {
     prepared_target: Option<String>,
     cache_epoch: u64,
     clearing_cache: bool,
+    resolve_retried: bool,
     stream_retried: Option<u64>,
     retry_paused: bool,
     overrides: LocalOverrides,
@@ -2155,6 +2156,7 @@ impl Deck {
             prepared_target: None,
             cache_epoch: 0,
             clearing_cache: false,
+            resolve_retried: false,
             stream_retried: None,
             retry_paused: false,
             overrides,
@@ -4490,6 +4492,7 @@ impl Deck {
         } else {
             self.prepared_target = None;
         }
+        self.resolve_retried = false;
         self.stream_retried = None;
         self.retry_paused = false;
         self.ambient_source_revision = self.ambient_source_revision.wrapping_add(1);
@@ -10509,6 +10512,14 @@ impl Deck {
                             self.load_stream(id, source);
                         }
                         Err(e) => {
+                            // Пока ссылки нет, не сигнализируем Python об отказе CDN через skipFast.
+                            if remote && !self.resolve_retried && self.stream_retried != Some(id)
+                                && stream_resolve::retryable_failure(&e)
+                            {
+                                self.resolve_retried = true;
+                                self.pending_generation = Some(id);
+                                return self.resolve(false);
+                            }
                             self.fail(e);
                         }
                     }

@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 
 const ELECTRON_EXE: &str = "GoyMusic.exe";
@@ -123,7 +123,9 @@ fn is_handoff_env(key: &OsStr) -> bool {
 pub fn command() -> io::Result<Command> {
     let install = install_dir()?;
     let mut command = Command::new(install.join(ELECTRON_EXE));
-    command.current_dir(install);
+    // Канал READY уже закрыт первым Electron. Не передаем его новому процессу.
+    command.current_dir(install)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     for (key, _) in std::env::vars_os().filter(|(key, _)| is_handoff_env(key)) {
         command.env_remove(key);
     }

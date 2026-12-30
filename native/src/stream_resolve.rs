@@ -1,5 +1,18 @@
 use std::time::{Duration, Instant};
 
+pub fn retryable_failure(error: &str) -> bool {
+    matches!(error, "Failed to obtain stream URL" | "Catalog disconnected")
+}
+
+#[test]
+fn retry_temporary_stream_failures_only() {
+    assert!(retryable_failure("Failed to obtain stream URL"));
+    assert!(retryable_failure("Catalog disconnected"));
+    for reason in ["Cancelled", "Track request timed out", "Connect a SoundCloud account", "Missing track ID"] {
+        assert!(!retryable_failure(reason));
+    }
+}
+
 pub const MAX_ACTIVE: usize = 2;
 const SWITCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
