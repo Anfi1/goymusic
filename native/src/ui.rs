@@ -5794,7 +5794,7 @@ impl Deck {
             let action = Message::ReturnToElectron;
             let control = button(text(tr(lang, "settings.return_to_electron")).size(13).font(MEDIUM))
                 .padding([6, 12])
-                .on_press(action.clone())
+                .on_press_maybe(self.update_job.is_none().then(|| action.clone()))
                 .style(move |_, status| action_style(p, false, false, status));
             setting_controls(
                 text(tr(lang, "settings.return_to_electron_desc")).size(14).color(p.text_dim).width(Fill).into(),
@@ -5877,14 +5877,68 @@ impl Deck {
             .style(move |_, s| action_style(p, false, !self.runtime_status.all_ready(), s));
 
         let runtime = column![text(rt_title).size(14).color(p.text_main), rt_desc].spacing(5).width(Fill);
+        let version_value = text(crate::release_check::VERSION).size(14).color(p.text_sub);
+        let (release_status, version_control): (String, Element<'_, Message>) =
+            if crate::electron_handoff::available() {
+                use crate::release_check::State;
+
+                let localized = |en: &'static str, ru: &'static str| match lang {
+                    Language::En => en,
+                    Language::Ru => ru,
+                };
+                let check_label = localized("Check for updates", "Проверить обновления");
+                let (status, label, action) = match &self.release {
+                    State::Idle => (String::new(), check_label.into(), Some(Message::CheckRelease)),
+                    State::Checking => (String::new(), localized("Checking...", "Проверка...").into(), None),
+                    State::Current => (
+                        localized("Up to date", "Версия актуальна").into(),
+                        check_label.into(),
+                        Some(Message::CheckRelease),
+                    ),
+                    State::Available(version) => (
+                        format!("{} {version}", localized("New version", "Доступна версия")),
+                        localized("Update and restart", "Обновить и перезапустить").into(),
+                        Some(Message::InstallRelease),
+                    ),
+                    State::Downloading(progress) => (
+                        String::new(),
+                        format!("{} {progress}%", localized("Downloading", "Загрузка")),
+                        None,
+                    ),
+                    State::Installing => (String::new(), localized("Installing...", "Установка...").into(), None),
+                    State::Failed => (
+                        localized("Update failed", "Ошибка обновления").into(),
+                        localized("Retry", "Повторить").into(),
+                        Some(Message::CheckRelease),
+                    ),
+                };
+                let control = button(text(label).size(13).font(MEDIUM))
+                    .padding([6, 12])
+                    .on_press_maybe(action.clone())
+                    .style(move |_, s| action_style(p, false, false, s));
+                let control = if let Some(action) = action {
+                    crate::focus_button::control_for(
+                        control.into(), iced::widget::Id::new("settings-release-update"), action, p.accent, true,
+                    )
+                } else {
+                    control.into()
+                };
+                let version_control = row![version_value, control]
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .into();
+                (status, version_control)
+            } else {
+                (String::new(), version_value.into())
+            };
         let version = setting_row(
             p,
             match lang {
                 Language::En => "Current version",
                 Language::Ru => "Текущая версия",
             },
-            "",
-            text(crate::release_check::VERSION).size(14).color(p.text_sub).into(),
+            release_status,
+            version_control,
         );
         let runtime_row: Element<'_, Message> = if self.width <= 1100.0 {
             column![runtime, rt_btn].spacing(10).padding([8, 0]).into()

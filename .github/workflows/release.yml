@@ -124,6 +124,8 @@ jobs:
           $ffmpeg = @(Get-ChildItem "python/bin/Lib/site-packages/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v*.exe" -File)
           if ($ffmpeg.Count -ne 1) { throw "Expected one bundled FFmpeg for the Rust tests" }
           $env:GOYMUSIC_TEST_FFMPEG = $ffmpeg[0].FullName
+          node --experimental-strip-types --test electron/nativeHandoff.test.mjs electron/nativeUpdate.test.mjs
+          if ($LASTEXITCODE) { throw "Player handoff or update helper tests failed" }
           cargo test --release --locked --manifest-path native/Cargo.toml --target-dir native/target/verified
           if ($LASTEXITCODE) { throw "Native player tests failed" }
           npm run build:native
@@ -196,6 +198,15 @@ jobs:
           npm install --prefix "$env:RUNNER_TEMP/update-driver" --ignore-scripts --no-audit --no-fund playwright-core@1.55.1
           if ($LASTEXITCODE) { throw "Cannot install update driver" }
           & ./.github/workflows/check-windows-upgrade.ps1 -LocalFeed
+
+      - name: Verify hidden Rust update helper and native relaunch before publication
+        if: steps.version.outputs.previous != '0.0.0'
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          PREVIOUS: ${{ steps.version.outputs.previous }}
+          EXPECTED: ${{ steps.version.outputs.version }}
+        run: ./.github/workflows/check-rust-upgrade.ps1
 
       # --- Push version bump & tag ---
       - name: Ensure git tag exists and push

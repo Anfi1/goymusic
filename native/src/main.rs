@@ -957,6 +957,9 @@ enum Message {
     SharedLink(Arc<links::ParsedDeepLink>),
     CheckHandoffLink,
     ReleaseChecked(Option<String>),
+    CheckRelease,
+    InstallRelease,
+    UpdateProgress,
     Page(Page),
     GoBack,
     RefreshPage,
@@ -1711,6 +1714,8 @@ fn suggested_late_providers_mix_after_the_scroll_anchor() {
 }
 
 struct Deck {
+    release: release_check::State,
+    update_job: Option<release_check::Job>,
     theme: Theme,
     #[allow(dead_code)]
     logo: Handle,
@@ -2051,6 +2056,8 @@ impl Deck {
         let radio_sources = prefs.radio_sources.effective(prefs.soundcloud_enabled, prefs.yandex_enabled);
 
         let mut state = Self {
+            release: release_check::State::Idle,
+            update_job: None,
             theme,
             logo: Handle::from_bytes(ICON),
             prefs,
@@ -6332,6 +6339,7 @@ impl Deck {
     }
 
     fn shutdown_cleanup(&mut self) {
+        if let Some(job) = self.update_job.take() { job.cancel(); }
         #[cfg(windows)]
         if self.handoff_window_registered {
             if let Some(root) = queue_root() {
@@ -11583,17 +11591,57 @@ impl Deck {
                 self.shutdown_cleanup();
                 return iced::exit();
             }
+            Message::CheckRelease | Message::InstallRelease => {
+                use release_check::{Job, State};
+                if self.update_job.is_some() || !electron_handoff::available() { return Task::none(); }
+                let target = match (&self.release, msg) {
+                    (State::Available(v), Message::InstallRelease) => Some(v.as_str()),
+                    (_, Message::CheckRelease) => None,
+                    _ => return Task::none(),
+                };
+                self.update_job = queue_root().and_then(|root| Job::start(&root, target).ok());
+                self.release = match (self.update_job.is_some(), target.is_some()) {
+                    (false, _) => State::Failed,
+                    (true, false) => State::Checking,
+                    (true, true) => State::Downloading(0),
+                };
+            }
+            Message::UpdateProgress => {
+                use release_check::State;
+                let Some(state) = self.update_job.as_mut().and_then(release_check::Job::poll) else {
+                    return Task::none();
+                };
+                self.release = state;
+                if self.release == State::Installing {
+                    let job = self.update_job.take().unwrap();
+                    self.save_profile();
+                    if job.confirm().is_err() {
+                        self.profile_shutdown_saved = false;
+                        self.release = State::Failed;
+                        return Task::none();
+                    }
+                    self.force_quit = true;
+                    self.shutdown_cleanup();
+                    return iced::exit();
+                }
+                if !matches!(self.release, State::Downloading(_)) {
+                    if let Some(job) = self.update_job.take() { job.cancel(); }
+                }
+            }
             Message::ReleaseChecked(latest) => {
+                if self.release != release_check::State::Idle { return Task::none(); }
                 if let Some(version) = latest {
+                    self.release = release_check::State::Available(version.clone());
                     let message = match self.prefs.appearance.language {
-                        Language::Ru => format!("Доступна версия {version}. Для обновления вернитесь в Electron в настройках."),
-                        Language::En => format!("Version {version} is available. Return to Electron in Settings to update."),
+                        Language::Ru => format!("Доступна версия {version}. Откройте настройки, раздел «Система», чтобы обновить плеер."),
+                        Language::En => format!("Version {version} is available. Open Settings > System to update."),
                     };
                     self.show_toast(ui::ToastKind::Info, message);
                     self.toast_until = Some(Instant::now() + Duration::from_secs(10));
                 }
             }
             Message::ReturnToElectron => {
+                if self.update_job.is_some() { return Task::none(); }
                 match electron_handoff::launch() {
                     Ok(_) => {
                         self.force_quit = true;
@@ -12066,8 +12114,10 @@ impl Deck {
         let handoff_window_registered = false;
         let handoff = (handoff_window_registered || self.pending_shared_track.is_some()).then(||
             iced::time::every(Duration::from_millis(250)).map(|_| Message::CheckHandoffLink));
+        let update = self.update_job.as_ref().map(|_|
+            iced::time::every(Duration::from_millis(200)).map(|_| Message::UpdateProgress));
         Subscription::batch(
-            [Some(events), animation, anim_tick, spectrum_tick, tray_sub, toast_expiry, qa_poll, sc_timer, history, handoff]
+            [Some(events), update, animation, anim_tick, spectrum_tick, tray_sub, toast_expiry, qa_poll, sc_timer, history, handoff]
                 .into_iter()
                 .flatten(),
         )

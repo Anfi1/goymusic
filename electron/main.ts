@@ -8,6 +8,7 @@ import * as DiscordRPC from 'discord-rpc'
 import { autoUpdater, NsisUpdater } from 'electron-updater'
 import { createScLikesController, type ScLikeRequest, type ScRefreshRequest, type ScSetTokensRequest } from './scLikes'
 import { hasNativePreview, launchNativePreview, savedNativeMode, savePlayerMode, validateNativeHandoffPreferences, type NativeHandoffResult } from './nativeHandoff'
+import { parentAlive, prepareUpdate, updateDirectory, writeStatus } from './nativeUpdate'
 import { validateNativeQueue } from '../src/api/nativeQueueHandoff'
 import {
   createTrayController,
@@ -28,6 +29,7 @@ if (process.platform === 'win32') {
   app.on('browser-window-created', (_event, window) => window.setAppDetails({ appId: windowsAppId }))
 }
 
+const updateHelper = app.isPackaged && process.platform === 'win32' && process.argv.includes('--native-update')
 let isQuitting = false
 let isShuttingDown = false
 let installRequested = false
@@ -80,6 +82,7 @@ if (!gotTheLock) {
   app.exit(0)
 } else {
   app.on('second-instance', (_event, argv) => {
+    if (updateHelper) return
     if (nativeHandoff || !getLiveMainWindow()) {
       if (argv.includes('--return-to-electron')) returnRequested = true
       pendingLink = argv.find(arg => arg.startsWith('goymusic://')) ?? pendingLink
@@ -89,6 +92,10 @@ if (!gotTheLock) {
   })
 
   app.whenReady().then(async () => {
+    if (updateHelper) {
+      await runNativeUpdate()
+      return
+    }
     if (app.isPackaged && process.platform === 'win32') {
       const profile = app.getPath('userData')
       const mode = savedNativeMode(profile)
@@ -430,9 +437,9 @@ function killScChrome() {
   )
 }
 
-function initAutoUpdater() {
+function configureUpdater(installOnQuit: boolean) {
   autoUpdater.autoDownload = false
-  autoUpdater.autoInstallOnAppQuit = true
+  autoUpdater.autoInstallOnAppQuit = installOnQuit
   // NSIS-апдейтер по умолчанию не знает, что юзер ставил приложение в кастомную
   // папку (allowToChangeInstallationDirectory), и тихий инсталлятор без /D=...
   // падает в дефолтный путь — рядом появляется вторая, отдельная установка.
@@ -440,7 +447,47 @@ function initAutoUpdater() {
   if (autoUpdater instanceof NsisUpdater) {
     autoUpdater.installDirectory = dirname(app.getPath('exe'))
   }
+}
 
+async function runNativeUpdate() {
+  let directory: string | undefined
+  try {
+    const parent = process.ppid
+    directory = updateDirectory(process.env.LOCALAPPDATA, process.env.GOYMUSIC_UPDATE_JOB)
+    const requested = process.env.GOYMUSIC_UPDATE_VERSION
+    delete process.env.GOYMUSIC_UPDATE_JOB
+    delete process.env.GOYMUSIC_UPDATE_VERSION
+    if (!directory || !savedNativeMode(app.getPath('userData')) || !parentAlive(parent)) {
+      app.exit(1)
+      return
+    }
+    configureUpdater(false)
+    autoUpdater.on('error', () => {
+      if (installRequested) {
+        app.relaunch({ args: [] })
+        app.exit(1)
+      }
+    })
+    const install = await prepareUpdate(autoUpdater, directory, requested, () => parentAlive(parent))
+    if (!install) {
+      app.exit(0)
+      return
+    }
+    // Rust уже сохранил состояние, подтвердил установку и освободил exe.
+    installRequested = true
+    isQuitting = true
+    autoUpdater.quitAndInstall(true, true)
+  } catch {
+    if (directory) {
+      try { writeStatus(directory, 'error') } catch {}
+    }
+    if (installRequested) app.relaunch({ args: [] })
+    app.exit(1)
+  }
+}
+
+function initAutoUpdater() {
+  configureUpdater(true)
   autoUpdater.on('update-available', (info) => {
     logToFile(`Update available: ${info.version}`)
     getLiveMainWindow()?.webContents.send('update:available', {
@@ -713,7 +760,7 @@ app.on('window-all-closed', () => {
 })
 
 app.on('activate', () => {
-  if (!gotTheLock || isShuttingDown || installRequested || nativeHandoff) return
+  if (updateHelper || !gotTheLock || isShuttingDown || installRequested || nativeHandoff) return
   if (win && !win.isDestroyed()) {
     showMainWindow(win)
   } else {

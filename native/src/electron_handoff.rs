@@ -120,15 +120,19 @@ fn is_handoff_env(key: &OsStr) -> bool {
     key == HANDOFF_ENV || key == "GOYMUSIC_ELECTRON_PROFILE" || key.starts_with("GOYMUSIC_IMPORT_") || key.starts_with("GOYMUSIC_QA_") || key.starts_with("QA_")
 }
 
-pub fn launch() -> io::Result<Child> {
+pub fn command() -> io::Result<Command> {
     let install = install_dir()?;
     let mut command = Command::new(install.join(ELECTRON_EXE));
     command.current_dir(install);
-    command.arg("--return-to-electron");
     for (key, _) in std::env::vars_os().filter(|(key, _)| is_handoff_env(key)) {
         command.env_remove(key);
     }
-    command.spawn()
+    command.env_remove("GOYMUSIC_UPDATE_JOB").env_remove("GOYMUSIC_UPDATE_VERSION");
+    Ok(command)
+}
+
+pub fn launch() -> io::Result<Child> {
+    command()?.arg("--return-to-electron").spawn()
 }
 
 pub fn notify_ready() {
