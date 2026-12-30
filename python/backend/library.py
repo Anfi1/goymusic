@@ -33,10 +33,14 @@ def get_liked_songs(request, ctx):
     limit = request.get('limit')
     liked = api.get_liked_songs(limit=limit)
     tracks = _liked_tracks(liked)
+    thumbnails = liked.get('thumbnails') or []
     ctx.emit({
         'status': 'ok',
         'id': 'LM',
         'audioPlaylistId': 'LM',
+        'title': liked.get('title'),
+        'year': str(liked['year']) if liked.get('year') else None,
+        'thumbUrl': thumbnails[-1].get('url') if thumbnails else None,
         'tracks': tracks,
         'trackCount': liked.get('trackCount', len(tracks)),
         'unavailableCount': liked['unavailableCount'],
@@ -44,6 +48,39 @@ def get_liked_songs(request, ctx):
         'owned': True,
         'privacy': 'PRIVATE',
     })
+
+
+def get_library_confirmed_likes(request, ctx):
+    known_ids = request.get('knownIds', [])
+    if not isinstance(known_ids, list) or not all(isinstance(value, str) for value in known_ids):
+        ctx.emit({'status': 'error', 'message': 'Invalid known YouTube IDs'})
+        return
+    known_ids = set(known_ids)
+
+    try:
+        songs = ctx.get_api().get_library_songs(limit=None, order='recently_added', follow_item_continuations=True)
+    except Exception:
+        ctx.emit({'status': 'error', 'message': 'Could not load YouTube library songs'})
+        return
+
+    tracks = []
+    seen_targets = set()
+    for song in songs:
+        if song.get('likeStatus') != 'LIKE' or song.get('isAvailable') is False:
+            continue
+        track = track_to_dict(song)
+        if track is None:
+            continue
+        track_id, title = track['id'], track['title']
+        if not isinstance(track_id, str) or not track_id.strip() or not isinstance(title, str) or not title.strip():
+            continue
+        target = track.get('likeTargetId') or track_id
+        if track_id in known_ids or target in known_ids or target in seen_targets:
+            continue
+        seen_targets.add(target)
+        tracks.append(track)
+
+    ctx.emit({'status': 'ok', 'tracks': tracks})
 
 
 def get_continuation(request, ctx):
@@ -337,7 +374,10 @@ def get_user_info(request, ctx):
             thumb = account['thumbnails'][-1].get('url')
         elif isinstance(account['thumbnails'], dict):
             thumb = account['thumbnails'].get('url')
-    ctx.emit({'status': 'ok', 'name': name, 'thumbUrl': thumb or ''})
+    reply = {'status': 'ok', 'name': name, 'thumbUrl': thumb or ''}
+    if account.get('channelId'):
+        reply['channelId'] = account['channelId']
+    ctx.emit(reply)
 
 
 def rate_song(request, ctx):
@@ -416,6 +456,14 @@ def remove_playlist_items(request, ctx):
 
 
 def send_feedback(request, ctx):
-    api = ctx.get_api()
-    res = api._send_request('feedback', {'feedbackTokens': [request.get('token')]})
-    ctx.emit({'status': 'ok', 'success': True, 'result': res})
+    try:
+        res = ctx.get_api()._send_request('feedback', {'feedbackTokens': [request.get('token')]})
+        replies = res.get('feedbackResponses') if isinstance(res, dict) else None
+        if (isinstance(replies, list) and replies and isinstance(replies[0], dict)
+                and replies[0].get('isProcessed') is True):
+            ctx.emit({'status': 'ok', 'success': True})
+            return
+    except Exception:
+        # Ответ провайдера может включать данные запроса.
+        pass
+    ctx.emit({'status': 'error', 'success': False, 'message': 'Feedback was not confirmed'})

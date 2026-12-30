@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer, webFrame } from 'electron'
 import { isInterfaceScale } from '../src/utils/interfaceScale'
 import type { ScLikeRequest, ScRefreshRequest, ScSetTokensRequest } from './scLikes'
+import type { NativeQueueSnapshot } from '../src/api/nativeQueueHandoff'
+import type { NativeHandoffPreferences } from './nativeHandoff'
 
 contextBridge.exposeInMainWorld('bridge', {
   ping: () => ipcRenderer.invoke('ping'),
@@ -33,6 +35,9 @@ contextBridge.exposeInMainWorld('bridge', {
     return () => ipcRenderer.removeListener('tray:action', listener);
   },
   quitApp: () => ipcRenderer.send('app:quit'),
+  hasNativePreview: () => ipcRenderer.invoke('native:available'),
+  launchNativePreview: (queue?: NativeQueueSnapshot, settings?: NativeHandoffPreferences) =>
+    ipcRenderer.invoke('native:launch', queue, settings),
   winSetBackgroundMaterial: (material: 'mica' | 'acrylic') => ipcRenderer.send('win:set-background-material', material),
   setInterfaceScale: (percent: number) => {
     if (isInterfaceScale(percent)) webFrame.setZoomFactor(percent / 100)

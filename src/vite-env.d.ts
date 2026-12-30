@@ -39,6 +39,11 @@ interface Window {
     }) => void;
     onTrayAction: (callback: (action: 'toggle-play' | 'prev' | 'next') => void) => () => void;
     quitApp: () => void;
+    hasNativePreview: () => Promise<boolean>;
+    launchNativePreview: (
+      queue?: import('./api/nativeQueueHandoff').NativeQueueSnapshot,
+      settings?: import('../electron/nativeHandoff').NativeHandoffPreferences,
+    ) => Promise<import('../electron/nativeHandoff').NativeHandoffResult>;
     setInterfaceScale: (percent: import('./utils/interfaceScale').InterfaceScale) => void;
     winGetBounds: () => Promise<import('../electron/scLikes').Rect | null>;
     onWindowState: (callback: (state: { isMaximized: boolean, isFullScreen: boolean }) => void) => () => void;

@@ -3,12 +3,85 @@ import concurrent.futures
 import re
 import sys
 
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlparse, urlunparse
 import requests
+
+
+class ScAccessError(Exception):
+    def __init__(self, status):
+        super().__init__(f'HTTP {status}')
+        self.status = status
 
 
 class ScUnauthorizedError(Exception):
     """api-v2 вернул 401 на запрос с oauth_token."""
+
+
+class ScStreamUnavailableError(Exception):
+    """SoundCloud не подтвердил доступ к полному потоку."""
+
+
+_SC_TRACK_URN = re.compile(r'soundcloud:tracks:([1-9][0-9]{0,19})')
+_SC_TRACK_PATH = re.compile(r'/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/?')
+_SC_PREVIEW_MARKER = re.compile(r'(?:^|[^a-z])(?:preview|snip(?:ped)?)(?:$|[^a-z])', re.I)
+
+
+def _sc_https_url(value):
+    if not isinstance(value, str) or '\\' in value or any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value
+    ):
+        return None
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return None
+    if (parsed.scheme != 'https' or not parsed.hostname or parsed.netloc.lower() != parsed.hostname
+            or parsed.params or parsed.fragment):
+        return None
+    return parsed
+
+
+def _sc_full_transcodings(track, track_urn):
+    media = track.get('media')
+    if not isinstance(media, dict) or not isinstance(media.get('transcodings'), list):
+        return
+    for candidate in media['transcodings']:
+        if not isinstance(candidate, dict) or candidate.get('snipped') is not False:
+            continue
+        fmt = candidate.get('format')
+        preset = candidate.get('preset', '')
+        endpoint = _sc_https_url(candidate.get('url'))
+        if (not isinstance(fmt, dict) or fmt.get('protocol') not in ('hls', 'progressive')
+                or not isinstance(fmt.get('mime_type', ''), str) or not isinstance(preset, str)
+                or not endpoint or endpoint.hostname != 'api-v2.soundcloud.com' or endpoint.query):
+            continue
+        path = unquote(endpoint.path)
+        parts = path.split('/')
+        if parts[:3] != ['', 'media', track_urn]:
+            continue
+        if (not re.fullmatch(r'[A-Za-z0-9_-]+/(?:stream/)?(?:hls|progressive)', '/'.join(parts[3:]))
+                or parts[-1] != fmt['protocol'] or _SC_PREVIEW_MARKER.search(preset)):
+            continue
+        yield candidate
+
+
+def _sc_api_url_is_trusted(url):
+    if not isinstance(url, str) or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme == 'https' and parsed.netloc.lower() == 'api-v2.soundcloud.com' and not parsed.fragment
+
+
+def _sc_likes_page(url, params, headers):
+    if not _sc_api_url_is_trusted(url):
+        raise ValueError('Invalid SoundCloud likes pagination URL')
+    response = requests.get(url, params=params, headers=headers, timeout=12, allow_redirects=False)
+    if 300 <= response.status_code < 400:
+        raise ValueError('Unexpected SoundCloud likes redirect')
+    return response
 
 
 def _fix_sc_policy_url(stream_url):
@@ -170,10 +243,15 @@ class SoundCloudCommands:
                 def fetch_all_tracks():
                     """Загружает все треки с пагинацией."""
                     all_tracks = []
-                    next_url = f'https://api-v2.soundcloud.com/users/{uid}/tracks?limit=50'
+                    endpoint = f'/users/{uid}/tracks'
+                    next_url = f'{endpoint}?limit=200'
                     seen_ids = set()
-                    for _ in range(10):  # Макс 10 страниц (500 треков)
-                        data = self.get(next_url.replace('https://api-v2.soundcloud.com', ''), {})
+                    seen_pages = set()
+                    for _ in range(10):
+                        if ctx.is_cancelled() or next_url in seen_pages:
+                            break
+                        seen_pages.add(next_url)
+                        data = self.get(next_url, {})
                         if not data:
                             break
                         for t in ((data or {}).get('collection') or []):
@@ -196,10 +274,14 @@ class SoundCloudCommands:
                                 'plays': t.get('playback_count', 0),
                                 'likes': t.get('likes_count', 0),
                             })
+                            if len(all_tracks) == 500:
+                                return all_tracks
                         next_href = (data or {}).get('next_href')
-                        if not next_href:
+                        if not isinstance(next_href, str):
                             break
-                        next_url = next_href.replace('https://api-v2.soundcloud.com', '')
+                        next_url = next_href.removeprefix('https://api-v2.soundcloud.com')
+                        if not next_url.startswith(endpoint + '?'):
+                            break
                     return all_tracks
 
                 def fetch_albums():
@@ -322,7 +404,11 @@ class SoundCloudCommands:
                         'uploaderUrl': user.get('permalink_url', ''),
                         'source': 'soundcloud',
                     })
-            ctx.emit({'status': 'ok', 'artists': artists, 'albums': albums})
+            extra = {'artists': artists, 'albums': albums}
+            if request.get('nativeEnvelope') is True:
+                ctx.emit({'status': 'ok', 'soundcloudExtra': extra})
+            else:
+                ctx.emit({'status': 'ok', **extra})
         except Exception as e:
             print(f"[error] search_soundcloud_extra: {e}", file=sys.stderr)
             ctx.emit({'status': 'error', 'message': str(e)})
@@ -340,13 +426,16 @@ class SoundCloudCommands:
                     'avatarUrl': _sc_pick_thumb(me.get('avatar_url') or ''),
                     'permalinkUrl': me.get('permalink_url', ''),
                 })
+            elif token:
+                ctx.emit({'status': 'error', 'connected': False, 'message': 'SoundCloud account unavailable'})
             else:
                 ctx.emit({'status': 'ok', 'connected': False})
         except ScUnauthorizedError:
             ctx.emit({'status': 'unauthorized', 'connected': False, 'message': 'HTTP 401'})
-        except Exception as e:
-            print(f"[error] sc_me: {e}", file=sys.stderr)
-            ctx.emit({'status': 'error', 'message': str(e)})
+        except ScAccessError as error:
+            ctx.emit({'status': 'error', 'connected': False, 'message': str(error)})
+        except Exception:
+            ctx.emit({'status': 'error', 'connected': False, 'message': 'SoundCloud account unavailable'})
 
     def sc_liked_ids(self, request, ctx):
         # ID лайкнутых треков пользователя (для статуса лайков в радио/поиске).
@@ -364,7 +453,7 @@ class SoundCloudCommands:
             next_url = f'https://api-v2.soundcloud.com/users/{uid}/track_likes'
             next_params = {'limit': 200, 'linked_partitioning': 1, 'client_id': self.client_id()}
             for page_idx in range(5):  # до ~1000 лайков
-                r = requests.get(next_url, params=next_params, headers=self.headers(token), timeout=12)
+                r = _sc_likes_page(next_url, next_params, self.headers(token))
                 if r.status_code == 401:
                     raise ScUnauthorizedError('HTTP 401')
                 if not r.ok:
@@ -393,7 +482,7 @@ class SoundCloudCommands:
         # Полные объекты лайкнутых треков (для вкладки лайков).
         token = request.get('token', '')
         if not token:
-            ctx.emit({'status': 'ok', 'results': []})
+            ctx.emit({'status': 'ok', 'results': [], 'complete': False})
             return
         try:
             me = self.get('/me', {}, oauth_token=token)
@@ -402,10 +491,11 @@ class SoundCloudCommands:
                 ctx.emit({'status': 'error', 'message': 'Failed to load SoundCloud account'})
                 return
             results = []
+            complete = True
             next_url = f'https://api-v2.soundcloud.com/users/{uid}/track_likes'
             next_params = {'limit': 200, 'linked_partitioning': 1, 'client_id': self.client_id()}
             for _ in range(5):  # до ~1000 лайков
-                r = requests.get(next_url, params=next_params, headers=self.headers(token), timeout=12)
+                r = _sc_likes_page(next_url, next_params, self.headers(token))
                 if r.status_code == 401:
                     raise ScUnauthorizedError('HTTP 401')
                 if not r.ok:
@@ -413,19 +503,25 @@ class SoundCloudCommands:
                     ctx.emit({'status': 'error', 'message': f'HTTP {r.status_code}'})
                     return
                 data = r.json()
-                for item in (data.get('collection') or []):
-                    t = item.get('track') or {}
-                    if not t.get('permalink_url'):
+                collection = data.get('collection') if isinstance(data, dict) else None
+                if not isinstance(collection, list):
+                    ctx.emit({'status': 'error', 'message': 'Invalid SoundCloud likes response'})
+                    return
+                for item in collection:
+                    t = item.get('track') if isinstance(item, dict) else None
+                    if not isinstance(t, dict) or not t.get('permalink_url'):
+                        complete = False
                         continue
-                    user = t.get('user') or {}
+                    user = t.get('user') if isinstance(t.get('user'), dict) else {}
+                    duration = t.get('duration')
                     results.append({
                         'url': t.get('permalink_url', ''),
                         'title': t.get('title', ''),
                         'artist': user.get('username', ''),
-                        'duration': int((t.get('duration') or 0) / 1000),
+                        'duration': int(duration / 1000) if isinstance(duration, (int, float)) else 0,
                         'thumbUrl': _sc_pick_track_thumb(t),
                         'source': 'soundcloud',
-                        'scId': str(t.get('id') or ''),
+                        'scId': str(t.get('id') or t.get('urn') or ''),
                         'uploaderUrl': user.get('permalink_url', ''),
                         'likedAt': _sc_iso_to_ms(item.get('created_at')),
                     })
@@ -434,7 +530,9 @@ class SoundCloudCommands:
                     break
                 next_url = nxt  # next_href уже содержит client_id
                 next_params = {}
-            ctx.emit({'status': 'ok', 'results': results})
+            else:
+                complete = False
+            ctx.emit({'status': 'ok', 'results': results, 'complete': complete})
         except ScUnauthorizedError:
             ctx.emit({'status': 'unauthorized', 'message': 'HTTP 401'})
         except Exception as e:
@@ -469,6 +567,64 @@ class SoundCloudCommands:
         except Exception as e:
             print(f"[error] sc_liked_meta: {e}", file=sys.stderr)
             ctx.emit({'status': 'error', 'message': str(e)})
+
+    def get_authorized_stream(self, track_id, token, cancelled=None):
+        """Возвращает только метаданные полного потока текущего аккаунта."""
+        if not isinstance(token, str) or not token or any(not 33 <= ord(ch) <= 126 for ch in token):
+            raise ScUnauthorizedError('HTTP 401')
+        urn = _SC_TRACK_URN.fullmatch(track_id) if isinstance(track_id, str) else None
+        if urn:
+            route, params = f'/tracks/{urn[1]}', {}
+        else:
+            permalink = _sc_https_url(track_id)
+            if not permalink or not (
+                (permalink.hostname == 'soundcloud.com' and _SC_TRACK_PATH.fullmatch(permalink.path))
+                or (permalink.hostname in ('on.soundcloud.com', 'snd.sc')
+                    and re.fullmatch(r'/[A-Za-z0-9_-]+/?', permalink.path))
+            ):
+                raise ScStreamUnavailableError('Invalid SoundCloud track')
+            route, params = '/resolve', {'url': f'https://{permalink.hostname}{permalink.path}'}
+
+        def metadata(path, params):
+            # Как и для /me, авторизованный запрос идет через api-v2 без редиректов.
+            try:
+                return self.get(path, params, oauth_token=token)
+            except ScUnauthorizedError:
+                raise ScUnauthorizedError('HTTP 401') from None
+            except ScAccessError as error:
+                if type(error.status) is int and error.status in (403, 429):
+                    raise ScAccessError(error.status) from None
+                raise ScStreamUnavailableError('SoundCloud request failed') from None
+            except Exception:
+                raise ScStreamUnavailableError('SoundCloud request failed') from None
+
+        track = metadata(route, params)
+        if (not isinstance(track, dict) or track.get('kind', 'track') != 'track'
+                or track.get('policy') != 'ALLOW' or track.get('access', 'playable') != 'playable'
+                or track.get('streamable', True) is not True):
+            raise ScStreamUnavailableError('Full SoundCloud stream unavailable')
+        remote_id = track.get('id')
+        if type(remote_id) is not int or remote_id <= 0 or (urn and str(remote_id) != urn[1]):
+            raise ScStreamUnavailableError('Invalid SoundCloud track response')
+
+        ordered = _pick_sc_transcodings(_sc_full_transcodings(track, f'soundcloud:tracks:{remote_id}'))
+        if not ordered:
+            raise ScStreamUnavailableError('Full SoundCloud stream unavailable')
+        chosen = ordered[0]
+        authorization = track.get('track_authorization')
+        params = {'track_authorization': authorization} if isinstance(authorization, str) and authorization else {}
+        if cancelled and cancelled():
+            raise ScStreamUnavailableError('Catalog request cancelled')
+        response = metadata(urlparse(chosen['url']).path, params)
+        url = response.get('url') if isinstance(response, dict) else None
+        url = _fix_sc_policy_url(url) if isinstance(url, str) else None
+        stream = _sc_https_url(url)
+        if (not stream or not stream.hostname.endswith(('.sndcdn.com', '.soundcloud.cloud'))
+                or _SC_PREVIEW_MARKER.search(stream.hostname + unquote(stream.path))
+                or any(key.lower() in ('access_token', 'oauth_token', 'track_authorization')
+                       for key, _ in parse_qsl(stream.query))):
+            raise ScStreamUnavailableError('Invalid SoundCloud stream location')
+        return {'url': url, 'isHls': chosen['format']['protocol'] == 'hls'}
 
     def resolve_stream(self, url, oauth_token=None):
         """Резолвит играбельный URL стрима (progressive или HLS m3u8) напрямую через api-v2.
@@ -598,6 +754,8 @@ class SoundCloudCommands:
             ctx.emit({'status': 'error', 'message': str(e)})
 
     def sc_recommendations(self, request, ctx):
+        if ctx.is_cancelled():
+            return
         # SC-радио от трека: api-v2 /tracks/{id}/related (с oauth_token - персонализировано).
         token = request.get('token', '')
         sc_id = request.get('scId', '')
@@ -607,6 +765,8 @@ class SoundCloudCommands:
             if not tid and track_url:
                 resolved = self.get('/resolve', {'url': track_url}, oauth_token=token or None)
                 tid = (resolved or {}).get('id')
+            if ctx.is_cancelled():
+                return
             results = []
             if tid:
                 data = self.get(f'/tracks/{tid}/related', {'limit': 25}, oauth_token=token or None)
@@ -631,56 +791,132 @@ class SoundCloudCommands:
             print(f"[error] sc_recommendations: {e}", file=sys.stderr)
             ctx.emit({'status': 'error', 'message': str(e)})
 
+    def _playlist_entries(self, listed, alternate):
+        def track_id(value):
+            if isinstance(value, dict):
+                value = value.get('id') or value.get('urn')
+            if not isinstance(value, (str, int)) or isinstance(value, bool):
+                return None
+            value = str(value).removeprefix('soundcloud:tracks:')
+            return value if value.isascii() and value.isdigit() else None
+
+        def has_metadata(entry):
+            return isinstance(entry, dict) and bool(entry.get('permalink_url') and entry.get('title'))
+
+        by_id = {}
+        for entry in [*listed, *alternate]:
+            tid = track_id(entry)
+            if tid and has_metadata(entry):
+                by_id.setdefault(tid, entry)
+        missing = list(dict.fromkeys(tid for entry in listed if (tid := track_id(entry)) and tid not in by_id))
+        for offset in range(0, len(missing), 50):
+            ids = missing[offset:offset + 50]
+            try:
+                response = self.get('/tracks', {'ids': ','.join(ids)})
+            except requests.RequestException:
+                continue
+            if isinstance(response, dict):
+                response = response.get('collection')
+            if isinstance(response, list):
+                requested = set(ids)
+                for entry in response:
+                    tid = track_id(entry)
+                    if tid in requested and has_metadata(entry):
+                        by_id[tid] = entry
+        for position, raw in enumerate(listed):
+            tid = track_id(raw)
+            entry = raw if isinstance(raw, dict) else {}
+            if tid in by_id and not has_metadata(entry):
+                entry = {**entry, **by_id[tid]}
+            yield position, tid, entry, has_metadata(entry)
+
     def get_soundcloud_playlist(self, request, ctx):
-        # SoundCloud плейлист: api-v2 /playlists/{id} или /resolve(url)
         url = request.get('url', '')
+        include_unavailable = request.get('includeUnavailable') is True
         try:
-            # Resolve playlist URL to get ID
             resolved = self.get('/resolve', {'url': url})
-            if not resolved:
+            if not isinstance(resolved, dict) or not resolved.get('id'):
                 ctx.emit({'status': 'error', 'message': 'Playlist not found'})
-            else:
-                playlist_id = resolved.get('id')
-                # Fetch full playlist with tracks
-                data = self.get(f'/playlists/{playlist_id}', {'representation': 'full'})
-                tracks = []
-                for t in (data or {}).get('tracks') or []:
-                    if not t or not t.get('permalink_url'):
-                        continue
-                    tuser = t.get('user') or {}
-                    tracks.append({
-                        'url': t.get('permalink_url', ''),
-                        'title': t.get('title', ''),
-                        'artist': tuser.get('username', ''),
-                        'duration': int((t.get('duration') or 0) / 1000),
-                        'thumbUrl': _sc_pick_track_thumb(t),
-                        'source': 'soundcloud',
-                        'scId': str(t.get('id') or ''),
-                        'uploaderUrl': tuser.get('permalink_url', ''),
-                        'plays': t.get('playback_count', 0),
-                        'likes': t.get('likes_count', 0),
-                    })
-                ctx.emit({
-                    'status': 'ok',
-                    'title': (data or {}).get('title', ''),
-                    'description': (data or {}).get('description', ''),
-                    'thumbUrl': _sc_pick_track_thumb(data or {}, resolved.get('user') if isinstance(resolved, dict) else None),
-                    'trackCount': len(tracks),
-                    'tracks': tracks,
+                return
+            playlist_id = resolved['id']
+            data = self.get(f'/playlists/{playlist_id}', {'representation': 'full'})
+            data = data if isinstance(data, dict) else {}
+            listed = data.get('tracks')
+            alternate = resolved.get('tracks')
+            listed = listed if isinstance(listed, list) else []
+            alternate = alternate if isinstance(alternate, list) else []
+            if len(alternate) > len(listed):
+                listed, alternate = alternate, listed
+
+            owner = data.get('user') if isinstance(data.get('user'), dict) else {}
+            resolved_owner = resolved.get('user') if isinstance(resolved.get('user'), dict) else {}
+            counts = (data.get('track_count'), resolved.get('track_count'))
+            total = max(len(listed), *(count for count in counts if type(count) is int), 0)
+            available = 0
+            tracks = []
+            for position, tid, entry, complete in self._playlist_entries(listed, alternate):
+                playable = (complete and entry.get('access') != 'blocked'
+                            and entry.get('streamable') is not False
+                            and entry.get('policy') != 'BLOCK')
+                available += int(playable)
+                if not playable and not include_unavailable:
+                    continue
+                user = entry.get('user') if isinstance(entry.get('user'), dict) else {}
+                duration = entry.get('duration')
+                tracks.append({
+                    'url': entry.get('permalink_url') or '',
+                    'title': entry.get('title') or '',
+                    'artist': user.get('username') or '',
+                    'duration': int(duration / 1000) if isinstance(duration, (int, float)) else None,
+                    'thumbUrl': _sc_pick_track_thumb(entry),
+                    'source': 'soundcloud',
+                    'scId': tid or '',
+                    'uploaderUrl': user.get('permalink_url') or '',
+                    'plays': entry.get('playback_count', 0),
+                    'likes': entry.get('likes_count', 0),
+                    'isAvailable': playable,
+                    'position': position,
                 })
+            ctx.emit({
+                'status': 'ok',
+                'title': data.get('title') or resolved.get('title') or '',
+                'description': data.get('description') or resolved.get('description') or '',
+                'artist': owner.get('username') or resolved_owner.get('username') or '',
+                'thumbUrl': _sc_pick_track_thumb(data or resolved, owner or resolved_owner),
+                'trackCount': total,
+                'unavailableCount': total - available,
+                'tracks': tracks,
+            })
         except Exception as e:
             print(f"[error] get_soundcloud_playlist: {e}", file=sys.stderr)
             ctx.emit({'status': 'error', 'message': str(e)})
 
     def resolve_sc_track(self, request, ctx):
         url = request.get('url', '')
+        include_entity = request.get('includeEntity') is True
         try:
             data = self.get('/resolve', {'url': url})
-            if not data or data.get('kind') != 'track':
+            kind = (data or {}).get('kind')
+            if include_entity and kind in ('user', 'playlist', 'system-playlist'):
+                permalink = data.get('permalink_url')
+                if permalink:
+                    if kind == 'user':
+                        entity_kind = 'artist'
+                    elif data.get('is_album') is True or data.get('set_type') == 'album':
+                        entity_kind = 'album'
+                    else:
+                        entity_kind = 'playlist'
+                    ctx.emit({
+                        'status': 'ok',
+                        'resolvedSoundcloudKind': entity_kind,
+                        'resolvedSoundcloudUrl': permalink,
+                    })
+                    return
+            if kind != 'track':
                 ctx.emit({'status': 'error', 'message': 'Not a SC track'})
                 return
             user = data.get('user') or {}
-            ctx.emit({
+            reply = {
                 'status': 'ok',
                 'title': data.get('title', ''),
                 'artist': user.get('username', ''),
@@ -688,7 +924,10 @@ class SoundCloudCommands:
                 'thumbUrl': _sc_pick_track_thumb(data),
                 'scId': str(data.get('id') or ''),
                 'uploaderUrl': user.get('permalink_url', ''),
-            })
+            }
+            if include_entity and data.get('permalink_url'):
+                reply['resolvedSoundcloudUrl'] = data['permalink_url']
+            ctx.emit(reply)
         except Exception as e:
             print(f"[error] resolve_sc_track: {e}", file=sys.stderr)
             ctx.emit({'status': 'error', 'message': str(e)})

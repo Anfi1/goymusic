@@ -9,6 +9,7 @@ yt-dlp-ejs>=0.8.0
 # всё уезжает в tv+cookies за 5с и itag18 96k). Пин ==10.3.8 ровно так и выстрелил
 # на плеере 2574220e: в dev-venv стояла 10.11.0 и всё работало, в релизе — нет.
 pytubefix>=11.2.1
+nodejs-wheel-binaries==24.14.0
 # Без imageio-ffmpeg нормализация громкости SoundCloud молча падает в WinError 2:
 # в собранном билде системного ffmpeg нет, get_ffmpeg_exe() берёт бандленный.
 imageio-ffmpeg>=0.5.1

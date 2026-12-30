@@ -1,6 +1,7 @@
 import { YTMTrack, getQueueRecommendations, rateSong, searchMore } from './yt';
 import type { TrackSource } from './source';
 import { withVideoCredits } from './trackCredits';
+import { projectNativeQueue } from './nativeQueueHandoff';
 import { streamCache, CacheEntry } from './cache';
 import { getStreamUrl, prefetchStreamUrl, getExpirationFromUrl, registerSoundCloudTrack, registerYandexTrack, ensureLoudness, ensureLocalLoudness, getLocalOverrideEntry } from './stream';
 import { likedManager } from './likedManager';
@@ -423,6 +424,18 @@ class PlayerStore {
         } catch (e) {
             console.error('Failed to load player state:', e);
         }
+    }
+
+    snapshotForNativeHandoff() {
+        return projectNativeQueue({
+            queue: this.queue,
+            queueIndex: this.queueIndex,
+            currentTrack: this.currentTrack,
+            originalQueue: this.shuffle ? this.originalQueue : null,
+            sourceId: this.queueSourceId,
+            repeat: this.repeat,
+            autoplay: this.autoplay,
+        });
     }
 
     private saveStateTimer: any = null;

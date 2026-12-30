@@ -174,6 +174,8 @@ def parse_playlist_items(
     results: JsonList,
     is_album: bool = False,
     is_collaborative: bool = False,
+    *,
+    is_liked: bool = False,
 ) -> JsonList:
     # Pass 1: Pre-populate artist cache with explicit artist IDs in this list
     for result in results:
@@ -197,7 +199,7 @@ def parse_playlist_items(
         if MRLIR not in result:
             continue
         data = result[MRLIR]
-        song = parse_playlist_item(data, is_album, is_collaborative)
+        song = parse_playlist_item(data, is_album, is_collaborative, is_liked=is_liked)
         if song:
             songs.append(song)
 
@@ -254,7 +256,7 @@ def parse_liked_playlist_page(rows: JsonList) -> JsonDict:
             raise ValueError("Unrecognized Liked Songs row")
 
     tracks = []
-    for track in parse_playlist_items(rows):
+    for track in parse_playlist_items(rows, is_liked=True):
         video_id = track["videoId"]
         if video_id is None and not track["isAvailable"]:
             continue
@@ -269,6 +271,8 @@ def parse_playlist_item(
     data: JsonDict,
     is_album: bool = False,
     is_collaborative: bool = False,
+    *,
+    is_liked: bool = False,
 ) -> JsonDict | None:
     videoId = setVideoId = creditsBrowseId = None
     like = None
@@ -369,6 +373,9 @@ def parse_playlist_item(
         artist_index = user_channel_indexes[-1]
 
     title = get_item_text(data, title_index) if title_index is not None else None
+    videoId = videoId or nav(data, ["playlistItemData", "videoId"], True)
+    if is_liked and videoId and not title:
+        title = get_item_text(data, 0, none_if_absent=True)
     if title == "Song deleted":
         return None
 
@@ -407,7 +414,7 @@ def parse_playlist_item(
     )
 
     song = {
-        "videoId": videoId or nav(data, ["playlistItemData", "videoId"], True),
+        "videoId": videoId,
         "title": title,
         "artists": artists,
         "album": album,

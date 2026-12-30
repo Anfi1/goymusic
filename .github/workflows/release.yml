@@ -24,12 +24,19 @@ permissions:
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
 
       # --- Version determination ---
       # Источник правды -- реально опубликованные GitHub Releases, а не git-теги:
@@ -97,18 +104,30 @@ jobs:
           $env:PYTHONPATH = "$PWD\python\fork"
           python\bin\python.exe -m pip install -r python\requirements.txt --no-warn-script-location --no-build-isolation
 
-      # --- Node.js build ---
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
       - name: Install dependencies
         run: npm ci
 
       - name: Build app
         run: npm run build
+
+      - name: Select the tested Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { throw "Cannot install Rust toolchain" }
+          rustup override set 1.100.1
+          if ($LASTEXITCODE) { throw "Cannot select Rust toolchain" }
+
+      - name: Build and verify optional Rust player
+        shell: pwsh
+        run: |
+          $ffmpeg = @(Get-ChildItem "python/bin/Lib/site-packages/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v*.exe" -File)
+          if ($ffmpeg.Count -ne 1) { throw "Expected one bundled FFmpeg for the Rust tests" }
+          $env:GOYMUSIC_TEST_FFMPEG = $ffmpeg[0].FullName
+          cargo test --release --locked --manifest-path native/Cargo.toml --target-dir native/target/verified
+          if ($LASTEXITCODE) { throw "Native player tests failed" }
+          npm run build:native
+          if ($LASTEXITCODE) { throw "Native player build failed" }
 
       - name: Package stable installer without publishing
         run: npx electron-builder --publish never
@@ -129,6 +148,24 @@ jobs:
           $p = Start-Process $setup.FullName -ArgumentList "/S", "/D=$dir" -Wait -PassThru
           if ($p.ExitCode) { throw "Candidate install failed" }
           $py = Join-Path $dir "resources/python"
+          $deck = Join-Path $dir "resources/native/goymusic-native.exe"
+          if (!(Test-Path -LiteralPath $deck) -or (Get-FileHash $deck).Hash -ne (Get-FileHash native/target/verified/release/goymusic-native.exe).Hash) {
+            throw "Bundled Rust player missing or changed"
+          }
+          foreach ($helper in "electron_sync.py", "native_stream_store.py", "stream_proxy.py", "backend/direct_network.cjs", "bin/Lib/site-packages/certifi/cacert.pem") {
+            if (!(Test-Path -LiteralPath (Join-Path $py $helper))) { throw "Missing $helper" }
+          }
+          $site = Join-Path $py "bin/Lib/site-packages"
+          $ffmpeg = Get-ChildItem "$site/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v*.exe" | Select-Object -First 1
+          if (!$ffmpeg) { throw "Missing native decoder" }
+          & $ffmpeg.FullName -version
+          if ($LASTEXITCODE) { throw "Bundled FFmpeg failed to run" }
+          & "$site/nodejs_wheel/node.exe" --require "$py/backend/direct_network.cjs" -p "process.version"
+          if ($LASTEXITCODE) { throw "Bundled Node.js or its preload failed to run" }
+          & "$py/bin/python.exe" -c "import certifi, imageio_ffmpeg, nodejs_wheel"
+          if ($LASTEXITCODE) {
+            throw "Packaged Python could not import runtime dependencies"
+          }
           python .github/workflows/check-backend.py "$py/bin/python.exe" "$py/api.py"
           if ($LASTEXITCODE) { throw "Packaged backend protocol failed" }
           & "$py/bin/python.exe" "$py/test_liked_songs.py"

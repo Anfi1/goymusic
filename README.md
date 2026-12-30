@@ -2,6 +2,12 @@
 
 Desktop YouTube Music player built with Electron + React + Python.
 
+## Windows
+
+При первом запуске открывается Electron. Чтобы попробовать Rust, выберите **Settings → Appearance → Try Rust player**. Для возврата нажмите **Return to Electron** в настройках Rust. Приложение запоминает выбор при следующем запуске. Когда выбранный плеер открылся, второй закрывается.
+
+Rust использует отдельный профиль и при первом переходе импортирует очередь. Настройки и очередь Electron сохраняются. Для установки обновления из основного канала вернитесь в Electron.
+
 ## Features
 
 - YouTube Music streaming with account authentication

@@ -1,4 +1,6 @@
 """Search, artists, albums and tracks from the YouTube Music catalog."""
+from urllib.parse import urlsplit
+
 from requests.exceptions import RequestException
 from ytmusicapi.exceptions import YTMusicError
 from ytmusicapi.navigation import (
@@ -7,6 +9,7 @@ from ytmusicapi.navigation import (
 from ytmusicapi.parsers._utils import parse_duration
 
 from .account import playlist_to_dict
+from .artist_releases import ReleasePageError, complete_artist_releases
 from .formatting import _extract_badge_label, album_to_dict, artist_to_dict, clean_duration, track_to_dict
 from . import youtube_channel
 
@@ -16,6 +19,55 @@ def get_search_suggestions(request, ctx):
     query = request.get('query')
     suggestions = api.get_search_suggestions(query)
     ctx.emit({'status': 'ok', 'suggestions': suggestions})
+
+
+def _extract_fallback_artists(item):
+    """Extract artist names from alternate ytmusicapi search keys when artists list is empty."""
+    names = []
+    for key in ('artistNames', 'artist', 'author'):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            names.append(val.strip())
+        elif isinstance(val, dict):
+            name = (val.get('name') or '').strip()
+            if name:
+                names.append(name)
+        elif isinstance(val, list):
+            for entry in val:
+                if isinstance(entry, str) and entry.strip():
+                    names.append(entry.strip())
+                elif isinstance(entry, dict):
+                    name = (entry.get('name') or '').strip()
+                    if name:
+                        names.append(name)
+        if names:
+            return names
+    subtitle = item.get('subtitle')
+    if isinstance(subtitle, str) and subtitle.strip():
+        parts = [p.strip() for p in subtitle.replace('\u2022', '|').replace('\u00b7', '|').split('|') if p.strip()]
+        skip = {'song', 'video', 'single', 'ep', 'album', 'playlist'}
+        for part in parts:
+            low = part.lower()
+            if low in skip or low.endswith('views') or low.endswith('plays'):
+                continue
+            if all(ch.isdigit() or ch == ':' for ch in part):
+                continue
+            return [part]
+    return []
+
+
+def _hydrate_search_track(item, track):
+    if not track:
+        return None
+    if not track.get('artists'):
+        fallback = _extract_fallback_artists(item)
+        if fallback:
+            track['artists'] = fallback
+    if not track.get('album'):
+        album_name = item.get('albumName')
+        if isinstance(album_name, str) and album_name.strip():
+            track['album'] = album_name.strip()
+    return track
 
 
 def search(request, ctx):
@@ -38,7 +90,7 @@ def search(request, ctx):
             elif rt == 'album' and b_id.startswith('UC'):
                 rt = 'artist'
             if rt in ['song', 'video']:
-                top_result = track_to_dict(item)
+                top_result = _hydrate_search_track(item, track_to_dict(item))
             elif rt == 'artist':
                 top_result = artist_to_dict(item)
             elif rt == 'album':
@@ -48,7 +100,7 @@ def search(request, ctx):
             if top_result:
                 top_result['resultType'] = rt
         elif rt in ['song', 'video']:
-            t = track_to_dict(item)
+            t = _hydrate_search_track(item, track_to_dict(item))
             if t and len(tracks) < 12:
                 tracks.append(t)
         elif rt == 'artist':
@@ -101,7 +153,8 @@ def search_more(request, ctx):
     if search_filter == 'artists': items = [artist_to_dict(a) for a in more_results if artist_to_dict(a)]
     elif search_filter == 'albums': items = [album_to_dict(a) for a in more_results if album_to_dict(a)]
     elif search_filter == 'playlists': items = [playlist_to_dict(ctx.get_api, p) for p in more_results if playlist_to_dict(ctx.get_api, p)]
-    else: items = [track_to_dict(s) for s in more_results if track_to_dict(s)]
+    else:
+        items = [t for s in more_results if (t := _hydrate_search_track(s, track_to_dict(s)))]
 
     ctx.emit({'status': 'ok', 'items': items})
 
@@ -152,7 +205,7 @@ def get_artist(request, ctx):
             if not res_thumb and item.get('thumbnails'):
                 res_thumb = item['thumbnails'][-1]['url']
 
-            return {
+            result = {
                 'id': item_id,
                 'title': item.get('title') or item.get('name'),
                 'name': item.get('name') or item.get('title'),
@@ -162,6 +215,10 @@ def get_artist(request, ctx):
                 'videoId': item.get('videoId'),
                 'playlistId': item.get('playlistId')
             }
+            item_type = item.get('type')
+            if category in ('Album', 'Single') and item_type in ('Album', 'Single', 'EP'):
+                result['type'] = item_type
+            return result
         except: return None
 
     # Базовые секции от либы
@@ -283,6 +340,17 @@ def get_artist_songs(request, ctx):
     browse_id = request.get('browseId')
     params = request.get('params')
     continuation = request.get('continuation')
+    if request.get('allReleases') is True:
+        if not isinstance(browse_id, str) or not browse_id.strip() or (params is not None and not isinstance(params, str)):
+            ctx.emit({'status': 'error', 'message': 'Invalid artist discography source.'})
+            return
+        try:
+            tracks = complete_artist_releases(ctx.get_api(), browse_id, params, ctx.is_cancelled)
+        except ReleasePageError as exc:
+            ctx.emit({'status': 'error', 'message': str(exc)})
+        else:
+            ctx.emit({'status': 'ok', 'tracks': tracks, 'continuation': None})
+        return
     if youtube_channel.UPLOADS_ID.fullmatch(browse_id or ''):
         ctx.emit({'status': 'ok', **youtube_channel.uploads(browse_id, continuation or params)})
         return
@@ -325,6 +393,35 @@ def get_artist_songs(request, ctx):
                 d = album_to_dict(item)
             if d: items.append(d)
         ctx.emit({'status': 'ok', 'tracks': items, 'continuation': None})
+
+
+def _compact_track_info(info):
+    details = info.get('videoDetails')
+    if not details:
+        return {}
+    fields = ('videoId', 'title', 'artists', 'artistIds', 'author', 'lengthSeconds')
+    compact = {key: details[key] for key in fields if key in details}
+    best = None
+    thumbnail = details.get('thumbnail')
+    thumbnails = thumbnail.get('thumbnails') if isinstance(thumbnail, dict) else None
+    for candidate in thumbnails if isinstance(thumbnails, list) else ():
+        if not isinstance(candidate, dict):
+            continue
+        url = candidate.get('url')
+        if not isinstance(url, str) or not url.startswith('https://'):
+            continue
+        try:
+            if not urlsplit(url).hostname:
+                continue
+        except ValueError:
+            continue
+        width = candidate.get('width')
+        width = width if type(width) is int and width > 0 else 0
+        if best is None or width >= best['width']:
+            best = {'url': url, 'width': width}
+    if best is not None:
+        compact['thumbnail'] = {'thumbnails': [best]}
+    return {'videoDetails': compact}
 
 
 def get_track_info(request, ctx):
@@ -386,6 +483,8 @@ def get_track_info(request, ctx):
     if details.get('title'):
         details.update(videoId=video_id, artists=[name for name, _ in credits], artistIds=[cid for _, cid in credits])
         info['videoDetails'] = details
+    if request.get('compact') is True:
+        info = _compact_track_info(info)
     ctx.emit({'status': 'ok', 'info': info})
 
 

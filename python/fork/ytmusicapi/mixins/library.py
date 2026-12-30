@@ -17,6 +17,48 @@ from ._protocol import MixinProtocol
 from ._utils import *
 
 
+def _get_library_song_pages(
+    results: JsonDict, limit: int | None,
+    request_legacy: RequestFuncType, request_inline: RequestFuncBodyType,
+) -> JsonList:
+    songs = []
+    seen = set()
+    while limit is None or len(songs) < limit:
+        rows = results.get("contents", results.get("items"))
+        if not isinstance(rows, list):
+            raise ValueError("Invalid YouTube library continuation rows")
+
+        inline_cursor = get_continuation_token(rows)
+        legacy_cursor = nav(results, ["continuations", 0, "nextContinuationData", "continuation"], True)
+        cursor = inline_cursor or legacy_cursor
+        if not cursor:
+            if results.get("continuations") or any("continuationItemRenderer" in row for row in rows):
+                raise ValueError("Invalid YouTube library cursor")
+            break
+        if not isinstance(cursor, str) or not cursor.strip() or cursor in seen:
+            raise ValueError("Invalid or repeated YouTube library cursor")
+        seen.add(cursor)
+
+        response = request_inline({"continuation": cursor}) if inline_cursor else request_legacy(
+            get_continuation_string(cursor)
+        )
+        results = nav(response, ["continuationContents", "musicShelfContinuation"], True)
+        if results is None:
+            appends = [
+                action["appendContinuationItemsAction"]
+                for action in response.get("onResponseReceivedActions", [])
+                if "appendContinuationItemsAction" in action
+            ]
+            if len(appends) != 1:
+                raise ValueError("Invalid YouTube library continuation page")
+            results = {"contents": appends[0].get("continuationItems")}
+        rows = results.get("contents", results.get("items"))
+        if not isinstance(rows, list):
+            raise ValueError("Invalid YouTube library continuation rows")
+        songs.extend(parse_playlist_items(rows))
+    return songs
+
+
 class LibraryMixin(MixinProtocol):
     def get_library_playlists(self, limit: int | None = 25) -> JsonList:
         """
@@ -58,7 +100,8 @@ class LibraryMixin(MixinProtocol):
         return playlists
 
     def get_library_songs(
-        self, limit: int = 25, validate_responses: bool = False, order: LibraryOrderType | None = None
+        self, limit: int | None = 25, validate_responses: bool = False, order: LibraryOrderType | None = None,
+        *, follow_item_continuations: bool = False,
     ) -> JsonList:
         """
         Gets the songs in the user's library (liked videos are not included).
@@ -68,6 +111,7 @@ class LibraryMixin(MixinProtocol):
         :param validate_responses: Flag indicating if responses from YTM should be validated and retried in case
             when some songs are missing. Default: False
         :param order: Order of songs to return. Allowed values: ``a_to_z``, ``z_to_a``, ``recently_added``. Default: Default order.
+        :param follow_item_continuations: Follow inline cursors and continue past pages without parsed songs.
         :return: List of songs. Same format as :py:func:`get_playlist`
         """
         self._check_auth()
@@ -99,7 +143,12 @@ class LibraryMixin(MixinProtocol):
         if songs is None:
             return []
 
-        if "continuations" in results:
+        if follow_item_continuations and not validate_responses:
+            remaining_limit = None if limit is None else limit - len(songs)
+            request_legacy = lambda params: self._send_request(endpoint, body, params)
+            request_inline = lambda cursor_body: self._send_request(endpoint, cursor_body)
+            songs.extend(_get_library_song_pages(results, remaining_limit, request_legacy, request_inline))
+        elif "continuations" in results:
             request_continuations_func = lambda additionalParams: self._send_request(
                 endpoint, body, additionalParams
             )

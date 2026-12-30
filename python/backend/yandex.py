@@ -35,8 +35,10 @@ def yandex_track_dict(t):
         tp = getattr(r128, 'tp', None)
         if loudness < 0 and tp is not None:
             loudness = max(loudness, tp + 1.0)
+    available = getattr(t, 'available', None)
     return {
         'yandexId': str(t.id),
+        'isAvailable': available if isinstance(available, bool) else None,
         'title': t.title or '',
         'artist': artists[0].name if artists else '',
         'artistId': str(artist_id) if artist_id else None,
@@ -60,21 +62,26 @@ def yandex_liked_tracks(request, ctx):
             ctx.emit({'status': 'error', 'message': 'not authenticated'})
         else:
             likes = client.users_likes_tracks()
-            shorts = likes.tracks if likes else []
-            ids = [str(s.id) for s in shorts]
-            full = []
-            for i in range(0, len(ids), 500):
-                full.extend((client.tracks(ids[i:i + 500]) if ids[i:i + 500] else []) or [])
-            by_id = {str(t.id): t for t in full if t}
+            shorts = getattr(likes, 'tracks', None)
+            if not isinstance(shorts, list):
+                ctx.emit({'status': 'error', 'message': 'Yandex likes list unavailable'})
+                return
             results = []
-            for s in shorts:
-                t = by_id.get(str(s.id))
-                if not t:
-                    continue
-                d = yandex_track_dict(t)
-                d['likedAt'] = s.timestamp
-                results.append(d)
-            ctx.emit({'status': 'ok', 'results': results})
+            # Полные объекты SDK с альбомами и исполнителями нужны только для текущей порции.
+            for i in range(0, len(shorts), 500):
+                batch = shorts[i:i + 500]
+                by_id = {str(t.id): t for t in (client.tracks([str(s.id) for s in batch]) or []) if t}
+                for short in batch:
+                    track = by_id.get(str(short.id))
+                    if track:
+                        row = yandex_track_dict(track)
+                        row['likedAt'] = short.timestamp
+                        results.append(row)
+                by_id.clear()
+            account = getattr(getattr(client, 'me', None), 'account', None)
+            uid = getattr(account, 'uid', None)
+            ctx.emit({'status': 'ok', 'results': results, 'complete': len(results) == len(shorts),
+                      'id': str(uid) if uid is not None else None})
     except Exception as e:
         print(f"[error] yandex_liked_tracks: {e}", file=sys.stderr)
         ctx.emit({'status': 'error', 'message': str(e)})
@@ -88,11 +95,11 @@ def yandex_set_liked(request, ctx):
         if not client:
             ctx.emit({'status': 'error', 'message': 'not authenticated'})
         else:
-            if liked:
-                client.users_likes_tracks_add(track_id)
+            update = client.users_likes_tracks_add if liked else client.users_likes_tracks_remove
+            if update(track_id):
+                ctx.emit({'status': 'ok', 'liked': liked})
             else:
-                client.users_likes_tracks_remove(track_id)
-            ctx.emit({'status': 'ok', 'liked': liked})
+                ctx.emit({'status': 'error', 'message': 'Yandex Music rejected rating'})
     except Exception as e:
         print(f"[error] yandex_set_liked: {e}", file=sys.stderr)
         ctx.emit({'status': 'error', 'message': str(e)})
@@ -196,6 +203,38 @@ def yandex_wave_stations(request, ctx):
         ctx.emit({'status': 'error', 'message': str(e)})
 
 
+def _station_rows(client, station, queue_from, batches, cancelled, exclude=()):
+    results = []
+    seen = set(exclude)
+    cursor = queue_from
+    batch_id = None
+    for _ in range(batches):
+        if cancelled():
+            break
+        res = client.rotor_station_tracks(station, queue=cursor) if cursor else client.rotor_station_tracks(station)
+        seq = (res.sequence if res else None) or []
+        if not seq:
+            break
+        added = 0
+        last_id = None
+        for item in seq:
+            t = item.track
+            if not t:
+                continue
+            last_id = str(t.id)
+            if last_id in seen:
+                continue
+            seen.add(last_id)
+            results.append(yandex_track_dict(t))
+            added += 1
+        if added == 0 or not last_id:
+            break
+        cursor = last_id
+        if batch_id is None:
+            batch_id = getattr(res, 'batch_id', None)
+    return results, batch_id
+
+
 def yandex_wave_tracks(request, ctx):
     # Треки конкретной станции (id вида "user:onyourwave", "genre:rock" и т.п.
     # -- см. yandex_wave_stations) через rotor API.
@@ -213,32 +252,9 @@ def yandex_wave_tracks(request, ctx):
         if not client:
             ctx.emit({'status': 'error', 'message': 'not authenticated'})
         else:
-            results = []
-            seen = set()
-            cursor = queue_from
-            batch_id = None
-            for _ in range(batches):
-                res = client.rotor_station_tracks(station, queue=cursor) if cursor else client.rotor_station_tracks(station)
-                seq = (res.sequence if res else None) or []
-                if not seq:
-                    break
-                added = 0
-                last_id = None
-                for item in seq:
-                    t = item.track
-                    if not t:
-                        continue
-                    last_id = str(t.id)
-                    if last_id in seen:
-                        continue
-                    seen.add(last_id)
-                    results.append(yandex_track_dict(t))
-                    added += 1
-                if added == 0 or not last_id:
-                    break
-                cursor = last_id
-                if batch_id is None:
-                    batch_id = getattr(res, 'batch_id', None)
+            results, batch_id = _station_rows(client, station, queue_from, batches, ctx.is_cancelled)
+            if ctx.is_cancelled():
+                return
             ctx.emit({'status': 'ok', 'results': results, 'batchId': batch_id})
     except Exception as e:
         print(f"[error] yandex_wave_tracks: {e}", file=sys.stderr)
@@ -247,6 +263,8 @@ def yandex_wave_tracks(request, ctx):
 
 def yandex_recommendations(request, ctx):
     # Радио от трека -- похожие треки (аналог sc_recommendations).
+    if ctx.is_cancelled():
+        return
     track_id = request.get('yandexId', '')
     try:
         client = ctx.get_yandex_client()
@@ -254,7 +272,13 @@ def yandex_recommendations(request, ctx):
             ctx.emit({'status': 'error', 'message': 'not authenticated'})
         else:
             sim = client.tracks_similar(track_id)
+            if ctx.is_cancelled():
+                return
             results = [yandex_track_dict(t) for t in ((sim.similar_tracks if sim else []) or [])]
+            if not results and str(track_id).isascii() and str(track_id).isdigit():
+                results, _ = _station_rows(client, f'track:{track_id}', None, 1, ctx.is_cancelled, (str(track_id),))
+                if ctx.is_cancelled():
+                    return
             ctx.emit({'status': 'ok', 'results': results})
     except Exception as e:
         print(f"[error] yandex_recommendations: {e}", file=sys.stderr)
@@ -789,6 +813,8 @@ def yandex_playlist_tracks(request, ctx):
 
 def yandex_search(request, ctx):
     # Поиск треков в Yandex Music (для гибрид-подмешивания от YT/SC-сида).
+    if ctx.is_cancelled():
+        return
     query = request.get('query', '')
     try:
         client = ctx.get_yandex_client()
@@ -796,6 +822,8 @@ def yandex_search(request, ctx):
             ctx.emit({'status': 'error', 'message': 'not authenticated'})
         else:
             res = client.search(query, type_='track')
+            if ctx.is_cancelled():
+                return
             tracks = (res.tracks.results if res and res.tracks else []) or []
             results = [yandex_track_dict(t) for t in tracks[:25]]
             ctx.emit({'status': 'ok', 'results': results})

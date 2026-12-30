@@ -8,7 +8,7 @@ import tempfile
 from threading import Barrier, Event, Lock, Thread
 import time
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qsl, urlparse
 
 import requests
@@ -16,6 +16,122 @@ import requests
 import api
 from backend import local_media, lyrics, soundcloud
 from backend.context import CommandContext
+
+
+class TrackInfoContract(unittest.TestCase):
+    def test_compact_track_info_keeps_native_fields_and_leaves_full_reply_available(self):
+        from backend import catalog
+
+        video_id = 'ABCDEF12345'
+        compact_details = {
+            'videoId': video_id, 'title': 'Track', 'artists': ['Lead', 'Guest'],
+            'artistIds': ['UC1234567890123456789012', None], 'author': 'Uploader',
+            'lengthSeconds': '123',
+            'thumbnail': {'thumbnails': [{'url': 'https://images.example/large', 'width': 640}]},
+        }
+        thumbnails = [
+            {'url': 'https://images.example/small', 'width': 120},
+            {'url': 'https://images.example/large', 'width': 640, 'height': 480},
+            {'url': 'http://images.example/unsafe', 'width': 1000},
+            {'url': 'https://', 'width': 2000},
+        ]
+        for flag in ({}, {'compact': False}, {'compact': True}):
+            with self.subTest(flag=flag):
+                ctx = MagicMock()
+                provider = ctx.get_api.return_value
+                provider.get_song.return_value = {
+                    'playabilityStatus': {'status': 'OK'}, 'streamingData': {'other': 'x' * 8192},
+                    'videoDetails': {'videoId': video_id, 'title': 'Track', 'author': 'Uploader',
+                                     'channelId': 'UC0000000000000000000000', 'viewCount': '15'},
+                }
+                provider.get_watch_playlist.return_value = {'tracks': [
+                    {'videoId': 'zzzzzzzzzzz', 'title': 'Other track'},
+                    {'videoId': video_id, 'videoType': 'MUSIC_VIDEO_TYPE_ATV', 'length': '2:03',
+                     'thumbnail': thumbnails, 'artists': [
+                         {'name': 'Lead', 'id': compact_details['artistIds'][0]}, {'name': 'Guest'},
+                     ]},
+                ]}
+                with patch.object(catalog.youtube_channel, 'public_video_metadata') as public:
+                    catalog.get_track_info({'videoId': video_id, **flag}, ctx)
+                public.assert_not_called()
+                self.assertEqual([call[0] for call in provider.method_calls], ['get_song', 'get_watch_playlist'])
+                reply = ctx.emit.call_args.args[0]
+                self.assertEqual(reply['status'], 'ok')
+                if flag.get('compact'):
+                    self.assertEqual(reply['info'], {'videoDetails': compact_details})
+                else:
+                    self.assertEqual(reply['info']['streamingData']['other'], 'x' * 8192)
+                    self.assertEqual(reply['info']['playabilityStatus'], {'status': 'OK'})
+                    details = reply['info']['videoDetails']
+                    self.assertEqual(details['viewCount'], '15')
+                    self.assertEqual(details['artistIds'], compact_details['artistIds'])
+                    self.assertEqual(details['thumbnail'], {'thumbnails': thumbnails})
+
+    def test_compact_track_info_preserves_public_thumbnail_without_width(self):
+        from backend import catalog
+
+        ctx = MagicMock()
+        provider = ctx.get_api.return_value
+        provider.get_song.return_value = {'playabilityStatus': {'status': 'ERROR'}}
+        provider.get_watch_playlist.return_value = {'tracks': []}
+        video_id = 'ABCDEF12345'
+        public = {'title': 'Public title', 'author': 'Artist - Topic', 'channelId': 'UC1234567890123456789012',
+                  'thumbnail': {'thumbnails': [{'url': 'https://images.example/public'}]}}
+        with patch.object(catalog.youtube_channel, 'public_video_metadata', return_value=public) as lookup:
+            catalog.get_track_info({'videoId': video_id, 'compact': True}, ctx)
+        lookup.assert_called_once_with(video_id)
+        self.assertEqual(ctx.emit.call_args.args[0], {'status': 'ok', 'info': {'videoDetails': {
+            'videoId': video_id, 'title': 'Public title', 'artists': ['Artist'],
+            'artistIds': [public['channelId']], 'author': 'Artist - Topic',
+            'thumbnail': {'thumbnails': [{'url': 'https://images.example/public', 'width': 0}]},
+        }}})
+
+
+class YandexRatingContract(unittest.TestCase):
+    def test_liked_tracks_keep_library_order_across_batches(self):
+        from backend.yandex import yandex_liked_tracks
+        from types import SimpleNamespace
+        ctx = MagicMock()
+        client = ctx.get_yandex_client.return_value
+        client.me.account.uid = 42
+        client.users_likes_tracks.return_value.tracks = [SimpleNamespace(id=n, timestamp=n) for n in range(503)]
+        client.tracks.side_effect = lambda ids: [SimpleNamespace(id=n, title=n) for n in reversed(ids) if n != '499']
+        yandex_liked_tracks({}, ctx)
+        self.assertEqual([len(call.args[0]) for call in client.tracks.call_args_list], [500, 3])
+        response = ctx.emit.call_args.args[0]
+        self.assertIs(response['complete'], False)
+        self.assertEqual(response['id'], '42')
+        rows = response['results']
+        self.assertEqual([(r['yandexId'], r['likedAt']) for r in rows], [(str(i), i) for i in range(503) if i != 499])
+
+    def test_only_confirmed_empty_likes_list_is_complete(self):
+        from backend.yandex import yandex_liked_tracks
+        from types import SimpleNamespace
+        ctx = MagicMock()
+        client = ctx.get_yandex_client.return_value
+        client.me.account.uid = 42
+        client.users_likes_tracks.return_value = None
+        yandex_liked_tracks({}, ctx)
+        self.assertEqual(ctx.emit.call_args.args[0]['status'], 'error')
+        client.users_likes_tracks.return_value = SimpleNamespace(tracks=[])
+        yandex_liked_tracks({}, ctx)
+        self.assertEqual(ctx.emit.call_args.args[0], {'status': 'ok', 'results': [], 'complete': True, 'id': '42'})
+
+    def test_rating_requires_provider_confirmation(self):
+        from backend.yandex import yandex_set_liked
+        for liked in (True, False):
+            for accepted in (True, False):
+                with self.subTest(liked=liked, accepted=accepted):
+                    ctx = MagicMock()
+                    client = ctx.get_yandex_client.return_value
+                    action = client.users_likes_tracks_add if liked else client.users_likes_tracks_remove
+                    action.return_value = accepted
+                    yandex_set_liked({'yandexId': '123', 'liked': liked}, ctx)
+                    action.assert_called_once_with('123')
+                    ctx.emit.assert_called_once()
+                    reply = ctx.emit.call_args.args[0]
+                    self.assertEqual(reply['status'], 'ok' if accepted else 'error')
+                    self.assertEqual(reply.get('liked'), liked if accepted else None)
 
 
 class CancellationContract(unittest.TestCase):
@@ -48,6 +164,425 @@ class CancellationContract(unittest.TestCase):
         replies = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual([(r['callId'], r['results']['tracks'][0]['id']) for r in replies],
                          [('parallel', 'first'), ('cancelled', 'second')])
+
+
+class JsonLineContract(unittest.TestCase):
+    def test_utf8_surrogates_and_crlf_match_existing_json(self):
+        reply = {
+            'callId': 'fixture',
+            'title': 'Локальная библиотека 🎧\r\ntrack\u0085\u2028\u2029',
+            'broken': '\ud83d\udc00/\ud800/\udfff',
+        }
+        wire = io.BytesIO()
+        out = io.TextIOWrapper(wire, encoding='utf-8', newline='\r\n')
+        with contextlib.redirect_stdout(out):
+            api.safe_print(reply)
+        data = wire.getvalue()
+        self.assertIn('Локальная библиотека 🎧'.encode(), data)
+        self.assertIn(b'\\ud800/\\udfff', data)
+        self.assertEqual(data.count(b'\n'), 1)
+        self.assertTrue(data.endswith(b'\r\n'))
+        self.assertEqual(json.loads(data), json.loads(json.dumps(reply)))
+        self.assertEqual(len(data.decode().splitlines()), 1)
+        out.detach()
+
+    def test_legacy_codec_and_runtime_encoding_fallback_are_ascii(self):
+        reply = {'callId': 'legacy', 'name': 'Café Русский 🎵'}
+        wire = io.BytesIO()
+        out = io.TextIOWrapper(wire, encoding='cp1251', newline='\n')
+        with contextlib.redirect_stdout(out):
+            api.safe_print(reply)
+        self.assertTrue(wire.getvalue().isascii())
+        self.assertEqual(json.loads(wire.getvalue()), reply)
+        out.detach()
+
+        class AsciiSink(io.StringIO):
+            def write(self, text):
+                text.encode('ascii')
+                return super().write(text)
+
+        with contextlib.redirect_stdout(AsciiSink()) as fallback:
+            api.safe_print(reply)
+        self.assertEqual(fallback.getvalue().count('\n'), 1)
+        self.assertTrue(fallback.getvalue().isascii())
+        self.assertEqual(json.loads(fallback.getvalue()), reply)
+
+    def test_concurrent_replies_keep_one_record_per_line(self):
+        workers = [Thread(target=api.safe_print, args=({'callId': i, 'title': 'Трек\n🎧'},))
+                   for i in range(1, 17)]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=5)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        replies = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(sorted(reply['callId'] for reply in replies), list(range(1, 17)))
+        self.assertTrue(all(reply['title'] == 'Трек\n🎧' for reply in replies))
+
+    def test_playback_reply_can_pass_a_large_catalog_encode(self):
+        entered, resume, delivered = Event(), Event(), Event()
+        encode = api._jsonl_payload
+        def delayed(data, ascii_only):
+            if data['callId'] == 'library':
+                entered.set()
+                resume.wait(4)
+            return encode(data, ascii_only)
+        def playback():
+            api.thread_local.playback_id = 'audio'
+            api.safe_print({'callId': 'audio'})
+            delivered.set()
+        with patch.object(api, '_jsonl_payload', side_effect=delayed), contextlib.redirect_stdout(io.StringIO()) as out:
+            library = Thread(target=api.safe_print, args=({'callId': 'library'},))
+            audio = Thread(target=playback)
+            library.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                audio.start()
+                self.assertTrue(delivered.wait(2))
+            finally:
+                resume.set()
+                library.join(4)
+                if audio.ident:
+                    audio.join(4)
+        self.assertEqual([json.loads(line)['callId'] for line in out.getvalue().splitlines()], ['audio', 'library'])
+
+    def test_cancellation_during_encoding_suppresses_the_reply(self):
+        event = Event()
+        reply = {'callId': 'jsonl-cancelled', 'title': 'Трек'}
+        encode = api._jsonl_payload
+
+        def encode_then_cancel(data, ascii_only):
+            line = encode(data, ascii_only)
+            event.set()
+            return line
+
+        with patch.dict(api.active_tasks, {reply['callId']: event}), \
+                patch.object(api, '_jsonl_payload', side_effect=encode_then_cancel), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            api.safe_print(reply)
+        self.assertEqual(out.getvalue(), '')
+
+
+class ArtistReleaseContract(unittest.TestCase):
+    @staticmethod
+    def album(ident, title=None):
+        return {"musicTwoRowItemRenderer": {
+            "title": {"runs": [{"text": title or ident, "navigationEndpoint": {
+                "browseEndpoint": {"browseId": ident},
+            }}]},
+            "subtitle": {"runs": [{"text": "Single"}, {"text": " • "}, {"text": "2025"}]},
+        }}
+
+    @staticmethod
+    def initial(renderer):
+        return {"contents": {"singleColumnBrowseResultsRenderer": {"tabs": [
+            {"tabRenderer": {"content": {"sectionListRenderer": {"contents": [renderer]}}}},
+        ]}}}
+
+    @staticmethod
+    def marker(token):
+        return {"continuationItemRenderer": {"continuationEndpoint": {
+            "continuationCommand": {"token": token},
+        }}}
+
+    def dispatch(self, pages, **request):
+        catalog = MagicMock()
+        catalog._send_request.side_effect = pages
+        with patch.object(api, "get_api", return_value=catalog), contextlib.redirect_stdout(io.StringIO()) as out:
+            api.handle_request({"command": "get_artist_songs", "browseId": "fixture",
+                                "callId": "discography", "allReleases": True, **request})
+        return json.loads(out.getvalue()), catalog
+
+    def test_continuation_accepts_legacy_then_modern_without_refetching_a_page(self):
+        first = self.initial({"gridRenderer": {
+            "items": [self.album("MPREfirst", "First")],
+            "continuations": [{"nextContinuationData": {"continuation": "legacy"}}],
+        }})
+        second = {"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+            "continuationItems": [self.album("MPREfirst", "Duplicate"), self.album("MPREsecond"), self.marker("modern")],
+        }}]}
+        last = {"continuationContents": {"gridContinuation": {"items": [self.album("MPREthird")]}}}
+        reply, catalog = self.dispatch([first, second, last], params="singles-only")
+        self.assertEqual(reply["status"], "ok")
+        self.assertEqual([(item["id"], item["title"]) for item in reply["tracks"]],
+                         [("MPREfirst", "First"), ("MPREsecond", "MPREsecond"), ("MPREthird", "MPREthird")])
+        self.assertIsNone(reply["continuation"])
+        self.assertEqual([call.args for call in catalog._send_request.call_args_list], [
+            ("browse", {"browseId": "fixture", "params": "singles-only"}),
+            ("browse", {"browseId": "fixture", "params": "singles-only"}, "&ctoken=legacy&continuation=legacy"),
+            ("browse", {"continuation": "modern"}),
+        ])
+
+    def test_carousel_fallback_and_targeted_modern_page(self):
+        first = self.initial({"musicCarouselShelfRenderer": {
+            "contents": [self.album("MPREfirst"), self.marker("next")], "targetId": "album-feed",
+        }})
+        last = {"onResponseReceivedEndpoints": [
+            {"appendContinuationItemsAction": {"targetId": "other", "continuationItems": [self.album("MPREunrelated")]}},
+            {"reloadContinuationItemsCommand": {"targetId": "album-feed", "continuationItems": [self.album("MPREsecond")]}},
+        ]}
+        reply, catalog = self.dispatch([first, last], params="albums-only")
+        self.assertEqual([item["id"] for item in reply["tracks"]], ["MPREfirst", "MPREsecond"])
+        self.assertEqual(catalog._send_request.call_count, 2)
+
+    def test_loop_and_page_failure_return_an_error_and_no_partial_success(self):
+        first = self.initial({"gridRenderer": {"items": [self.album("MPREfirst"), self.marker("repeat")]}})
+        repeated = {"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+            "continuationItems": [self.marker("repeat")],
+        }}]}
+        for second in (repeated, {"unexpected": True}, requests.RequestException("fixture failure")):
+            with self.subTest(second=second):
+                reply, catalog = self.dispatch([first, second])
+                self.assertEqual(reply["status"], "error")
+                self.assertNotIn("tracks", reply)
+                self.assertEqual(catalog._send_request.call_count, 2)
+
+    def test_other_artist_calls_keep_the_existing_limited_catalog_method(self):
+        catalog = MagicMock()
+        catalog.get_artist_albums.return_value = [{"browseId": "MPREfirst", "title": "First"}]
+        with patch.object(api, "get_api", return_value=catalog), contextlib.redirect_stdout(io.StringIO()) as out:
+            api.handle_request({"command": "get_artist_songs", "browseId": "fixture",
+                                "params": "preview", "callId": "regular"})
+        self.assertEqual(json.loads(out.getvalue())["tracks"][0]["id"], "MPREfirst")
+        catalog.get_artist_albums.assert_called_once_with("fixture", "preview")
+        catalog._send_request.assert_not_called()
+
+
+class NodeHelperIdleContract(unittest.TestCase):
+    def setUp(self):
+        self.now = 0.0
+        self.timers = []
+        self.stopped = []
+
+    def make_helper(self, stop=None):
+        timers = self.timers
+
+        class Timer:
+            def __init__(self, delay, callback, args):
+                self.delay, self.callback, self.args = delay, callback, args
+                self.cancelled = False
+
+            def start(self):
+                timers.append(self)
+
+            def cancel(self):
+                self.cancelled = True
+
+            def fire(self):
+                # Разрешаем доставить уже начавшийся callback даже после cancel().
+                self.callback(*self.args)
+
+        return api._IdleNodeHelper(clock=lambda: self.now, timer_factory=Timer,
+                                   stop=stop or self.stopped.append)
+
+    def test_only_lazy_player_uses_shorter_helper_lifetime(self):
+        for lazy, expected in (("0", 90.0), ("1", 12.0)):
+            with patch.dict(os.environ, GOYMUSIC_LAZY_STREAM_HELPERS=lazy):
+                helper = api._stream_helper()
+                self.assertEqual(helper._idle_seconds, expected)
+                helper.shutdown()
+
+    def test_burst_reuses_two_helpers_and_retires_both_after_last_use(self):
+        helpers = [self.make_helper(), self.make_helper()]
+        processes = [object(), object()]
+        for n in range(1000):
+            self.now = n * 0.05
+            for helper, process in zip(helpers, processes):
+                with helper.use():
+                    if helper.entry is None:
+                        helper.entry = (process,)
+                    self.assertIs(helper.entry[0], process)
+
+        self.assertEqual(len(self.timers), 2)
+        self.now = 90.0
+        for timer in self.timers[:2]:
+            timer.fire()
+        self.assertEqual(self.stopped, [])
+        self.assertEqual(len(self.timers), 4)
+        self.assertAlmostEqual(self.timers[2].delay, 49.95)
+
+        self.now = 90.0 + self.timers[2].delay + 0.001
+        for timer in self.timers[2:]:
+            timer.fire()
+        self.assertEqual(self.stopped, processes)
+        self.assertTrue(all(helper.entry is None for helper in helpers))
+
+    def test_expiry_waiting_on_an_active_call_uses_its_latest_completion_time(self):
+        helper = self.make_helper()
+        original = object()
+        with helper.use():
+            helper.entry = (original,)
+
+        self.now = 90.0
+        started = Event()
+        callback = self.timers[0].fire
+
+        def expire():
+            started.set()
+            callback()
+
+        worker = Thread(target=expire)
+        with helper.use():
+            worker.start()
+            self.assertTrue(started.wait(timeout=2))
+            self.now = 100.0
+            self.assertEqual(self.stopped, [])
+        worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.stopped, [])
+        self.assertIs(helper.entry[0], original)
+        self.assertEqual(self.timers[-1].delay, 90.0)
+
+    def test_stale_callback_cannot_terminate_a_replacement(self):
+        helper = self.make_helper()
+        old, replacement = object(), object()
+        with helper.use():
+            helper.entry = (old,)
+        stale = self.timers[0]
+        self.now = 90.0
+        with helper.use() as retire:
+            retire()
+            helper.entry = (replacement,)
+        stale.fire()
+
+        self.assertTrue(stale.cancelled)
+        self.assertIs(helper.entry[0], replacement)
+        self.assertEqual(self.stopped, [old])
+        helper.shutdown()
+        self.timers[-1].fire()
+        self.assertEqual(self.stopped, [old, replacement])
+        with self.assertRaises(api._NodeHelperClosed):
+            with helper.use():
+                self.fail("closed helper accepted a new request")
+
+    def test_reaping_does_not_hold_the_request_lock(self):
+        stop_entered, stop_release = Event(), Event()
+        old, replacement = object(), object()
+
+        def stop(process):
+            if process is old:
+                stop_entered.set()
+                if not stop_release.wait(timeout=5):
+                    raise RuntimeError("test reaper was not released")
+            self.stopped.append(process)
+
+        helper = self.make_helper(stop=stop)
+        with helper.use():
+            helper.entry = (old,)
+        self.now = 90.0
+        reaper = Thread(target=self.timers[0].fire)
+        reaper.start()
+        try:
+            self.assertTrue(stop_entered.wait(timeout=2))
+            with helper.use():
+                self.assertIsNone(helper.entry)
+                helper.entry = (replacement,)
+        finally:
+            stop_release.set()
+            reaper.join(timeout=2)
+        self.assertFalse(reaper.is_alive())
+        self.assertEqual(self.stopped, [old])
+        self.assertIs(helper.entry[0], replacement)
+
+    def test_shutdown_waits_for_an_already_detached_process(self):
+        stop_entered, stop_release, shutdown_done = Event(), Event(), Event()
+        process = object()
+
+        def stop(child):
+            self.assertIs(child, process)
+            stop_entered.set()
+            if not stop_release.wait(timeout=5):
+                raise RuntimeError("test reaper was not released")
+            self.stopped.append(child)
+
+        helper = self.make_helper(stop=stop)
+        with helper.use():
+            helper.entry = (process,)
+        self.now = 90.0
+        reaper = Thread(target=self.timers[0].fire)
+        reaper.start()
+
+        def shutdown():
+            helper.shutdown()
+            shutdown_done.set()
+
+        closing = Thread(target=shutdown)
+        try:
+            self.assertTrue(stop_entered.wait(timeout=2))
+            closing.start()
+            self.assertFalse(shutdown_done.wait(timeout=0.03))
+        finally:
+            stop_release.set()
+            reaper.join(timeout=2)
+            if closing.ident is not None:
+                closing.join(timeout=2)
+        self.assertTrue(shutdown_done.is_set())
+        self.assertEqual(self.stopped, [process])
+
+    def test_real_owned_child_exits_and_can_be_recreated_without_requesting_services(self):
+        import subprocess
+        import sys
+
+        def launch():
+            return subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.buffer.read()"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+
+        helper = self.make_helper(stop=api._stop_owned_node)
+        first = launch()
+        try:
+            with helper.use():
+                helper.entry = (first,)
+            self.now = 90.0
+            self.timers[0].fire()
+            self.assertIsNotNone(first.poll())
+            self.assertIsNone(helper.entry)
+
+            replacement = launch()
+            try:
+                with helper.use():
+                    helper.entry = (replacement,)
+                self.assertIsNone(replacement.poll())
+                helper.shutdown()
+                self.assertIsNotNone(replacement.poll())
+            finally:
+                api._stop_owned_node(replacement)
+        finally:
+            api._stop_owned_node(first)
+
+
+class ExploreReleaseContract(unittest.TestCase):
+    def test_responsive_track_keeps_its_thumbnail_and_uses_its_video_id(self):
+        track_thumb = "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"
+        album_thumb = "https://lh3.googleusercontent.com/release-fixture"
+        response = ArtistReleaseContract.initial({"gridRenderer": {"items": [
+            {"musicResponsiveListItemRenderer": {"flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Fixture track"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                    {"text": "Artist", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCfixture"}}},
+                ]}}},
+            ], "playlistItemData": {"videoId": "abcdefghijk"},
+                "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": track_thumb}]}}}}},
+            {"musicResponsiveListItemRenderer": {"flexColumns": []}},
+            {"musicTwoRowItemRenderer": {
+                "title": {"runs": [{"text": "Fixture album"}]},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREfixture"}},
+                "thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": album_thumb}]}}},
+            }},
+        ]}})
+        catalog = MagicMock()
+        catalog._send_request.return_value = response
+        with patch.object(api, "get_api", return_value=catalog), contextlib.redirect_stdout(io.StringIO()) as out:
+            api.handle_request({"command": "get_explore_releases", "callId": "fixture"})
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["status"], "ok")
+        items = result["sections"][0]["items"]
+        self.assertEqual([(item["id"], item["thumbUrl"]) for item in items],
+                         [("abcdefghijk", track_thumb), ("MPREfixture", album_thumb)])
+        self.assertEqual(items[0]["artistIds"], ["UCfixture"])
+        self.assertEqual(items[1]["albumId"], "MPREfixture")
 
 
 class ScClientIdContract(unittest.TestCase):
@@ -855,8 +1390,11 @@ class LocalLoudnessContract(unittest.TestCase):
                 })
             mock_full.assert_called_once()
             mock_subproc.assert_not_called()
-            replies = [json.loads(line) for line in out.getvalue().splitlines()]
-            final = [r for r in replies if r.get('status') == 'ok'][-1]
+            def last_success(output):
+                replies = map(json.loads, output.getvalue().splitlines())
+                return [reply for reply in replies if reply.get('status') == 'ok'][-1]
+
+            final = last_success(out)
             self.assertAlmostEqual(final['gainDb'], -1.25)
             self.assertTrue(final['gainMeasured'])
 
@@ -878,7 +1416,7 @@ class LocalLoudnessContract(unittest.TestCase):
                     'songsPath': tmpdir,
                     'callId': 'dt-yt-unmeasured',
                 })
-            final_yt = [json.loads(line) for line in out_yt.getvalue().splitlines() if '"status": "ok"' in line][-1]
+            final_yt = last_success(out_yt)
             self.assertEqual(final_yt['gainDb'], 0.0)
             self.assertFalse(final_yt['gainMeasured'])
 
@@ -893,7 +1431,7 @@ class LocalLoudnessContract(unittest.TestCase):
                     'songsPath': tmpdir,
                     'callId': 'dd-ytapi-ok',
                 })
-            final_ytapi = [json.loads(line) for line in out_ytapi.getvalue().splitlines() if '"status": "ok"' in line][-1]
+            final_ytapi = last_success(out_ytapi)
             self.assertAlmostEqual(final_ytapi['gainDb'], 1.25)
             self.assertTrue(final_ytapi['gainMeasured'])
 
@@ -960,6 +1498,28 @@ class SoundCloudThumbFallbackContract(unittest.TestCase):
         )
         self.assertEqual(pick('not-a-dict', fallback_user={'avatar_url': av_large}), '')
 
+    def test_artist_pagination_obeys_cursor_and_does_not_repeat_pages(self):
+        def run(cancel):
+            calls, emitted = [], []
+            def get(path, params):
+                if path == '/resolve':
+                    return {'id': 42, 'username': 'Artist'}
+                if not path.startswith('/users/42/tracks?'):
+                    return {}
+                calls.append(path)
+                return {
+                    'next_href': 'https://api-v2.soundcloud.com/users/42/tracks?cursor=next',
+                    'collection': [{'id': len(calls), 'title': 'Track',
+                                    'permalink_url': f'https://soundcloud.com/artist/{len(calls)}'}]
+                }
+            ctx = CommandContext('artist', emitted.append, lambda: None, lambda: None, cancel)
+            sc = soundcloud.SoundCloudCommands(get, lambda _: {}, lambda: None)
+            sc.get_soundcloud_artist({'url': 'https://soundcloud.com/artist'}, ctx)
+            self.assertEqual(len(emitted[-1]['results']), len(calls))
+            return calls
+        self.assertEqual(run(lambda: False), ['/users/42/tracks?limit=200', '/users/42/tracks?cursor=next'])
+        self.assertEqual(run(lambda: True), [])
+
     def test_soundcloud_builders_apply_avatar_fallback(self):
         avatar_large = 'https://i1.sndcdn.com/avatars-artist-large.jpg'
         avatar_500 = 'https://i1.sndcdn.com/avatars-artist-t500x500.jpg'
@@ -1016,6 +1576,10 @@ class SoundCloudThumbFallbackContract(unittest.TestCase):
 
         extra = run_cmd(sc.search_soundcloud_extra, {'query': 'art'})
         self.assertEqual(extra['albums'][0]['thumbUrl'], avatar_500)
+        native_extra = run_cmd(sc.search_soundcloud_extra, {'query': 'art', 'nativeEnvelope': True})
+        self.assertNotIn('artists', native_extra)
+        self.assertNotIn('albums', native_extra)
+        self.assertEqual(native_extra['soundcloudExtra'], {'artists': extra['artists'], 'albums': extra['albums']})
 
         st = run_cmd(sc.sc_station_tracks, {'id': '99'})
         self.assertEqual(st['results'][0]['thumbUrl'], avatar_500)
@@ -1030,7 +1594,7 @@ class SoundCloudThumbFallbackContract(unittest.TestCase):
         res = run_cmd(sc.resolve_sc_track, {'url': 'https://soundcloud.com/artist/t1'})
         self.assertEqual(res['thumbUrl'], avatar_500)
 
-        fake_likes_resp = MagicMock(ok=True)
+        fake_likes_resp = MagicMock(status_code=200, ok=True)
         fake_likes_resp.json.return_value = {
             'collection': [{
                 'created_at': '2026-01-01T00:00:00Z',
@@ -1231,6 +1795,67 @@ class LyricsCancellationContract(unittest.TestCase):
 
 
 class SoundCloudAuthContract(unittest.TestCase):
+    def test_sc_login_error_codes_are_distinct_and_sanitized(self):
+        for result, code, message in [
+            ((None, None), 'cancelled', 'SoundCloud login closed'),
+            (TimeoutError('sensitive browser diagnostic'), 'timeout', 'SoundCloud sign-in timed out'),
+            (RuntimeError('sensitive browser diagnostic'), 'browser_unavailable', 'SoundCloud browser unavailable'),
+        ]:
+            with self.subTest(code=code), \
+                    patch.object(api, '_sc_nodriver_login', side_effect=[result]), \
+                    contextlib.redirect_stderr(io.StringIO()) as err, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                api.handle_request({'command': 'sc_setup_profile', 'callId': 'login-test'})
+                self.assertEqual(json.loads(out.getvalue()), {
+                    'status': 'error', 'code': code, 'message': message, 'callId': 'login-test',
+                })
+                self.assertNotIn('sensitive browser diagnostic', err.getvalue())
+
+    def test_sc_login_does_not_replace_an_invalid_explicit_browser(self):
+        with patch.object(api.os.path, 'isfile', return_value=False), \
+                patch.object(api, '_sc_default_browser_path', return_value='fallback.exe') as fallback:
+            with self.assertRaisesRegex(RuntimeError, '^SoundCloud browser unavailable$'):
+                api._resolve_sc_browser_path('selected.exe', strict_override=True)
+            fallback.assert_not_called()
+            self.assertEqual(api._resolve_sc_browser_path(strict_override=True), 'fallback.exe')
+
+    def test_sc_login_distinguishes_closed_browser_from_deadline(self):
+        browser = MagicMock(stopped=True)
+        browser.get = AsyncMock()
+        driver = MagicMock()
+        driver.start = AsyncMock(return_value=browser)
+
+        async def elapsed(coro, timeout):
+            coro.close()
+            self.assertEqual(timeout, 600)
+            raise TimeoutError
+
+        with patch.dict('sys.modules', {'nodriver': driver}), \
+                patch.object(api, '_resolve_sc_browser_path', return_value='fixture.exe'):
+            self.assertEqual(api._sc_nodriver_login('unused'), (None, None))
+            browser.stop.assert_called_once_with()
+            with patch('asyncio.wait_for', side_effect=elapsed):
+                with self.assertRaises(TimeoutError):
+                    api._sc_nodriver_login('unused')
+
+    def test_sc_login_window_uses_validated_monitor_bounds_and_mute(self):
+        self.assertEqual(api._sc_login_args([-1450, 536, 980, 760]), [
+            '--mute-audio', '--window-position=-1450,536', '--window-size=980,760'])
+        for bounds in (None, {}, [1, 2, 0, 90], [1, 2, True, 4], ['--flag', 1, 2, 3]):
+            self.assertEqual(api._sc_login_args(bounds), ['--mute-audio'])
+
+    def test_sc_me_distinguishes_denial_and_rate_limit_from_invalid_login(self):
+        for status in (403, 429):
+            fake_resp = MagicMock(status_code=status, ok=False)
+            with patch.object(api, 'get_sc_client_id', return_value='cid-1'), \
+                    patch.object(api.requests, 'get', return_value=fake_resp):
+                emitted = []
+                ctx = CommandContext('sc-status', emitted.append, lambda: None, lambda: None, lambda: False)
+                sc = soundcloud.SoundCloudCommands(api._sc_api_get, lambda: None, lambda _: {})
+                sc.sc_me({'token': 'fixture'}, ctx)
+                self.assertEqual(emitted[-1]['status'], 'error')
+                self.assertEqual(emitted[-1]['message'], 'HTTP ' + str(status))
+
     def test_sc_api_get_raises_unauthorized_when_token_gets_401(self):
         fake_resp = MagicMock(status_code=401, ok=False)
         with patch.object(api, 'get_sc_client_id', return_value='cid-1') as mock_cid, \
@@ -1268,7 +1893,159 @@ class SoundCloudAuthContract(unittest.TestCase):
         # При сетевом сбое /me (None) sc_liked_meta и sc_liked_tracks возвращают error, а не пустой ok
         sc_net_err = soundcloud.SoundCloudCommands(lambda *_a, **_kw: None, lambda tok=None: {}, lambda: 'cid')
         self.assertEqual(run_cmd(sc_net_err, sc_net_err.sc_liked_meta, {'token': 'tok'})['status'], 'error')
+        self.assertEqual(run_cmd(sc_net_err, sc_net_err.sc_me, {'token': 'tok'})['status'], 'error')
         self.assertEqual(run_cmd(sc_net_err, sc_net_err.sc_liked_tracks, {'token': 'tok'})['status'], 'error')
+
+    def test_soundcloud_short_link_classifies_native_entity_in_one_resolve(self):
+        short_url = 'https://on.soundcloud.com/fixture'
+        for kind, attrs, entity_kind, url in (
+            ('user', {}, 'artist', 'https://soundcloud.com/fixture'),
+            ('playlist', {'is_album': True}, 'album', 'https://soundcloud.com/fixture/sets/album'),
+            ('playlist', {'set_type': 'album'}, 'album', 'https://soundcloud.com/fixture/sets/album-2'),
+            ('playlist', {}, 'playlist', 'https://soundcloud.com/fixture/sets/playlist'),
+        ):
+            with self.subTest(kind=kind, url=url):
+                get = MagicMock(return_value={'kind': kind, 'permalink_url': url, **attrs})
+                sc = soundcloud.SoundCloudCommands(get, lambda _tok=None: {}, lambda: 'cid')
+                results = []
+                ctx = CommandContext('sc-short-link', results.append, lambda: None, lambda: None, lambda: False)
+                sc.resolve_sc_track({'url': short_url, 'includeEntity': True}, ctx)
+                get.assert_called_once_with('/resolve', {'url': short_url})
+                self.assertEqual(results[-1]['resolvedSoundcloudKind'], entity_kind)
+                self.assertEqual(results[-1]['resolvedSoundcloudUrl'], url)
+                sc.resolve_sc_track({'url': short_url}, ctx)
+                self.assertEqual(results[-1]['status'], 'error')
+
+    def test_soundcloud_playlist_hydrates_stubs_without_reordering(self):
+        def track(id, **fields):
+            return {
+                'id': id, 'title': f'Track {id}',
+                'permalink_url': f'https://soundcloud.com/artist/track-{id}',
+                'user': {'username': 'Track author'}, **fields,
+            }
+
+        def get(path, params, **_kwargs):
+            if path == '/resolve':
+                return {'id': 42, 'user': {'username': 'Playlist owner'}, 'track_count': 7}
+            if path == '/playlists/42':
+                return {
+                    'title': 'Fixture',
+                    'tracks': [track(1), {'id': 2}, track(3), {'id': 4}, track(5), track(6), track(7)],
+                }
+            if path == '/tracks' and params.get('ids') == '2,4':
+                return [track(4), track(2)]
+            self.fail(f'Unexpected metadata request: {path}')
+
+        sc = soundcloud.SoundCloudCommands(get, lambda _tok=None: {}, lambda: 'cid')
+        results = []
+        ctx = CommandContext('sc-playlist', results.append, lambda: None, lambda: None, lambda: False)
+        sc.get_soundcloud_playlist({'url': 'https://soundcloud.com/owner/sets/fixture', 'includeUnavailable': True}, ctx)
+        page = results[-1]
+        self.assertEqual(page['status'], 'ok')
+        self.assertEqual([row['scId'] for row in page['tracks']], list('1234567'))
+        self.assertEqual(page['artist'], 'Playlist owner')
+        self.assertEqual(page['trackCount'], 7)
+        self.assertEqual(page['unavailableCount'], 0)
+
+    def test_soundcloud_playlist_keeps_unavailable_positions_and_legacy_rows_playable(self):
+        get = MagicMock(side_effect=[
+            {'id': 42},
+            {'title': 'Fixture', 'track_count': 5, 'tracks': [
+                {'id': 10, 'title': 'First', 'permalink_url': 'https://soundcloud.com/artist/first'},
+                {'urn': 'soundcloud:tracks:11'},
+                {'id': 12, 'title': 'Blocked', 'permalink_url': 'https://soundcloud.com/artist/blocked', 'access': 'blocked'},
+                None,
+            ]},
+            {'collection': []},
+        ] * 2)
+        sc = soundcloud.SoundCloudCommands(get, lambda _tok=None: {}, lambda: 'cid')
+        results = []
+        ctx = CommandContext('sc-playlist-partial', results.append, lambda: None, lambda: None, lambda: False)
+        url = 'https://soundcloud.com/owner/sets/fixture'
+        sc.get_soundcloud_playlist({'url': url, 'includeUnavailable': True}, ctx)
+        page = results[-1]
+        self.assertEqual(page['status'], 'ok')
+        self.assertEqual(page['trackCount'], 5)
+        self.assertEqual(page['unavailableCount'], 4)
+        self.assertEqual([row['scId'] for row in page['tracks']], ['10', '11', '12', ''])
+        self.assertEqual([row['isAvailable'] for row in page['tracks']], [True, False, False, False])
+        self.assertEqual(get.call_args_list[2].args, ('/tracks', {'ids': '11'}))
+
+        sc.get_soundcloud_playlist({'url': url}, ctx)
+        self.assertEqual([row['scId'] for row in results[-1]['tracks']], ['10'])
+        self.assertEqual(results[-1]['unavailableCount'], 4)
+
+    def test_sc_login_cookies_allow_only_soundcloud_domains(self):
+        real = MagicMock(domain='.soundcloud.com', value='mock-token')
+        real.name = 'oauth_token'
+        refresh = MagicMock(domain='soundcloud.com', value='mock-refresh')
+        refresh.name = 'oauth_refresh_token'
+        for domain in ('soundcloud.com.example.invalid', 'notsoundcloud.com', '.example.invalid'):
+            with self.subTest(domain=domain):
+                other = MagicMock(domain=domain, value='unrelated-cookie')
+                other.name = 'oauth_token'
+                self.assertEqual(api._sc_login_cookies([other]), (None, None))
+                self.assertEqual(api._sc_login_cookies([other, real, refresh]), ('mock-token', 'mock-refresh'))
+
+    def test_sc_authenticated_api_does_not_follow_redirects(self):
+        response = MagicMock(status_code=302, ok=True)
+        with patch.object(api, 'get_sc_client_id', return_value='mock-client'), \
+                patch.object(api.requests, 'get', return_value=response) as get:
+            self.assertIsNone(api._sc_api_get('/me', {}, oauth_token='mock-token'))
+        get.assert_called_once()
+        self.assertIs(get.call_args.kwargs['allow_redirects'], False)
+        response.json.assert_not_called()
+
+    def test_sc_likes_does_not_send_credentials_to_untrusted_pagination(self):
+        sc = soundcloud.SoundCloudCommands(lambda *_a, **_kw: {'id': 42}, lambda _tok=None: {}, lambda: 'cid')
+        for command in (sc.sc_liked_tracks, sc.sc_liked_ids):
+            for target in (
+                'https://api-v2.soundcloud.com.example.invalid/next',
+                'https://api-v2.soundcloud.com@example.invalid/next',
+                'https://api-v2.soundcloud.com:443/next',
+                'http://api-v2.soundcloud.com/next',
+            ):
+                with self.subTest(command=command.__name__, target=target):
+                    emitted = []
+                    ctx = CommandContext('sc-likes', emitted.append, lambda: None, lambda: None, lambda: False)
+                    first = MagicMock(status_code=200, ok=True)
+                    first.json.return_value = {'collection': [], 'next_href': target}
+                    with patch.object(soundcloud.requests, 'get', return_value=first) as get:
+                        command({'token': 'mock'}, ctx)
+                    get.assert_called_once()
+                    self.assertIs(get.call_args.kwargs['allow_redirects'], False)
+                    self.assertEqual(emitted[-1]['status'], 'error')
+
+    def test_sc_likes_refuses_redirects_on_valid_api_origin(self):
+        sc = soundcloud.SoundCloudCommands(lambda *_a, **_kw: {'id': 42}, lambda _tok=None: {}, lambda: 'cid')
+        for command in (sc.sc_liked_tracks, sc.sc_liked_ids):
+            emitted = []
+            ctx = CommandContext('sc-likes', emitted.append, lambda: None, lambda: None, lambda: False)
+            page = MagicMock(status_code=302, ok=True)
+            with patch.object(soundcloud.requests, 'get', return_value=page) as get:
+                command({'token': 'mock'}, ctx)
+            get.assert_called_once()
+            self.assertIs(get.call_args.kwargs['allow_redirects'], False)
+            self.assertEqual(emitted[-1]['status'], 'error')
+            page.json.assert_not_called()
+
+    def test_sc_liked_tracks_reports_partial_snapshot(self):
+        sc = soundcloud.SoundCloudCommands(lambda *_a, **_kw: {'id': 42}, lambda _tok=None: {}, lambda: 'cid')
+        track = {'track': {'urn': 'soundcloud:tracks:123', 'permalink_url': 'https://soundcloud.com/artist/track'}}
+        for collection, next_href, complete in (
+            ([track], None, True),
+            ([track, None], None, False),
+            ([track], 'https://api-v2.soundcloud.com/users/42/track_likes?cursor=more', False),
+        ):
+            emitted = []
+            ctx = CommandContext('sc-likes', emitted.append, lambda: None, lambda: None, lambda: False)
+            page = MagicMock(status_code=200, ok=True)
+            page.json.return_value = {'collection': collection, 'next_href': next_href}
+            with patch.object(soundcloud.requests, 'get', return_value=page):
+                sc.sc_liked_tracks({'token': 'mock'}, ctx)
+            self.assertEqual(emitted[-1]['status'], 'ok')
+            self.assertEqual(emitted[-1]['complete'], complete)
+            self.assertEqual(emitted[-1]['results'][0]['scId'], 'soundcloud:tracks:123')
 
     def test_sc_wave_stations_supports_system_playlists_and_fallback(self):
         def run_cmd(sc, fn, req):
@@ -1451,6 +2228,19 @@ class StreamFastPathContract(unittest.TestCase):
             url2, _, _, _ = api._resolve_fast_with_details('ktT8F-Kbr3I')
         self.assertIsNone(url2)
         mock_inv2.assert_called_once_with()
+
+    def test_player_loudness_accepts_finite_json_numbers_only(self):
+        for raw, expected in ((0, 7.0), (0.0, 7.0), (-7.0, 0.0), (-9, -2.0), (0.1, 7.1)):
+            with self.subTest(raw=raw):
+                response = {'playerConfig': {'audioConfig': {'loudnessDb': raw}}}
+                loudness, _, _ = api._extract_player_meta(response)
+                self.assertEqual(loudness, expected)
+
+        for raw in (None, '0', True, False, [], {}, float('nan'), float('inf'), float('-inf'), 10**400, -(10**400)):
+            with self.subTest(raw=raw):
+                response = {'playerConfig': {'audioConfig': {'loudnessDb': raw}}}
+                loudness, _, _ = api._extract_player_meta(response)
+                self.assertIsNone(loudness)
 
     def test_get_stream_url_reuses_fast_path_meta_without_duplicate_player_request(self):
         raw_resp = {

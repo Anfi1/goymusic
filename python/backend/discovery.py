@@ -44,6 +44,16 @@ def _home_role(row):
     return 'quick-picks'
 
 
+def _home_thumbnail(thumbnails):
+    def square_edge(thumb):
+        size = (thumb.get('width'), thumb.get('height'))
+        return min(size) if all(isinstance(value, int) and value > 0 for value in size) else 0
+
+    choices = (thumb for thumb in reversed(thumbnails or ())
+               if isinstance(thumb, dict) and isinstance(thumb.get('url'), str) and thumb['url'])
+    return max(choices, default={}, key=square_edge).get('url', '')
+
+
 def _build_formatted_section(section):
     """Format a raw ytmusicapi home section into the frontend dict format. Returns None if empty."""
     items = []
@@ -57,6 +67,7 @@ def _build_formatted_section(section):
         res_type = item.get('type') or item.get('resultType')
         m_album_id = item.get('albumId')
         m_playlist_id = item.get('playlistId')
+        thumb_url = _home_thumbnail(item.get('thumbnails'))
 
         if v_id:
             detected_type = 'song'
@@ -81,21 +92,22 @@ def _build_formatted_section(section):
             d = track_to_dict(item, album_id=m_album_id)
             if d:
                 d.update({'type': nav_type, 'display_type': res_type or 'Song', 'menu_tokens': item.get('menu_tokens'), 'isPinned': item.get('isPinned'), 'description': item.get('description')})
+                if thumb_url: d['thumbUrl'] = thumb_url
                 if m_album_id: d['albumId'] = m_album_id
                 if m_playlist_id: d['playlistId'] = m_playlist_id
                 items.append(d)
         elif nav_type == 'artist':
             is_pro = bool(_extract_pro_badge(item.get('badges')))
-            items.append({'id': b_id, 'type': 'artist', 'display_type': 'Artist', 'title': item.get('title') or item.get('name'), 'thumbUrl': item['thumbnails'][-1]['url'] if item.get('thumbnails') else '', 'menu_tokens': item.get('menu_tokens'), 'isPinned': item.get('isPinned'), 'description': item.get('description'), 'artistPro': is_pro})
+            items.append({'id': b_id, 'type': 'artist', 'display_type': 'Artist', 'title': item.get('title') or item.get('name'), 'thumbUrl': thumb_url, 'menu_tokens': item.get('menu_tokens'), 'isPinned': item.get('isPinned'), 'description': item.get('description'), 'artistPro': is_pro})
         elif nav_type == 'album':
             al = item.get('artists', [])
             audio_pid = item.get('audioPlaylistId') or item.get('playlistId')
             if audio_pid and not audio_pid.startswith('OLAK'):
                 audio_pid = None
-            items.append({'id': b_id or p_id, 'type': 'album', 'display_type': res_type or 'Album', 'title': item.get('title'), 'artists': [a.get('name') for a in al], 'artistIds': [a.get('id') for a in al], 'thumbUrl': item['thumbnails'][-1]['url'] if item.get('thumbnails') else '', 'year': item.get('year'), 'audioPlaylistId': audio_pid, 'playlistId': item.get('playlistId'), 'menu_tokens': item.get('menu_tokens'), 'isPinned': item.get('isPinned'), 'description': item.get('description')})
+            items.append({'id': b_id or p_id, 'type': 'album', 'display_type': res_type or 'Album', 'title': item.get('title'), 'artists': [a.get('name') for a in al], 'artistIds': [a.get('id') for a in al], 'thumbUrl': thumb_url, 'year': item.get('year'), 'audioPlaylistId': audio_pid, 'playlistId': item.get('playlistId'), 'menu_tokens': item.get('menu_tokens'), 'isPinned': item.get('isPinned'), 'description': item.get('description')})
         elif nav_type == 'playlist':
             al = item.get('artists', [])
-            items.append({'id': p_id or b_id, 'type': 'playlist', 'display_type': 'Playlist', 'title': item.get('title'), 'artists': [a.get('name') for a in al], 'artistIds': [a.get('id') or a.get('browseId') for a in al], 'thumbUrl': item['thumbnails'][-1]['url'] if item.get('thumbnails') else '', 'description': item.get('description'), 'menu_tokens': item.get('menu_tokens'), 'isPinned': item.get('isPinned'), 'playlistId': p_id or b_id})
+            items.append({'id': p_id or b_id, 'type': 'playlist', 'display_type': 'Playlist', 'title': item.get('title'), 'artists': [a.get('name') for a in al], 'artistIds': [a.get('id') or a.get('browseId') for a in al], 'thumbUrl': thumb_url, 'description': item.get('description'), 'menu_tokens': item.get('menu_tokens'), 'isPinned': item.get('isPinned'), 'playlistId': p_id or b_id})
 
     if not items:
         return None
@@ -120,37 +132,110 @@ def get_home(request, ctx):
     ctx.emit({'status': 'ok', 'data': formatted})
 
 
+def _home_sections_payload(api, continuation):
+    if continuation:
+        params = f"&ctoken={continuation}&continuation={continuation}"
+        response = api._send_request('browse', {'browseId': 'FEmusic_home'}, params)
+        section_list = response.get('continuationContents', {}).get('sectionListContinuation', {})
+    else:
+        response = api._send_request('browse', {'browseId': 'FEmusic_home'})
+        section_list = nav(response, SINGLE_COLUMN_TAB + ['sectionListRenderer'])
+
+    # Parse each row with its own metadata: parse_mixed_content skips
+    # unrecognized renderers, so zipping two lists would shift the roles.
+    sections_raw = section_list.get('contents', [])
+    conts = section_list.get('continuations', [])
+    next_continuation = None
+    if conts:
+        next_continuation = (conts[0].get('nextContinuationData', {}).get('continuation')
+                             or conts[0].get('reloadContinuationData', {}).get('continuation'))
+
+    formatted = []
+    for row in sections_raw:
+        for section in parse_mixed_content([row]):
+            if card := _build_formatted_section(section):
+                if role := _home_role(row):
+                    card['homeRole'] = role
+                formatted.append(card)
+    return {'status': 'ok', 'sections': formatted, 'continuation': next_continuation}
+
+
 def get_home_sections(request, ctx):
     api = ctx.get_api()
     try:
-        continuation = request.get('continuation')
-        if continuation:
-            params = f"&ctoken={continuation}&continuation={continuation}"
-            response = api._send_request('browse', {'browseId': 'FEmusic_home'}, params)
-            section_list = response.get('continuationContents', {}).get('sectionListContinuation', {})
-        else:
-            response = api._send_request('browse', {'browseId': 'FEmusic_home'})
-            section_list = nav(response, SINGLE_COLUMN_TAB + ['sectionListRenderer'])
-
-        # Parse each row with its own metadata: parse_mixed_content skips
-        # unrecognized renderers, so zipping two lists would shift the roles.
-        sections_raw = section_list.get('contents', [])
-        conts = section_list.get('continuations', [])
-        next_continuation = None
-        if conts:
-            next_continuation = (conts[0].get('nextContinuationData', {}).get('continuation')
-                                 or conts[0].get('reloadContinuationData', {}).get('continuation'))
-
-        formatted = []
-        for row in sections_raw:
-            for section in parse_mixed_content([row]):
-                if card := _build_formatted_section(section):
-                    if role := _home_role(row):
-                        card['homeRole'] = role
-                    formatted.append(card)
-        ctx.emit({'status': 'ok', 'sections': formatted, 'continuation': next_continuation})
+        # Сырой ответ освобождается до выделения буфера JSONL.
+        ctx.emit(_home_sections_payload(api, request.get('continuation')))
     except Exception as e:
         ctx.emit({'status': 'error', 'message': str(e)})
+
+
+def _format_explore_release(data):
+    title_runs = (nav(data, ['title', 'runs'], True)
+                  or nav(data, ['flexColumns', 0, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs'], True)
+                  or [])
+    if not title_runs or not title_runs[0].get('text'):
+        return None
+    title = title_runs[0]['text']
+    subtitle_runs = (nav(data, ['subtitle', 'runs'], True)
+                     or nav(data, ['flexColumns', 1, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs'], True)
+                     or [])
+    navigation = data.get('navigationEndpoint') or {}
+    title_navigation = title_runs[0].get('navigationEndpoint') or {}
+    browse = navigation.get('browseEndpoint') or title_navigation.get('browseEndpoint') or {}
+    watch = navigation.get('watchEndpoint') or title_navigation.get('watchEndpoint') or {}
+    browse_id = browse.get('browseId')
+    video_id = watch.get('videoId') or nav(data, ['playlistItemData', 'videoId'], True)
+    playlist_id = (watch.get('playlistId')
+                   or nav(navigation, ['watchPlaylistEndpoint', 'playlistId'], True)
+                   or nav(title_navigation, ['watchPlaylistEndpoint', 'playlistId'], True))
+    if video_id:
+        kind, identifier = 'song', video_id
+    elif browse_id and browse_id.startswith('MPRE'):
+        kind, identifier = 'album', browse_id
+    elif browse_id and browse_id.startswith(('UC', 'Fv')):
+        kind, identifier = 'artist', browse_id
+    elif playlist_id or browse_id:
+        kind, identifier = 'playlist', playlist_id or browse_id
+    else:
+        return None
+
+    artist_names = []
+    artist_ids = []
+    for run in subtitle_runs:
+        artist_id = nav(run, NAVIGATION_BROWSE_ID, True)
+        if artist_id and artist_id.startswith(('UC', 'Fv')):
+            artist_names.append(run.get('text', ''))
+            artist_ids.append(artist_id)
+
+    default_type = {'song': 'Song', 'album': 'Album', 'artist': 'Artist', 'playlist': 'Playlist'}[kind]
+    display_type = default_type
+    if subtitle_runs and not subtitle_runs[0].get('navigationEndpoint'):
+        display_type = subtitle_runs[0].get('text') or default_type
+
+    thumb_url = ''
+    for path in (['thumbnailRenderer', 'musicThumbnailRenderer', 'thumbnail', 'thumbnails'],
+                 ['thumbnail', 'musicThumbnailRenderer', 'thumbnail', 'thumbnails'],
+                 ['thumbnail', 'thumbnails']):
+        thumbs = nav(data, path, True) or []
+        thumb_url = next((thumb['url'] for thumb in reversed(thumbs)
+                          if isinstance(thumb, dict) and isinstance(thumb.get('url'), str) and thumb['url']), '')
+        if thumb_url:
+            break
+
+    return {
+        'id': identifier,
+        'type': kind,
+        'display_type': display_type,
+        'title': title,
+        'artists': artist_names,
+        'artistIds': artist_ids,
+        'thumbUrl': thumb_url,
+        'videoId': video_id,
+        'playlistId': playlist_id or (browse_id if kind in ('album', 'playlist') else None),
+        'browseId': browse_id,
+        'albumId': browse_id if browse_id and browse_id.startswith('MPRE') else None,
+        'description': ''.join(run.get('text', '') for run in subtitle_runs) if not artist_names else None,
+    }
 
 
 def get_explore_releases(request, ctx):
@@ -172,62 +257,8 @@ def get_explore_releases(request, ctx):
 
             for item in items:
                 data = item.get('musicTwoRowItemRenderer') or item.get('musicResponsiveListItemRenderer')
-                if not data: continue
-
-                b_id = nav(data, ['navigationEndpoint', 'browseEndpoint', 'browseId'], True)
-                v_id = nav(data, ['navigationEndpoint', 'watchEndpoint', 'videoId'], True)
-                p_id = nav(data, ['navigationEndpoint', 'watchEndpoint', 'playlistId'], True)
-
-                # Structured artists from subtitle
-                subtitle_runs = data.get('subtitle', {}).get('runs', [])
-                artist_names = []
-                artist_ids = []
-
-                for run in subtitle_runs:
-                    rid = nav(run, ['navigationEndpoint', 'browseEndpoint', 'browseId'], True)
-                    text = run.get('text', '')
-                    if rid and (rid.startswith('UC') or rid.startswith('Fv')):
-                        artist_names.append(text)
-                        artist_ids.append(rid)
-
-                # Better Type Detection
-                res_type = 'unknown'
-                display_type = 'Album'
-
-                # Try to get type from first subtitle run if it's not an artist
-                if subtitle_runs and not nav(subtitle_runs[0], ['navigationEndpoint'], True):
-                    display_type = subtitle_runs[0].get('text', 'Album')
-
-                if v_id:
-                    res_type = 'song'
-                    display_type = subtitle_runs[0].get('text', 'Video') if subtitle_runs and not nav(subtitle_runs[0], ['navigationEndpoint'], True) else 'Song'
-                elif b_id:
-                    if b_id.startswith('MPRE'): res_type = 'album'
-                    elif b_id.startswith(('UC', 'Fv')): res_type = 'artist'
-                    else: res_type = 'playlist'
-                elif p_id:
-                    res_type = 'playlist'
-
-                ititle = nav(data, TITLE_TEXT) or nav(data, ['title', 'runs', 0, 'text'], True)
-
-                res_thumb = ''
-                thumbs = nav(data, ['thumbnailRenderer', 'musicThumbnailRenderer', 'thumbnail', 'thumbnails'], True) or \
-                         nav(data, ['thumbnail', 'thumbnails'], True)
-                if thumbs: res_thumb = thumbs[-1]['url']
-
-                formatted_items.append({
-                    'id': b_id or v_id or p_id,
-                    'type': res_type,
-                    'display_type': display_type,
-                    'title': ititle,
-                    'artists': artist_names,
-                    'artistIds': artist_ids,
-                    'thumbUrl': res_thumb,
-                    'videoId': v_id,
-                    'playlistId': p_id or (b_id if res_type == 'playlist' or res_type == 'album' else None),
-                    'browseId': b_id,
-                    'description': "".join([r['text'] for r in subtitle_runs]) if not artist_names else None
-                })
+                if data and (card := _format_explore_release(data)):
+                    formatted_items.append(card)
 
             if formatted_items:
                 formatted_sections.append({
@@ -290,6 +321,8 @@ def resolve_recommendation_playlist_id(video_id, playlist_id):
 
 
 def get_queue_recommendations(request, ctx):
+    if ctx.is_cancelled():
+        return
     api = ctx.get_api()
     video_id = request.get('videoId')
     playlist_id = request.get('recommendationPlaylistId')
@@ -317,6 +350,8 @@ def get_queue_recommendations(request, ctx):
         except Exception as primary_err:
             # Если специфичный playlistId не принят YouTube (YTMusicServerError),
             # пробуем обычное радио по videoId вместо немедленного падения.
+            if ctx.is_cancelled():
+                return
             if not video_id or target_playlist_id == fallback_playlist_id:
                 raise
             print(
@@ -324,12 +359,16 @@ def get_queue_recommendations(request, ctx):
                 file=sys.stderr,
             )
 
+        if ctx.is_cancelled():
+            return
         if not raw_tracks and video_id and target_playlist_id != fallback_playlist_id:
             # Фолбек, если специфичный ID не сработал или вернул пустой список
             watch_data = api.get_watch_playlist(videoId=video_id, limit=50, radio=True)
             raw_tracks = watch_data.get('tracks', [])
 
-        all_tracks = [track_to_dict(t) for t in raw_tracks if track_to_dict(t)]
+        if ctx.is_cancelled():
+            return
+        all_tracks = [row for t in raw_tracks if (row := track_to_dict(t))]
 
         # Перемешиваем ВЕСЬ список.
         # Фронтенд сам отфильтрует треки, которые уже есть в очереди,

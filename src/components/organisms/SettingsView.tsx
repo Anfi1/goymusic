@@ -10,7 +10,7 @@ import { clearAllOverrides, restoreOverridesFromFolder } from '../../api/localOv
 import { tracksStore } from '../../api/tracks';
 import { streamCache } from '../../api/cache';
 import { updateStore, useUpdateState } from '../../api/updateStore';
-import { isSoundCloudEnabled, setSoundCloudEnabled, scConnect, scDisconnect, getScAccount, getScToken, scEnsureProfile, scLoginViaWebviewDetailed, ScAccount, getScLocalOnlyCount, loadScLikedIds, loadScLocalOnlyIds, scSetLiked, getScBrowserPath, setScBrowserPath, getScLikeMode, setScLikeMode, ScLikeMode } from '../../api/soundcloud';
+import { isSoundCloudEnabled, setSoundCloudEnabled, scConnect, scDisconnect, getScAccount, getScUid, getScToken, scEnsureProfile, scLoginViaWebviewDetailed, ScAccount, getScLocalOnlyCount, loadScLikedIds, loadScLocalOnlyIds, scSetLiked, getScBrowserPath, setScBrowserPath, getScLikeMode, setScLikeMode, ScLikeMode } from '../../api/soundcloud';
 import { isYandexEnabled, setYandexEnabled, yandexAuthStart, yandexAuthPoll, yandexAuthStatus, yandexLogout, YandexDeviceCode } from '../../api/yandex';
 import { YandexMusicIcon } from '../atoms/YandexMusicIcon';
 import { YandexImportModal } from './YandexImportModal';
@@ -21,14 +21,25 @@ import { deckDim, deckDimming, deckSpeed, deckSpeeds, deckTime, deckTimes, isDec
 import { interfaceScales, isInterfaceScale, readInterfaceScale, setInterfaceScale } from '../../utils/interfaceScale';
 import { Lang, useI18n } from '../../i18n';
 import { Trash2, ShieldCheck, FolderOpen } from 'lucide-react';
+import type { NativeHandoffResult } from '../../../electron/nativeHandoff';
 
 interface SettingsViewProps {
     onLogout: () => void;
 }
 
+const nativeLaunchErrors: Record<Exclude<NativeHandoffResult, 'ready'>, string> = {
+    unavailable: 'The Rust player is unavailable in this build.',
+    busy: 'A launch or update is already in progress.',
+    failed: 'The Rust player could not start. Electron is still open.',
+    timeout: 'The Rust player took too long to open. Electron is still open.',
+    'queue-too-large': 'The queue is too large to transfer. Electron is still open.',
+};
+
 export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
     const { lang, setLang, t } = useI18n();
     const [closeImmediately, setCloseImmediately] = useState(false);
+    const [nativeAvailable, setNativeAvailable] = useState(false);
+    const [nativeLaunch, setNativeLaunch] = useState<NativeHandoffResult | 'starting' | null>(null);
     const deckEnabled = useSyncExternalStore(subscribeDesktopLayout, isDeckLayout);
     const nyanEnabled = useSyncExternalStore(subscribeDesktopLayout, isDeckNyanEnabled);
     const speed = useSyncExternalStore(subscribeDesktopLayout, deckSpeed.read);
@@ -89,6 +100,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
         })?.catch(() => { /* ignore */ });
         return () => { alive = false; };
     }, []);
+
+    useEffect(() => {
+        let alive = true;
+        void window.bridge?.hasNativePreview?.().then(available => {
+            if (alive) setNativeAvailable(available);
+        }).catch(() => {});
+        return () => { alive = false; };
+    }, []);
+
+    const nativeStarting = nativeLaunch === 'starting' || nativeLaunch === 'ready';
+    const launchNative = async () => {
+        if (nativeStarting) return;
+        setNativeLaunch('starting');
+        try {
+            setNativeLaunch(await window.bridge.launchNativePreview(player.snapshotForNativeHandoff(), {
+                soundcloud: isSoundCloudEnabled(),
+                scAccount: getScToken() ? getScUid() : undefined,
+                yandex: isYandexEnabled(),
+                volume: Math.max(0, Math.min(1, player.volume / 100)),
+            }));
+        } catch {
+            setNativeLaunch('failed');
+        }
+    };
 
     const handleToggleCloseBehavior = (checked: boolean) => {
         setCloseImmediately(checked);
@@ -441,6 +476,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onLogout }) => {
                 <p id="layout-description" className={styles.subtitle}>
                     {t('Use the Deck player layout. Switch off to return to the classic player.')}
                 </p>
+                {nativeAvailable && (
+                    <div className={styles.row}>
+                        <div className={styles.col}>
+                            <span>{t('Experimental Rust player')}</span>
+                            <span id="native-preview-description" className={styles.subtitle}>
+                                {t('Rust uses your connected accounts and imports your library. Your queue is copied on first launch. You can return to Electron in Settings.')}
+                            </span>
+                            {nativeLaunch && nativeLaunch !== 'starting' && nativeLaunch !== 'ready' && (
+                                <span role="alert" className={`${styles.subtitle} ${styles.updateStatusError}`}>
+                                    {t(nativeLaunchErrors[nativeLaunch])}
+                                </span>
+                            )}
+                        </div>
+                        <button type="button" className={styles.btnSecondary} disabled={nativeStarting}
+                            aria-describedby="native-preview-description" onClick={() => { void launchNative(); }}>
+                            {nativeStarting ? t('Opening Rust player...') : t('Try Rust player')}
+                        </button>
+                    </div>
+                )}
                 <div className={styles.row}>
                     <label htmlFor="sidebar-buttons">{t('Sidebar buttons')}</label>
                     <select className={styles.select} id="sidebar-buttons" value={buttons} onChange={e => sidebarButtons.set(e.target.value)}>

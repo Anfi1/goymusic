@@ -1,13 +1,37 @@
 """Home roles come from shelf actions, not display strings or the order of renderers."""
 import sys
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'fork'))
 
-from backend.discovery import get_home_sections
+from backend.discovery import _build_formatted_section, get_home_sections
+from backend.library import send_feedback
+
+
+class HomeFeedbackTest(unittest.TestCase):
+    def test_feedback_requires_provider_acknowledgement(self):
+        for result, success in [
+            ({'feedbackResponses': [{'isProcessed': True}]}, True),
+            ({'feedbackResponses': [{'isProcessed': False}]}, False),
+            ({'feedbackResponses': [{'isProcessed': 'false'}]}, False),
+            ({'feedbackResponses': []}, False),
+            (None, False),
+            (ValueError('fixture-secret'), False),
+        ]:
+            with self.subTest(result=type(result)):
+                client = Mock()
+                client._send_request.side_effect = [result]
+                emit = Mock()
+                send_feedback({'token': 'fixture-secret'}, SimpleNamespace(get_api=lambda: client, emit=emit))
+                emit.assert_called_once()
+                reply = emit.call_args.args[0]
+                self.assertEqual(reply['success'], success)
+                self.assertEqual(reply['status'], 'ok' if success else 'error')
+                self.assertNotIn('fixture-secret', repr(reply))
 
 
 # Reduced anonymous WEB_REMIX Quick picks response: the original first two
@@ -42,6 +66,43 @@ def shelf(title, *, more=None, link=None, songs=None):
 
 
 class HomeSections(unittest.TestCase):
+    def test_raw_home_graph_is_released_before_emitting_the_same_projection(self):
+        class SectionList(dict):
+            pass
+
+        raw = None
+
+        def send(*args):
+            nonlocal raw
+            section_list = SectionList(contents=[shelf('First'), shelf('Second')])
+            raw = weakref.ref(section_list)
+            return {'continuationContents': {'sectionListContinuation': section_list}}
+
+        replies = []
+
+        def emit(result):
+            self.assertIsNotNone(raw)
+            self.assertIsNone(raw())
+            replies.append(result)
+
+        api = SimpleNamespace(_send_request=send)
+        ctx = SimpleNamespace(get_api=lambda: api, emit=emit)
+        get_home_sections({'continuation': 'fixture'}, ctx)
+        self.assertEqual([section['title'] for section in replies[0]['sections']], ['First', 'Second'])
+
+    def test_home_cover_uses_largest_usable_square_from_unsorted_thumbnails(self):
+        thumbnails = [
+            {'url': 'https://example.test/cover-wide', 'width': 640, 'height': 120},
+            {'url': 'https://example.test/cover-large', 'width': 360, 'height': 360},
+            {'url': 'https://example.test/cover-small', 'width': 80, 'height': 80},
+        ]
+        result = _build_formatted_section({'contents': [
+            {'browseId': 'MPREb_fixture', 'title': 'Album', 'thumbnails': thumbnails},
+            {'browseId': 'UC_fixture', 'title': 'Artist', 'thumbnails': [None, {'url': 'https://example.test/artist'}]},
+        ]})
+        self.assertEqual([item['thumbUrl'] for item in result['contents']],
+                         ['https://example.test/cover-large', 'https://example.test/artist'])
+
     def test_raw_actions_survive_initial_and_continuation_formatting(self):
         first = {'contents': [shelf('未知', more=PLAY_ALL), {'musicTastebuilderShelfRenderer': {}},
                               shelf('特集')],

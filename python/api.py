@@ -7,16 +7,23 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE_DIR, 'python'))
 sys.path.insert(0, os.path.join(BASE_DIR, 'python', 'fork'))
 
+if os.environ.get("GOYMUSIC_DIRECT_IFINDEX"):
+    from backend.direct_network import enable_direct_network
+    enable_direct_network(os.environ["GOYMUSIC_DIRECT_IFINDEX"])
+
 import copy
+import gc
 import json
 import logging
 import math
 import threading
 import concurrent.futures
+from contextlib import contextmanager, nullcontext
 import time
 import random
 import traceback
-import yt_dlp
+import importlib
+import importlib.util
 import requests
 import re
 from functools import partial
@@ -25,16 +32,12 @@ from urllib.parse import parse_qsl, urlparse, urlunparse
 from ytmusicapi import YTMusic, OAuthCredentials
 from ytmusicapi.navigation import nav
 from ytmusicapi.mixins._utils import get_datestamp
-from pytubefix import YouTube, extract as ptf_extract
-from pytubefix.botGuard import bot_guard as _ptf_bot_guard
-from pytubefix.cipher import Cipher as _PtfCipher
-from pytubefix.innertube import InnerTube as _PtfInnerTube
-from pytubefix.sig_nsig.node_runner import NodeRunner as _PtfNodeRunner
-
 from backend import catalog, discovery, history, imports, library, local_media, lyrics, yandex
 from backend.context import CommandContext
 from backend.local_media import _ffmpeg_loudness_i, get_ffmpeg_exe, measure_local_gain_db, measure_loudness_full
-from backend.soundcloud import ScUnauthorizedError, SoundCloudCommands, _sc_extract_track_id
+from backend.soundcloud import (
+    ScAccessError, ScUnauthorizedError, ScStreamUnavailableError, SoundCloudCommands, _sc_api_url_is_trusted, _sc_extract_track_id,
+)
 
 # Force UTF-8 for communication to handle Russian text on Windows
 sys.stdin = io.TextIOWrapper(sys.stdin.buffer, encoding='utf-8')
@@ -56,6 +59,7 @@ _ensure_node_header_limit()
 # Paths
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 USER_DATA_DIR = os.environ.get('GOYMUSIC_USER_DATA', BASE_DIR)
+NATIVE_CLIENT = os.environ.get('GOYMUSIC_NATIVE_CLIENT')
 OAUTH_FILE = os.path.join(USER_DATA_DIR, 'oauth.json')
 BROWSER_FILE = os.path.join(USER_DATA_DIR, 'browser.json')
 YANDEX_FILE = os.path.join(USER_DATA_DIR, 'yandex.json')
@@ -71,8 +75,11 @@ GL = 'BY'
 # Global state
 _auth_data = None
 _auth_type = None # 'browser' or 'oauth'
+_auth_profile = None
+_native_signed_out = False
 ytm_lock = threading.Lock()
 stdout_lock = threading.Lock()
+_catalog_reply_lock = threading.Lock()
 
 # Яндекс.Музыка: клиент кэшируется как get_api() для YTMusic -- токен читается
 # один раз из yandex.json, пересоздаётся только на login/logout.
@@ -93,33 +100,47 @@ active_tasks = {} # callId -> threading.Event
 tasks_lock = threading.Lock()
 thread_local = threading.local()
 
+def _google_auth_profiles():
+    yield BROWSER_FILE, OAUTH_FILE
+    if not NATIVE_CLIENT:
+        return
+    if NATIVE_CLIENT == 'override' and not os.environ.get('GOYMUSIC_ELECTRON_PROFILE'):
+        return
+    from electron_sync import get_electron_data_dir
+    source = get_electron_data_dir()
+    if source and os.path.normcase(os.path.abspath(source)) != os.path.normcase(os.path.abspath(USER_DATA_DIR)):
+        yield os.path.join(source, 'browser.json'), os.path.join(source, 'oauth.json')
+
+
 def try_load_auth(force=False):
-    global _auth_data, _auth_type
+    global _auth_data, _auth_type, _auth_profile, _native_signed_out
     with ytm_lock:
+        if _native_signed_out:
+            if not force:
+                return False
+            _native_signed_out = False
         if _auth_data and not force: return True
         
-        if os.path.exists(BROWSER_FILE):
-            try:
-                with open(BROWSER_FILE, 'r') as f:
-                    _auth_data = json.load(f)
-                _auth_type = 'browser'
-                print("Auth loaded: browser.json", file=sys.stderr)
-                return True
-            except Exception as e:
-                print(f"Failed to load browser.json: {e}", file=sys.stderr)
-
-        if os.path.exists(OAUTH_FILE):
-            try:
-                with open(OAUTH_FILE, 'r') as f:
-                    _auth_data = json.load(f)
-                _auth_type = 'oauth'
-                print("Auth loaded: oauth.json", file=sys.stderr)
-                return True
-            except Exception as e:
-                print(f"Failed to load oauth.json: {e}", file=sys.stderr)
+        for browser_file, oauth_file in _google_auth_profiles():
+            for kind, path in (('browser', browser_file), ('oauth', oauth_file)):
+                try:
+                    with open(path, encoding='utf-8') as file:
+                        data = json.load(file)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as error:
+                    print(f"Failed to load {kind}.json: {type(error).__name__}", file=sys.stderr)
+                    continue
+                if isinstance(data, dict) and data:
+                    _auth_data = data
+                    _auth_type = kind
+                    _auth_profile = (browser_file, oauth_file)
+                    print(f"Auth loaded: {kind}.json", file=sys.stderr)
+                    return True
         
         _auth_data = None
         _auth_type = None
+        _auth_profile = None
         return False
 
 _api_cache = None  # (auth_data, auth_type, YTMusic)
@@ -154,18 +175,55 @@ def get_api():
     _api_cache = (_auth_data, _auth_type, api)
     return api
 
+_JSONL_SPECIAL = re.compile(r"[\u0085\u2028\u2029\ud800-\udfff]")
+_JSONL_SEPARATORS = (',', ':')
+
+
+def _jsonl_payload(data, ascii_only):
+    line = json.dumps(data, ensure_ascii=ascii_only, separators=_JSONL_SEPARATORS)
+    if not ascii_only:
+        # Держим непарные суррогаты и дополнительные разделители строк в экранированном виде.
+        line = _JSONL_SPECIAL.sub(lambda match: f"\\u{ord(match[0]):04x}", line)
+    return line
+
+
+def _reply_cancelled(call_id):
+    if not call_id:
+        return False
+    with tasks_lock:
+        cancelled = active_tasks.get(call_id)
+        return cancelled is not None and cancelled.is_set()
+
+
 def safe_print(data):
     call_id = data.get('callId')
-    if call_id:
-        with tasks_lock:
-            # Check if this task was cancelled
-            if call_id in active_tasks and active_tasks[call_id].is_set():
-                print(f"Discarding result for cancelled task {call_id}", file=sys.stderr)
-                return
+    if _reply_cancelled(call_id):
+        print(f"Discarding result for cancelled task {call_id}", file=sys.stderr)
+        return
 
-    with stdout_lock:
-        print(json.dumps(data))
-        sys.stdout.flush()
+    stdout = sys.stdout
+    encoding = getattr(stdout, 'encoding', None)
+    ascii_only = bool(encoding) and encoding.lower().replace('_', '-') not in ('utf-8', 'utf8', 'cp65001')
+    # Сериализуем большие ответы по одному, но оставляем канал свободным для адреса потока.
+    playback = call_id is not None and call_id == getattr(thread_local, 'playback_id', None)
+    with nullcontext() if playback else _catalog_reply_lock:
+        if _reply_cancelled(call_id):
+            return
+        line = _jsonl_payload(data, ascii_only)
+        with stdout_lock:
+            if _reply_cancelled(call_id):
+                return
+            try:
+                stdout.write(line)
+            except UnicodeEncodeError:
+                if ascii_only:
+                    raise
+                stdout.write(_jsonl_payload(data, True))
+            stdout.write('\n')
+            stdout.flush()
+            if playback:
+                thread_local.playback_replied = True
+
 
 def is_cancelled():
     call_id = getattr(thread_local, 'call_id', None)
@@ -233,7 +291,13 @@ def _sc_api_get(path, params, oauth_token=None, retry_on_401=True):
         return None
     p = dict(params or {})
     p['client_id'] = cid
-    r = requests.get(f'https://api-v2.soundcloud.com{path}', params=p, timeout=12, headers=_sc_headers(oauth_token))
+    url = f'https://api-v2.soundcloud.com{path}'
+    if not _sc_api_url_is_trusted(url):
+        return None
+    r = requests.get(url, params=p, timeout=12, headers=_sc_headers(oauth_token),
+                     allow_redirects=not oauth_token)
+    if 300 <= r.status_code < 400:
+        return None
     if r.status_code == 401:
         # client_id протух - обновляем только для публичных запросов; для авторизованных сигнализируем 401 наверх.
         if retry_on_401 and not oauth_token:
@@ -241,6 +305,8 @@ def _sc_api_get(path, params, oauth_token=None, retry_on_401=True):
             return _sc_api_get(path, params, retry_on_401=False)
         if oauth_token:
             raise ScUnauthorizedError('HTTP 401')
+    if oauth_token and r.status_code in (403, 429):
+        raise ScAccessError(r.status_code)
     if r.ok:
         return r.json()
     return None
@@ -289,41 +355,131 @@ _YT_TARGET_OFFSET = 7.0
 
 def extract_loudness(obj):
     """Поправка громкости до -14 LUFS в шкале плеера (gain = 10^(-loudness/20))."""
-    v = _deep_find(obj, 'loudnessDb')
-    return None if v is None else v + _YT_TARGET_OFFSET
+    value = _deep_find(obj, 'loudnessDb')
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        normalized = value + _YT_TARGET_OFFSET
+    except OverflowError:
+        return None
+    return normalized if math.isfinite(normalized) else None
+
+def _new_yandex_client(token):
+    from yandex_music import Client as _YClient
+    from yandex_music.utils.request import Request as _YRequest
+    return _YClient(token, request=_YRequest(timeout=15)).init()
+
+
+def _read_yandex_token(path):
+    with open(path, encoding='utf-8') as file:
+        return file.read().strip()
+
+
+def _legacy_yandex_token(native):
+    paths = [YANDEX_FILE]
+    if native:
+        from electron_sync import get_electron_data_dir
+        source = get_electron_data_dir()
+        if source:
+            paths.append(os.path.join(source, 'yandex.json'))
+    for path in paths:
+        try:
+            with open(path, encoding='utf-8') as file:
+                token = json.load(file).get('token')
+                return token.strip() if isinstance(token, str) else ''
+        except FileNotFoundError:
+            continue
+    return ''
+
+
+def _save_native_yandex_token(path, token, *, replace):
+    import tempfile
+
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=directory, encoding='utf-8', delete=False) as file:
+            temp = file.name
+            file.write(token)
+        if replace:
+            os.replace(temp, path)
+        elif os.name == 'nt':
+            os.rename(temp, path)
+        else:
+            os.link(temp, path)
+    finally:
+        if temp is not None:
+            try:
+                os.unlink(temp)
+            except FileNotFoundError:
+                pass
+
+
+def _migrate_yandex_session(native):
+    token = _legacy_yandex_token(native)
+    if not token:
+        return None
+    client = _new_yandex_client(token)
+    if not getattr(getattr(client, 'me', None), 'account', None):
+        return None
+    try:
+        _save_native_yandex_token(native, token, replace=False)
+    except FileExistsError:
+        # Настройка или выход из другой копии Rust важнее импорта.
+        chosen = _read_yandex_token(native)
+        return _new_yandex_client(chosen) if chosen else None
+    return client
+
 
 def get_yandex_client(force=False):
-    """Клиент yandex_music.Client, поднятый из токена в yandex.json (Device Flow).
-    None, если пользователь не авторизован."""
     global _yandex_client
     with _yandex_lock:
         if _yandex_client is not None and not force:
             return _yandex_client
-        if force:
-            _yandex_client = None
-        if not os.path.exists(YANDEX_FILE):
-            return None
+        _yandex_client = None
         try:
-            from yandex_music import Client as _YClient
-            from yandex_music.utils.request import Request as _YRequest
-            with open(YANDEX_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            token = data.get('token')
-            if not token:
-                return None
-            client = _YClient(token, request=_YRequest(timeout=15)).init()
-            _yandex_client = client
-            return client
+            native = os.environ.get('GOYMUSIC_NATIVE_YANDEX_FILE')
+            if native:
+                # Пустой файл означает явный выход только из Deck.
+                try:
+                    token = _read_yandex_token(native)
+                except FileNotFoundError:
+                    _yandex_client = _migrate_yandex_session(native)
+                    return _yandex_client
+            else:
+                token = _legacy_yandex_token(None)
+            if token:
+                _yandex_client = _new_yandex_client(token)
         except Exception as e:
-            print(f"[yandex] failed to load client: {e}", file=sys.stderr)
-            return None
+            print(f"[yandex] client unavailable: {type(e).__name__}", file=sys.stderr)
+        return _yandex_client
 
 
-# ─── nodriver helpers (SoundCloud лайки) ──────────────────────────────────
-# Запускаем Chrome с кастомным профилем, сворачиваем окно (юзер не видит),
-# инжектим сохранённый oauth_token, кликаем лайк.
+def yandex_native_reload(request, ctx):
+    global _yandex_client
+    path = os.environ.get('GOYMUSIC_NATIVE_YANDEX_FILE')
+    token = request.get('token')
+    if not path or not isinstance(token, str):
+        ctx.emit({'status': 'error', 'message': 'Native profile unavailable'})
+        return
+    try:
+        with _yandex_lock:
+            token = token.strip()
+            client = _new_yandex_client(token) if token else None
+            account = getattr(getattr(client, 'me', None), 'account', None)
+            if token and not account:
+                raise ValueError('Missing account')
+            _save_native_yandex_token(path, token, replace=True)
+            _yandex_client = client
+        uid = getattr(account, 'uid', None)
+        response = {'status': 'ok', 'connected': client is not None}
+        if uid is not None:
+            response['id'] = str(uid)
+        ctx.emit(response)
+    except Exception:
+        ctx.emit({'status': 'error', 'message': 'Yandex account update failed'})
 
-_CHROMIUM_EXE_NAMES = ('chrome.exe', 'msedge.exe', 'brave.exe', 'vivaldi.exe', 'opera.exe')
 
 def _sc_default_browser_path() -> str | None:
     """Путь к браузеру по умолчанию из реестра Windows, если он Chromium-based. Не требует прав администратора (ключи в HKCU/HKCR)."""
@@ -358,8 +514,12 @@ def _common_chromium_paths() -> list[str]:
         ]
     return candidates
 
-def _resolve_sc_browser_path(override: str | None = None) -> str:
+def _resolve_sc_browser_path(override: str | None = None, *, strict_override: bool = False) -> str:
     """Определяет путь к Chromium-браузеру для nodriver: юзер-override -> дефолтный браузер системы -> Chrome (nodriver) -> Edge/Brave по типовым путям."""
+    if override and strict_override:
+        if os.path.isfile(override) and os.access(override, os.X_OK):
+            return override
+        raise RuntimeError('SoundCloud browser unavailable')
     if override and os.path.exists(override) and os.access(override, os.X_OK):
         return override
 
@@ -858,59 +1018,74 @@ def _sc_nodriver_like(profile_dir: str, url: str, oauth_token: str | None = None
     return asyncio.run(_do())
 
 
-def _sc_nodriver_login(profile_dir: str, browser_path: str | None = None) -> tuple[str | None, str | None]:
+def _sc_login_cookies(cookies):
+    found = {}
+    for cookie in cookies or ():
+        domain = (getattr(cookie, 'domain', '') or '').lower()
+        if domain.removeprefix('.') not in ('soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com'):
+            continue
+        name = getattr(cookie, 'name', '')
+        value = getattr(cookie, 'value', '')
+        if name in ('oauth_token', 'oauth_refresh_token') and value:
+            if domain == 'soundcloud.com' or name not in found:
+                found[name] = value
+    return found.get('oauth_token'), found.get('oauth_refresh_token')
+
+
+def _sc_login_args(bounds):
+    args = ['--mute-audio']
+    if (isinstance(bounds, list) and len(bounds) == 4
+            and all(type(value) is int and abs(value) <= 1_000_000 for value in bounds)
+            and 0 < bounds[2] <= 32768 and 0 < bounds[3] <= 32768):
+        x, y, width, height = bounds
+        args.extend([f'--window-position={x},{y}', f'--window-size={width},{height}'])
+    return args
+
+
+def _sc_nodriver_login(profile_dir: str, browser_path: str | None = None, window_bounds=None) -> tuple[str | None, str | None]:
     import asyncio
     import nodriver as uc
 
-    browser_executable_path = _resolve_sc_browser_path(browser_path)
+    browser_executable_path = _resolve_sc_browser_path(browser_path, strict_override=True)
 
     async def _do():
         browser = await uc.start(
             user_data_dir=profile_dir,
             headless=False,
             browser_executable_path=browser_executable_path,
-            browser_args=['--mute-audio'],
+            browser_args=_sc_login_args(window_bounds),
         )
         try:
-            tab = await browser.get('https://soundcloud.com')
-            for _ in range(10):
-                try:
-                    tok = None
-                    refresh_tok = None
-                    # Сначала пробуем CDP cookies.get_all(), чтобы захватить и HttpOnly oauth_refresh_token.
-                    try:
-                        all_cookies = await browser.cookies.get_all()
-                        for c in (all_cookies or []):
-                            dom = getattr(c, 'domain', '') or ''
-                            if 'soundcloud.com' not in dom:
-                                continue
-                            name = getattr(c, 'name', '')
-                            val = getattr(c, 'value', '')
-                            if name == 'oauth_token' and val and (not tok or dom == 'soundcloud.com'):
-                                tok = val
-                            elif name == 'oauth_refresh_token' and val and (not refresh_tok or dom == 'soundcloud.com'):
-                                refresh_tok = val
-                    except Exception:
-                        pass
-                    if not tok:
-                        cs = await tab.evaluate('document.cookie')
-                        if cs and 'oauth_token' in cs:
-                            for part in cs.split(';'):
-                                part = part.strip()
-                                if part.startswith('oauth_token='):
-                                    tok = part.split('=', 1)[1]
-                                    break
-                    if tok:
-                        print(f"[nodriver] got oauth_token (has_refresh={bool(refresh_tok)})", file=sys.stderr)
-                        return tok, refresh_tok
-                except Exception:
+            await browser.get('https://soundcloud.com/signin')
+            # Браузер может применить обновляемую сессию чуть позже первого ответа.
+            first_access_at = None
+            while True:
+                if browser.stopped:
                     break
+                try:
+                    token, refresh_token = _sc_login_cookies(await browser.cookies.get_all())
+                    if token:
+                        first_access_at = first_access_at or time.monotonic()
+                        if refresh_token or time.monotonic() - first_access_at >= 3:
+                            return token, refresh_token
+                    else:
+                        first_access_at = None
+                except Exception:
+                    if browser.stopped:
+                        break
                 await asyncio.sleep(1)
             return None, None
+        except Exception:
+            if browser.stopped:
+                return None, None
+            raise
         finally:
             try: browser.stop()
             except: pass
-    return asyncio.run(_do())
+    async def _with_deadline():
+        return await asyncio.wait_for(_do(), timeout=600)
+
+    return asyncio.run(_with_deadline())
 
 
 def _yt_dlp_js_runtime_opts() -> dict:
@@ -966,11 +1141,8 @@ _ptf_pot_cache = {}  # video_id -> (po_token, minted_at)
 _ptf_pot_lock = threading.Lock()
 _ptf_state_lock = threading.Lock()
 _ptf_cipher = None  # (js_url, Cipher) -- живой, вместе со своими node-процессами
-_ptf_node_close = _PtfNodeRunner.close
-
-# pytubefix ругается на каждый вызов, что use_po_token/po_token_verifier устарели.
-# Замены у них пока нет, а лог засоряется на каждый трек.
-logging.getLogger('pytubefix').setLevel(logging.ERROR)
+_ptf_dependencies = None
+_ptf_dependencies_lock = threading.Lock()
 
 
 class _NoopRunner:
@@ -994,7 +1166,7 @@ class _LazyCipher:
     def _fallback(self):
         with self._lock:
             if self._ptf is None:
-                self._ptf = _PtfCipher(js=self._js, js_url=self._js_url)
+                self._ptf = _pytubefix_dependencies()._PtfCipher(js=self._js, js_url=self._js_url)
             return self._ptf
 
     def _solve(self, kind, challenge):
@@ -1018,7 +1190,7 @@ class _LazyCipher:
         if self._ptf is not None:
             for runner in (self._ptf.runner_sig, self._ptf.runner_nsig):
                 try:
-                    _ptf_node_close(runner)
+                    _pytubefix_dependencies().original_close(runner)
                 except Exception:
                     pass
             self._ptf = None
@@ -1037,21 +1209,67 @@ def _cipher_for(js, js_url):
     return cipher
 
 
-ptf_extract.Cipher = lambda js, js_url: _cipher_for(js, js_url)
-_PtfNodeRunner.close = lambda self: None
+def _pytubefix_dependencies():
+    global _ptf_dependencies
+    if _ptf_dependencies is not None:
+        return _ptf_dependencies
+    with _ptf_dependencies_lock:
+        if _ptf_dependencies is not None:
+            return _ptf_dependencies
 
-# На плеере b485e332 YouTube перенес условие if(...) на новую строку (if((a+7&55)>=\na...)),
-# из-за чего pytubefix падает с SyntaxError в eval(expr) внутри _extract_xor_branch_nsig_params.
-if hasattr(_PtfCipher, '_extract_xor_branch_nsig_params'):
-    _ptf_extract_xor_branch = _PtfCipher._extract_xor_branch_nsig_params
+        from pytubefix import YouTube, extract as ptf_extract
+        from pytubefix.botGuard import bot_guard as _ptf_bot_guard
+        from pytubefix.cipher import Cipher as _PtfCipher
+        from pytubefix.innertube import InnerTube as _PtfInnerTube
+        from pytubefix.sig_nsig.node_runner import NodeRunner as _PtfNodeRunner
 
-    def _extract_xor_branch_no_newlines(js, n_func, varname, global_obj, body, xor_var, arg_var, w8_xor_b=None):
-        clean_body = body.replace('\r', ' ').replace('\n', ' ') if isinstance(body, str) else body
-        return _ptf_extract_xor_branch(
-            js, n_func, varname, global_obj, clean_body, xor_var, arg_var, w8_xor_b=w8_xor_b
+        from types import SimpleNamespace
+        original_close = _PtfNodeRunner.close
+        logging.getLogger('pytubefix').setLevel(logging.ERROR)
+        ptf_extract.Cipher = lambda js, js_url: _cipher_for(js, js_url)
+        _PtfNodeRunner.close = lambda self: None
+
+        # На плеере b485e332 YouTube перенес условие if(...) на новую строку (if((a+7&55)>=\na...)),
+        # из-за чего pytubefix падает с SyntaxError в eval(expr) внутри _extract_xor_branch_nsig_params.
+        if hasattr(_PtfCipher, '_extract_xor_branch_nsig_params'):
+            _ptf_extract_xor_branch = _PtfCipher._extract_xor_branch_nsig_params
+
+            def _extract_xor_branch_no_newlines(js, n_func, varname, global_obj, body, xor_var, arg_var, w8_xor_b=None):
+                clean_body = body.replace('\r', ' ').replace('\n', ' ') if isinstance(body, str) else body
+                return _ptf_extract_xor_branch(
+                    js, n_func, varname, global_obj, clean_body, xor_var, arg_var, w8_xor_b=w8_xor_b
+                )
+
+            _PtfCipher._extract_xor_branch_nsig_params = staticmethod(_extract_xor_branch_no_newlines)
+
+        _ptf_dependencies = SimpleNamespace(
+            YouTube=YouTube,
+            ptf_extract=ptf_extract,
+            _ptf_bot_guard=_ptf_bot_guard,
+            _PtfCipher=_PtfCipher,
+            _PtfInnerTube=_PtfInnerTube,
+            original_close=original_close,
         )
+        return _ptf_dependencies
 
-    _PtfCipher._extract_xor_branch_nsig_params = staticmethod(_extract_xor_branch_no_newlines)
+
+def _yt_dlp():
+    return importlib.import_module('yt_dlp')
+
+
+def _stream_proxy():
+    import stream_proxy
+    return stream_proxy
+
+
+def __getattr__(name):
+    if name == 'stream_proxy':
+        return _stream_proxy()
+    if name == 'yt_dlp':
+        return _yt_dlp()
+    if name in ('YouTube', 'ptf_extract', '_PtfInnerTube'):
+        return getattr(_pytubefix_dependencies(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _pytubefix_state(video_id):
@@ -1062,7 +1280,7 @@ def _pytubefix_state(video_id):
     with _ptf_state_lock:
         if _ptf_state and time.time() - _ptf_state[4] < 3 * 3600:
             return _ptf_state[:4]
-        yt = YouTube(f'https://www.youtube.com/watch?v={video_id}', client='WEB_MUSIC')
+        yt = _pytubefix_dependencies().YouTube(f'https://www.youtube.com/watch?v={video_id}', client='WEB_MUSIC')
         js_url = yt.js_url
         embed_url = re.sub(r'/player_[^/]+\.vflset/', '/player_embed.vflset/', js_url) if js_url else js_url
         if embed_url and embed_url != js_url:
@@ -1077,8 +1295,136 @@ def _pytubefix_state(video_id):
         return _ptf_state[:4]
 
 
-_bg_proc = None  # (Popen, очередь строк stdout, started_at)
-_bg_lock = threading.Lock()
+_NODE_IDLE_SECONDS = 90.0
+_NODE_STOP_TIMEOUT = 5
+
+
+def _stop_owned_node(process):
+    from subprocess import TimeoutExpired
+
+    try:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=_NODE_STOP_TIMEOUT)
+    except (OSError, TimeoutExpired):
+        logging.warning("Could not reap a Node helper")
+    finally:
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+
+class _NodeHelperClosed(RuntimeError):
+    pass
+
+
+class _IdleNodeHelper:
+    """Owns one process and expires it only after it has left the request lock."""
+
+    def __init__(self, *, idle_seconds=_NODE_IDLE_SECONDS, clock=time.monotonic,
+                 timer_factory=threading.Timer, stop=_stop_owned_node):
+        self.entry = None
+        self._idle_seconds = idle_seconds
+        self._clock = clock
+        self._timer_factory = timer_factory
+        self._stop = stop
+        self._lock = threading.Lock()
+        self._reap_done = threading.Condition(self._lock)
+        self._retiring = 0
+        self._timer = None
+        self._last_use = 0.0
+        self._closed = False
+
+    def _detach(self):
+        if self._timer is not None:
+            _, timer = self._timer
+            self._timer = None
+            timer.cancel()
+        entry, self.entry = self.entry, None
+        if entry is None:
+            return None
+        self._retiring += 1
+        return entry[0]
+
+    def _dispose(self, process):
+        try:
+            self._stop(process)
+        finally:
+            with self._reap_done:
+                self._retiring -= 1
+                self._reap_done.notify_all()
+
+    def _arm(self, delay):
+        ticket = object()
+        timer = self._timer_factory(delay, self._expire, args=(ticket,))
+        timer.daemon = True
+        # _expire достанет ticket только под тем же lock, после назначения.
+        timer.start()
+        self._timer = (ticket, timer)
+
+    def _expire(self, ticket):
+        with self._lock:
+            if not self._timer or self._timer[0] is not ticket:
+                return
+            self._timer = None
+            remaining = self._idle_seconds - (self._clock() - self._last_use)
+            if remaining > 0:
+                try:
+                    self._arm(remaining)
+                    return
+                except RuntimeError:
+                    # При исчерпании потоков следующий вызов сам поднимет процесс.
+                    logging.warning("Could not reschedule a Node helper idle timer")
+            process = self._detach()
+        if process is not None:
+            self._dispose(process)
+
+    @contextmanager
+    def use(self):
+        retired = []
+
+        def retire():
+            process = self._detach()
+            if process is not None:
+                retired.append(process)
+
+        try:
+            with self._lock:
+                if self._closed:
+                    raise _NodeHelperClosed("Node helper is shutting down")
+                try:
+                    yield retire
+                    if self.entry is not None:
+                        self._last_use = self._clock()
+                        if self._timer is None:
+                            self._arm(self._idle_seconds)
+                except BaseException:
+                    retire()
+                    raise
+        finally:
+            # Новый запрос может запустить новый процесс, пока старый завершает работу.
+            for process in retired:
+                self._dispose(process)
+
+    def shutdown(self):
+        with self._lock:
+            self._closed = True
+            process = self._detach()
+        if process is not None:
+            self._dispose(process)
+        with self._reap_done:
+            self._reap_done.wait_for(lambda: self._retiring == 0, timeout=_NODE_STOP_TIMEOUT)
+
+
+def _stream_helper():
+    # Нативный плеер не держит оба процесса Node до конца трека. Серия переключений использует их повторно.
+    idle = 12.0 if os.environ.get('GOYMUSIC_LAZY_STREAM_HELPERS') == '1' else _NODE_IDLE_SECONDS
+    return _IdleNodeHelper(idle_seconds=idle)
+
+
+_bg_helper = _stream_helper()
 _BG_SERVER_JS = os.path.join(USER_DATA_DIR, 'botguard_server.js')
 # Хвост botGuard.js из pytubefix: минт одного токена по argv и выход
 _BG_TAIL = 'A=t,C=await x.mintAsWebsafeString(A);var D,O;console.info(C)}'
@@ -1097,14 +1443,16 @@ def _bg_read(lines, prefix='POT:'):
 
 
 def _bg_pump(proc, lines):
-    for line in proc.stdout:
-        lines.put(line)
-    lines.put(None)
+    try:
+        with proc.stdout as output:
+            for line in output:
+                lines.put(line)
+    finally:
+        lines.put(None)
 
 
-_ejs_proc = None  # [Popen, очередь строк stdout, js_url загруженного плеера]
+_ejs_helper = _stream_helper()
 _ejs_failed_js_url = None  # js_url, на котором yt-dlp-ejs уже упал
-_ejs_lock = threading.Lock()
 _EJS_SERVER_JS = os.path.join(USER_DATA_DIR, 'ejs_server.js')
 # Решатель yt-dlp-ejs в цикле по stdin: плеер разбирается один раз, дальше n за ~0.03с
 _EJS_LOOP = '''
@@ -1135,40 +1483,33 @@ def _ejs_solve(js, js_url, kind, challenge):
     в SoundCloud. Решатель yt-dlp чинят быстрее, поэтому он основной.
     Холодный node на каждый вызов, как делает сам yt-dlp, стоит ~0.75с на трек, поэтому
     держим один процесс: первый вызов на новом base.js ~0.9с, дальше ~0.03с."""
-    global _ejs_proc
     import subprocess, queue
     from yt_dlp_ejs.yt import solver
-    with _ejs_lock:
-        try:
-            if not (_ejs_proc and _ejs_proc[0].poll() is None):
-                with open(_EJS_SERVER_JS, 'w', encoding='utf-8') as f:
-                    f.write(solver.lib() + '\n' + _EJS_LOOP % solver.core())
-                proc = subprocess.Popen([_ptf_bot_guard.NODE_PATH, _EJS_SERVER_JS], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        text=True, encoding='utf-8', errors='ignore')
-                lines = queue.Queue()
-                threading.Thread(target=_bg_pump, args=(proc, lines), daemon=True).start()
-                _ejs_proc = [proc, lines, None]
-            proc, lines, loaded = _ejs_proc
-            msg = {'type': kind, 'c': challenge}
-            if loaded != js_url:
-                msg['player'] = js
-            proc.stdin.write(json.dumps(msg) + '\n')
-            proc.stdin.flush()
-            out = json.loads(_bg_read(lines, 'JSC:'))
-            if out.get('type') == 'error':
-                raise RuntimeError(out.get('error'))
-            _ejs_proc[2] = js_url
-            res = out['responses'][0]
-            if res.get('type') == 'error':
-                raise RuntimeError(res.get('error'))
-            return res['data'][challenge]
-        except Exception:
-            # на любом сбое следующий вызов поднимет процесс и плеер заново
-            if _ejs_proc:
-                _ejs_proc[0].kill()
-                _ejs_proc = None
-            raise
+    with _ejs_helper.use() as retire:
+        if _ejs_helper.entry is None or _ejs_helper.entry[0].poll() is not None:
+            retire()
+            with open(_EJS_SERVER_JS, 'w', encoding='utf-8') as f:
+                f.write(solver.lib() + '\n' + _EJS_LOOP % solver.core())
+            proc = subprocess.Popen([_pytubefix_dependencies()._ptf_bot_guard.NODE_PATH, _EJS_SERVER_JS], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, encoding='utf-8', errors='ignore')
+            lines = queue.Queue()
+            _ejs_helper.entry = [proc, lines, None]
+            threading.Thread(target=_bg_pump, args=(proc, lines), daemon=True).start()
+        proc, lines, loaded = _ejs_helper.entry
+        msg = {'type': kind, 'c': challenge}
+        if loaded != js_url:
+            msg['player'] = js
+        proc.stdin.write(json.dumps(msg) + '\n')
+        proc.stdin.flush()
+        out = json.loads(_bg_read(lines, 'JSC:'))
+        if out.get('type') == 'error':
+            raise RuntimeError(out.get('error'))
+        _ejs_helper.entry[2] = js_url
+        res = out['responses'][0]
+        if res.get('type') == 'error':
+            raise RuntimeError(res.get('error'))
+        return res['data'][challenge]
 
 
 class _BotGuardError(RuntimeError):
@@ -1181,51 +1522,43 @@ def _bg_mint(video_id):
     video_id из него мгновенный. Поэтому держим один процесс с патченным хвостом: он читает
     video_id из stdin и отвечает токеном за ~1мс. Хвост не нашелся (обновили pytubefix) или
     процесс умер: старый путь."""
-    global _bg_proc
     import subprocess, queue
     _ensure_node_header_limit()
     try:
-        with _bg_lock:
+        with _bg_helper.use() as retire:
             # ponytail: перезапуск раз в час вместо слежения за estimatedTtlSecs integrity token
-            if not (_bg_proc and _bg_proc[0].poll() is None and time.time() - _bg_proc[2] < 3600):
-                if _bg_proc:
-                    _bg_proc[0].kill()
-                    _bg_proc = None
-                src = open(_ptf_bot_guard.VM_PATH, encoding='utf-8').read()
+            if not (_bg_helper.entry and _bg_helper.entry[0].poll() is None
+                    and time.monotonic() - _bg_helper.entry[2] < 3600):
+                retire()
+                src = open(_pytubefix_dependencies()._ptf_bot_guard.VM_PATH, encoding='utf-8').read()
                 if _BG_TAIL not in src:
                     raise RuntimeError('botGuard.js tail changed')
                 with open(_BG_SERVER_JS, 'w', encoding='utf-8') as f:
                     f.write(src.replace(_BG_TAIL, _BG_LOOP))
                 proc = subprocess.Popen(
-                    [_ptf_bot_guard.NODE_PATH, _NODE_HEADER_FLAG, _BG_SERVER_JS],
+                    [_pytubefix_dependencies()._ptf_bot_guard.NODE_PATH, _NODE_HEADER_FLAG, _BG_SERVER_JS],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     text=True, encoding='utf-8', errors='ignore',
                 )
                 lines = queue.Queue()
+                _bg_helper.entry = (proc, lines, time.monotonic())
                 threading.Thread(target=_bg_pump, args=(proc, lines), daemon=True).start()
-                _bg_proc = (proc, lines, time.time())
                 _bg_read(lines)
-            proc, lines, _ = _bg_proc
+            proc, lines, _ = _bg_helper.entry
             proc.stdin.write(video_id + '\n')
             proc.stdin.flush()
             pot = _bg_read(lines)
             if pot:
                 return pot
             raise RuntimeError('empty token')
+    except _NodeHelperClosed:
+        raise
     except Exception as e:
         print(f"[warn] botGuard server: {e}, fallback to one-shot mint", file=sys.stderr)
-        with _bg_lock:
-            if _bg_proc:
-                try:
-                    _bg_proc[0].stdin.close()
-                except Exception:
-                    pass
-                _bg_proc[0].kill()
-                _bg_proc = None
     try:
-        return _ptf_bot_guard.generate_po_token(video_id=video_id)
+        return _pytubefix_dependencies()._ptf_bot_guard.generate_po_token(video_id=video_id)
     except Exception as e:
         raise _BotGuardError(str(e)) from e
 
@@ -1466,7 +1799,7 @@ def _fast_player_response(video_id, visitor_data, sig_ts):
         return None, None
     if not po_token:
         _, po_token = _pytubefix_pot(video_id)
-    it = _PtfInnerTube('WEB_MUSIC')
+    it = _pytubefix_dependencies()._PtfInnerTube('WEB_MUSIC')
     # innertube_context у pytubefix -- ОБЩИЙ изменяемый словарь из _default_clients,
     # а не копия. Гонка потом мутирует его из нескольких потоков, поэтому работаем со своей.
     it.innertube_context = copy.deepcopy(it.innertube_context)
@@ -1524,6 +1857,7 @@ def _resolve_fast_full(video_id, expected_sec=None, _swapped=False):
                     return url, loudness, eff, det, raw
 
     try:
+        ptf_extract = _pytubefix_dependencies().ptf_extract
         manifest = ptf_extract.apply_descrambler(resp['streamingData'])
         if po_token:
             ptf_extract.apply_po_token(manifest, resp, po_token)
@@ -1571,7 +1905,7 @@ def _yt_comments(video_id, continuation=None):
     """Описание и страница топ-комментариев ролика через next-запросы WEB-клиента, ~1с.
     WEB_REMIX комментариев не отдаёт, поэтому обычный YouTube. Без continuation это первая
     страница вместе с описанием, с ним следующая."""
-    it = _PtfInnerTube('WEB')
+    it = _pytubefix_dependencies()._PtfInnerTube('WEB')
     # next(continuation=...) пишет токен в innertube_context, а это общий словарь клиента на
     # весь процесс: без копии все следующие ролики уходили со старым токеном и без комментариев
     it.innertube_context = copy.deepcopy(it.innertube_context)
@@ -1666,13 +2000,26 @@ def get_comments(request, ctx):
         safe_print({'status': 'ok', **res, 'callId': call_id})
 
 
+def native_logout(request, ctx):
+    if not NATIVE_CLIENT:
+        ctx.emit({'status': 'error', 'message': 'Not a native session'})
+        return
+    logout(request, ctx)
+
+
 def logout(request, ctx):
-    global _auth_data, _auth_type
+    global _auth_data, _auth_type, _auth_profile, _native_signed_out, _api_cache
     call_id = ctx.call_id
-    if os.path.exists(OAUTH_FILE): os.remove(OAUTH_FILE)
-    if os.path.exists(BROWSER_FILE): os.remove(BROWSER_FILE)
-    _auth_data = None
-    _auth_type = None
+    with ytm_lock:
+        if NATIVE_CLIENT:
+            _native_signed_out = True
+        else:
+            if os.path.exists(OAUTH_FILE): os.remove(OAUTH_FILE)
+            if os.path.exists(BROWSER_FILE): os.remove(BROWSER_FILE)
+        _auth_data = None
+        _auth_type = None
+        _auth_profile = None
+        _api_cache = None
     safe_print({'status': 'ok', 'message': 'Logged out', 'callId': call_id})
 
 
@@ -1701,7 +2048,91 @@ def set_po_token(request, ctx):
     safe_print({'status': 'ok', 'callId': call_id})
 
 
-def _race_youtube_stream(video_id):
+_PLAYBACK_POLL = 0.05
+_PLAYBACK_NESTED_WORKERS = 5
+_playback_executor = concurrent.futures.ThreadPoolExecutor(
+    max_workers=_PLAYBACK_NESTED_WORKERS, thread_name_prefix='playback-nested',
+)
+_playback_admission = threading.BoundedSemaphore(_PLAYBACK_NESTED_WORKERS * 2)
+_prefetch_admission = threading.BoundedSemaphore(1)
+_playback_metadata_executor = concurrent.futures.ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix='playback-metadata',
+)
+_playback_metadata_admission = threading.BoundedSemaphore(2)
+_last_playback_resolver = None
+_last_native_route = (None, None)
+
+
+class _PlaybackCancelled(Exception):
+    pass
+
+
+def _check_playback(ctx):
+    if ctx.is_cancelled():
+        raise _PlaybackCancelled()
+
+
+def _submit_playback(ctx, fn, finished=None, *, prefetch=False, metadata=False):
+    admission = _playback_metadata_admission if metadata else _playback_admission
+    executor = _playback_metadata_executor if metadata else _playback_executor
+    prefetch_slot = _prefetch_admission if prefetch and not metadata else None
+    if metadata:
+        # Готовый адрес не должен ждать освобождения очереди метаданных.
+        _check_playback(ctx)
+        if not admission.acquire(blocking=False):
+            return None
+    elif prefetch_slot is None:
+        while True:
+            _check_playback(ctx)
+            if admission.acquire(timeout=_PLAYBACK_POLL):
+                break
+    else:
+        _check_playback(ctx)
+        if not prefetch_slot.acquire(blocking=False):
+            return None
+        if not admission.acquire(blocking=False):
+            prefetch_slot.release()
+            return None
+
+    def release():
+        admission.release()
+        if prefetch_slot is not None:
+            prefetch_slot.release()
+
+    def run():
+        try:
+            _check_playback(ctx)
+            if finished is None or not finished.is_set():
+                return fn()
+        finally:
+            # Освобождаем место после извлечения задачи из очереди, даже если она устарела.
+            release()
+
+    try:
+        _check_playback(ctx)
+        return executor.submit(run)
+    except BaseException:
+        release()
+        raise
+
+
+def _wait_playback(ctx, futures, *, deadline=None):
+    while True:
+        _check_playback(ctx)
+        timeout = _PLAYBACK_POLL
+        if deadline is not None:
+            timeout = min(timeout, max(0.0, deadline - time.monotonic()))
+        done, pending = concurrent.futures.wait(
+            futures, timeout=timeout, return_when=concurrent.futures.FIRST_COMPLETED,
+        )
+        _check_playback(ctx)
+        if done:
+            return done, pending
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError()
+
+
+def _race_youtube_stream(video_id, playback_ctx=None, *, preferred_only=None, primary=None, retry_route=None):
     """Приоритетная гонка запасных резолверов (visionos > pytubefix > web > tv+cookies).
     Возвращает (stream_url, method) или (None, None)."""
     url = f"https://www.youtube.com/watch?v={video_id}"
@@ -1709,7 +2140,7 @@ def _race_youtube_stream(video_id):
     def _try_pytubefix():
         try:
             pot = _pytubefix_pot(video_id)
-            tube = YouTube(url, client='WEB_MUSIC', use_po_token=True,
+            tube = _pytubefix_dependencies().YouTube(url, client='WEB_MUSIC', use_po_token=True,
                            po_token_verifier=lambda: pot)
             stream = tube.streams.get_audio_only()
             return stream.url if stream else None
@@ -1739,7 +2170,7 @@ def _race_youtube_stream(video_id):
                 'extractor_timeout': 15, 'socket_timeout': 15,
                 **_yt_dlp_js_runtime_opts(),
             }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            with _yt_dlp().YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
                 return info['url']
         except Exception as e:
@@ -1784,7 +2215,7 @@ def _race_youtube_stream(video_id):
             if ua:
                 ydl_opts['user_agent'] = ua
 
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            with _yt_dlp().YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
                 return info['url']
         except Exception as e:
@@ -1809,7 +2240,7 @@ def _race_youtube_stream(video_id):
                 'extractor_timeout': 15, 'socket_timeout': 15,
                 **_yt_dlp_js_runtime_opts(),
             }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            with _yt_dlp().YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
                 return info['url']
         except Exception as e:
@@ -1826,31 +2257,68 @@ def _race_youtube_stream(video_id):
 
     stream_url = None
     method = None
-    stream_pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(racer_fns))
-    racers = {stream_pool.submit(fn): name for name, fn in racer_fns.items()}
-    pending = set(racers.keys())
-    results = {}
-    while pending:
-        done, pending = concurrent.futures.wait(
-            pending, return_when=concurrent.futures.FIRST_COMPLETED)
-        for fut in done:
-            try:
-                results[racers[fut]] = fut.result()
-            except Exception:
-                results[racers[fut]] = None
-        best_name = PRIORITY[0]
-        if results.get(best_name):
-            break
-        if best_name in results and any(results.get(n) for n in PRIORITY):
-            break
+    if preferred_only is not None:
+        resolve = racer_fns.get(preferred_only)
+        return (resolve(), preferred_only) if resolve else (None, None)
+    stream_pool = None
+    finished = None
+    try:
+        if playback_ctx is None:
+            stream_pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(racer_fns))
+            racers = {stream_pool.submit(fn): name for name, fn in racer_fns.items()}
+        else:
+            finished = threading.Event()
+            racers = {_submit_playback(playback_ctx, fn, finished): name for name, fn in racer_fns.items()
+                      if primary is None or name != 'visionos'}
+            if primary is not None:
+                racers[primary] = 'visionos'
+        pending = set(racers)
+        results = {}
+        retry_deadline = None
+        if retry_route in PRIORITY:
+            PRIORITY.remove(retry_route)
+            PRIORITY.append(retry_route)
+        while pending:
+            if playback_ctx is None:
+                done, pending = concurrent.futures.wait(
+                    pending, return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+            else:
+                try:
+                    done, pending = _wait_playback(playback_ctx, pending, deadline=retry_deadline)
+                except TimeoutError:
+                    break
+            for fut in done:
+                try:
+                    results[racers[fut]] = fut.result()[0] if fut is primary else fut.result()
+                except _PlaybackCancelled:
+                    raise
+                except Exception:
+                    results[racers[fut]] = None
+            if retry_route is not None:
+                # После отказа CDN даем шанс другому источнику. Если доступен
+                # лишь прежний, используем его новый адрес без долгого ожидания.
+                if any(value for name, value in results.items() if name != retry_route):
+                    break
+                if results.get(retry_route) and retry_deadline is None:
+                    retry_deadline = time.monotonic() + 1.0
+                continue
+            best_name = PRIORITY[0]
+            if results.get(best_name):
+                break
+            if (primary is not None or best_name in results) and any(results.get(n) for n in PRIORITY):
+                break
 
-    for name in PRIORITY:
-        if results.get(name):
-            stream_url = results[name]
-            method = name
-            break
-
-    stream_pool.shutdown(wait=False)
+        for name in PRIORITY:
+            if results.get(name):
+                stream_url = results[name]
+                method = name
+                break
+    finally:
+        if finished is not None:
+            finished.set()
+        if stream_pool is not None:
+            stream_pool.shutdown(wait=False)
     return stream_url, method
 
 
@@ -1866,14 +2334,69 @@ def _resolve_youtube_audio_stream(video_id):
     return None, None, None
 
 
+_stream_cache_epoch = 0
+_stream_cache_lock = threading.Lock()
+
+
+def _native_stream_store():
+    if os.environ.get('GOYMUSIC_NATIVE_STREAM_CACHE') == '1' and os.environ.get('GOYMUSIC_STREAM_PROXY') == '1':
+        from native_stream_store import StreamStore
+        return StreamStore(os.path.join(USER_DATA_DIR, 'native-streams.sqlite3'))
+
+
+def _native_stream_scope():
+    # Смена файла авторизации или сетевого интерфейса отменяет старые подписанные ссылки.
+    stamp = [os.environ.get('GOYMUSIC_DIRECT_IFINDEX', '')]
+    for path in _auth_profile or (BROWSER_FILE, OAUTH_FILE):
+        try:
+            stat = os.stat(path) if not _native_signed_out else None
+        except OSError:
+            stat = None
+        stamp.append((stat.st_ino, stat.st_mtime_ns, stat.st_size) if stat else None)
+    return repr(stamp)
+
+
+def _clear_native_streams(request, ctx):
+    global _stream_cache_epoch
+    with _stream_cache_lock:
+        _stream_cache_epoch += 1
+        store = _native_stream_store()
+        if store is not None:
+            store.clear()
+    ctx.emit({'status': 'ok'})
+
+
+def _stream_expiry(url, fallback):
+    import base64
+    now = int(time.time())
+    deadlines = []
+    try:
+        for name, value in parse_qsl(urlparse(url).query, max_num_fields=256):
+            if name.lower() in ('expire', 'expires', 'exp') and value.isdecimal() and len(value) <= 12:
+                deadlines.append(int(value))
+            elif name.lower() == 'policy' and len(value) <= 8192:
+                cf = value.translate(str.maketrans('-_~', '+=/'))
+                decoded = json.loads(base64.b64decode(cf + '==='))
+                for statement in decoded['Statement']:
+                    deadlines.append(int(statement['Condition']['DateLessThan']['AWS:EpochTime']))
+    except (TypeError, ValueError, KeyError, OverflowError, RecursionError):
+        return 0
+    return max(0, min(deadlines + [now + fallback])) if deadlines else now + min(600, fallback)
+
+
 def get_stream_url(request, ctx):
+    global _last_playback_resolver, _last_native_route
     global _fast_consecutive_skips, _fast_last_skip_at, _fast_cooldown_until
     call_id = ctx.call_id
     start_time = time.time()
     video_id = request.get('videoId')
     skip_fast = bool(request.get('skipFast'))
+    playback = request.get('playback') is True
+    prefetch = playback and request.get('prefetch') is True
+    if playback:
+        _check_playback(ctx)
 
-    if skip_fast:
+    if not prefetch and skip_fast:
         # Renderer получил ошибку воспроизведения (например 403 Format error на WEB_REMIX):
         # сбрасываем кэш pot для этого видео и переводим fast-путь в cooldown после 2 подряд осечек.
         _ptf_pot_cache.pop(video_id, None)
@@ -1884,10 +2407,12 @@ def get_stream_url(request, ctx):
         if _fast_consecutive_skips >= 2:
             _fast_cooldown_until = start_time + 600
             print(f"[stream] fast path in 10m cooldown after {_fast_consecutive_skips} renderer retries", file=sys.stderr)
-    elif start_time - _fast_last_skip_at > 60:
+    elif not prefetch and start_time - _fast_last_skip_at > 60:
         _fast_consecutive_skips = 0
 
-    use_fast = (not skip_fast) and (start_time >= _fast_cooldown_until)
+    use_fast = (not skip_fast) and (start_time >= _fast_cooldown_until) and (
+        not prefetch or _is_youtube_video_id(video_id)
+    )
 
     stream_url = None
     loudness = None
@@ -1910,11 +2435,87 @@ def get_stream_url(request, ctx):
             song = api._send_request('player', params)
             return _extract_player_meta(song)
         except Exception as e:
-            print(f"[warn] player meta fetch failed for {video_id}: {e}", file=sys.stderr)
+            print(f"[warn] player metadata request failed: {type(e).__name__}", file=sys.stderr)
             return None, None, None
 
-    if use_fast:
-        stream_url, fast_loudness, effective_id, _, fast_resp = _resolve_fast_full(video_id, expected_sec)
+    # В Deck сначала пробуем основной источник без запуска вспомогательных
+    # процессов. Медленный ответ не должен задерживать запасной путь.
+    primary = None
+    native = playback and os.environ.get('GOYMUSIC_LAZY_STREAM_HELPERS') == '1' and _is_youtube_video_id(video_id)
+    store = _native_stream_store() if native else None
+    if store is not None:
+        scope = _native_stream_scope()
+        epoch = _stream_cache_epoch
+        if skip_fast:
+            store.invalidate(scope, video_id)
+        else:
+            cached = store.get(scope, video_id)
+            if cached:
+                url, gain, expires = cached
+                proxy = _stream_proxy()
+                if (expires > int(time.time()) + (600 if prefetch else 10)
+                        and proxy.is_allowed_upstream_url(url) and epoch == _stream_cache_epoch):
+                    _check_playback(ctx)
+                    safe_print({'status': 'ok', 'url': proxy.register(url), 'loudness': gain,
+                                'videoId': video_id, 'streamExpires': expires, 'callId': call_id})
+                    return
+    native_first = native and use_fast
+    meta_future = None
+    meta_finished = threading.Event() if playback and not prefetch else None
+    primary_pending = False
+    if native_first:
+        primary = _submit_playback(ctx, lambda: _race_youtube_stream(
+            video_id, preferred_only='visionos'), prefetch=prefetch)
+        if primary is not None:
+            deadline = None if prefetch else time.monotonic() + 1.5
+            if not prefetch:
+                meta_future = _submit_playback(ctx, _fetch_meta, meta_finished, metadata=True)
+            try:
+                _wait_playback(ctx, {primary}, deadline=deadline)
+                stream_url, method = primary.result()
+            except TimeoutError:
+                primary_pending = True
+            except _PlaybackCancelled:
+                raise
+            except Exception:
+                stream_url = None
+            _check_playback(ctx)
+
+    result = None
+    if use_fast and not stream_url and not (prefetch and native_first):
+        if playback:
+            fast = _submit_playback(ctx, lambda: _resolve_fast_full(video_id, expected_sec), prefetch=prefetch)
+            if fast is not None:
+                pending = {fast, primary} if primary_pending else {fast}
+                while pending:
+                    done, pending = _wait_playback(ctx, pending)
+                    if primary in done:
+                        try:
+                            stream_url, method = primary.result()
+                        except _PlaybackCancelled:
+                            raise
+                        except Exception:
+                            stream_url = None
+                        if stream_url:
+                            break
+                    if fast in done:
+                        try:
+                            result = fast.result()
+                        except _PlaybackCancelled:
+                            raise
+                        except Exception:
+                            if not prefetch and primary is None:
+                                raise
+                        break
+                _check_playback(ctx)
+        else:
+            result = _resolve_fast_full(video_id, expected_sec)
+    if stream_url and not prefetch:
+        _last_playback_resolver = method
+        if meta_future is not None and meta_future.done():
+            loudness, watchtime_url, playback_url = meta_future.result()
+    if result is not None:
+        stream_url, fast_loudness, effective_id, _, fast_resp = result
         if stream_url:
             method = 'fast'
             if fast_loudness is not None:
@@ -1923,29 +2524,83 @@ def get_stream_url(request, ctx):
             if loudness is None and ld is not None:
                 loudness = ld
 
+    if prefetch and not native_first and not stream_url and use_fast and _last_playback_resolver:
+        # Используем только уже прогретый резолвер. Полную гонку оставляем явному Play.
+        preferred = _last_playback_resolver
+        warm = _submit_playback(ctx, lambda: _race_youtube_stream(
+            video_id, preferred_only=preferred), prefetch=True)
+        if warm is not None:
+            _wait_playback(ctx, {warm})
+            try:
+                stream_url, method = warm.result()
+            except _PlaybackCancelled:
+                raise
+            except Exception:
+                stream_url = None
+            _check_playback(ctx)
+
+    if prefetch and not stream_url:
+        _check_playback(ctx)
+        safe_print({'status': 'error', 'code': 'prefetch_miss',
+                    'message': 'Stream prefetch unavailable', 'callId': call_id})
+        return
+
     if not stream_url:
-        meta_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        meta_future = meta_pool.submit(_fetch_meta)
+        meta_pool = None
         try:
-            raced_url, raced_method = _race_youtube_stream(video_id)
+            if playback:
+                if meta_future is None:
+                    if native:
+                        meta_future = _submit_playback(ctx, _fetch_meta, meta_finished, metadata=True)
+                    else:
+                        meta_future = _submit_playback(ctx, _fetch_meta, meta_finished)
+                previous_id, previous_route = _last_native_route
+                if native and skip_fast and previous_id == video_id:
+                    raced_url, raced_method = _race_youtube_stream(video_id, playback_ctx=ctx, retry_route=previous_route)
+                elif primary is None:
+                    raced_url, raced_method = _race_youtube_stream(video_id, playback_ctx=ctx)
+                else:
+                    raced_url, raced_method = _race_youtube_stream(video_id, playback_ctx=ctx, primary=primary)
+            else:
+                meta_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                meta_future = meta_pool.submit(_fetch_meta)
+                raced_url, raced_method = _race_youtube_stream(video_id)
             if raced_url:
                 stream_url = raced_url
                 method = raced_method
-            ld, wt, pb = meta_future.result(timeout=10)
-            if loudness is None and ld is not None:
-                loudness = ld
-            watchtime_url = wt
-            playback_url = pb
+                if playback:
+                    _last_playback_resolver = raced_method
+            if meta_future is not None and (not playback or meta_future.done()):
+                ld, watchtime_url, playback_url = meta_future.result(timeout=10)
+                if loudness is None and ld is not None:
+                    loudness = ld
+        except _PlaybackCancelled:
+            raise
         except Exception as e:
-            print(f"[warn] meta fetch timeout for {video_id}: {e}", file=sys.stderr)
+            print(f"[warn] player metadata unavailable: {type(e).__name__}", file=sys.stderr)
         finally:
-            meta_pool.shutdown(wait=False)
-
+            if meta_finished is not None:
+                meta_finished.set()
+            if meta_pool is not None:
+                meta_pool.shutdown(wait=False)
+    elif meta_finished is not None:
+        meta_finished.set()
     total_time = time.time() - start_time
     print(f"[perf] get_stream_url ({method}) for {video_id}: {total_time:.3f}s (loudness: {loudness})", file=sys.stderr)
 
+    if playback:
+        _check_playback(ctx)
     if stream_url:
-        safe_print({'status': 'ok', 'url': stream_url, 'loudness': loudness,
+        if native and not prefetch:
+            _last_native_route = (video_id, method)
+        expiry = _stream_expiry(stream_url, 21600) if store is not None else None
+        if (store is not None and not skip_fast and video_id == effective_id
+                and expiry > int(time.time()) + 10 and _stream_proxy().is_allowed_upstream_url(stream_url)):
+            with _stream_cache_lock:
+                if epoch == _stream_cache_epoch and scope == _native_stream_scope() and not ctx.is_cancelled():
+                    store.put(scope, video_id, stream_url, loudness, expiry)
+        safe_print({'status': 'ok', 'url': _stream_proxy().register(stream_url), 'loudness': loudness,
+                    **({'streamExpires': expiry} if store is not None else {}),
                     'watchtimeUrl': watchtime_url, 'playbackUrl': playback_url, 'videoId': effective_id,
                     'callId': call_id})
     else:
@@ -1963,7 +2618,7 @@ def search_alternatives(request, ctx):
             'extract_flat': True,
             'default_search': f'scsearch{limit}:{query}',
         }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with _yt_dlp().YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(f'scsearch{limit}:{query}', download=False)
         results = []
         for entry in (info.get('entries') or []):
@@ -2007,7 +2662,7 @@ def get_soundcloud_album(request, ctx):
             'no_warnings': True,
             'playlistend': 50,
         }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with _yt_dlp().YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
         results = []
         for entry in (info.get('entries') or []):
@@ -2085,19 +2740,20 @@ def sc_setup_profile(request, ctx):
     profile_dir = request.get('profileDir', '')
     browser_path = request.get('browserPath') or None
     try:
-        token, refresh_token = _sc_nodriver_login(profile_dir, browser_path)
+        token, refresh_token = _sc_nodriver_login(profile_dir, browser_path, request.get('windowBounds'))
+    except TimeoutError:
+        code, message = 'timeout', 'SoundCloud sign-in timed out'
+    except Exception:
+        code, message = 'browser_unavailable', 'SoundCloud browser unavailable'
+    else:
         if token:
             payload = {'status': 'ok', 'token': token, 'callId': call_id}
             if refresh_token:
                 payload['refreshToken'] = refresh_token
             safe_print(payload)
-        else:
-            safe_print({'status': 'error', 'message': 'Login cancelled or failed',
-                        'callId': call_id})
-    except Exception as e:
-        print(f"[error] sc_setup_profile: {e}", file=sys.stderr)
-        safe_print({'status': 'error', 'message': str(e),
-                    'callId': call_id})
+            return
+        code, message = 'cancelled', 'SoundCloud login closed'
+    safe_print({'status': 'error', 'code': code, 'message': message, 'callId': call_id})
 
 
 _CHROME_UA = (
@@ -2543,6 +3199,28 @@ def _measure_local_gain_db(filepath: str, fallback_gain_db: float = 0.0) -> floa
     return _measure_local_gain(filepath, fallback_gain_db=fallback_gain_db)[0]
 
 
+def sc_stream(request, ctx):
+    _check_playback(ctx)
+    try:
+        stream = _soundcloud.get_authorized_stream(request.get('trackId'), request.get('token'), ctx.is_cancelled)
+        if not ctx.is_cancelled():
+            if os.environ.get('GOYMUSIC_NATIVE_STREAM_CACHE') == '1':
+                stream['streamExpires'] = _stream_expiry(stream['url'], 210)
+            stream['url'] = _stream_proxy().register_soundcloud(stream['url'], stream['isHls'])
+    except ScUnauthorizedError:
+        reply = {'status': 'unauthorized'}
+    except ScAccessError as error:
+        reply = {'status': 'error', 'message': f'HTTP {error.status}'}
+    except ScStreamUnavailableError as error:
+        reply = {'status': 'error', 'message': str(error)}
+    except Exception:
+        reply = {'status': 'error', 'message': 'SoundCloud request failed'}
+    else:
+        reply = {'status': 'ok', **stream}
+    _check_playback(ctx)
+    ctx.emit(reply)
+
+
 def get_preview_url(request, ctx):
     call_id = ctx.call_id
     url = request.get('url', '')
@@ -2569,7 +3247,7 @@ def get_preview_url(request, ctx):
                         duration = None
                     safe_print({
                         'status': 'ok',
-                        'streamUrl': stream_url,
+                        'streamUrl': _stream_proxy().register(stream_url),
                         'loudness': loudness,
                         'title': det.get('title', ''),
                         'artist': det.get('author', ''),
@@ -2593,10 +3271,12 @@ def get_preview_url(request, ctx):
                     f"preset={direct.get('preset')} hls={direct.get('isHls')} stream={direct['streamUrl'][:120]}",
                     file=sys.stderr,
                 )
+                sc_is_hls = bool(direct.get('isHls'))
+                sc_url = direct['streamUrl'] if sc_is_hls else _stream_proxy().register(direct['streamUrl'])
                 safe_print({
                     'status': 'ok',
-                    'streamUrl': direct['streamUrl'],
-                    'isHls': bool(direct.get('isHls')),
+                    'streamUrl': sc_url,
+                    'isHls': sc_is_hls,
                     'loudness': None,
                     'title': direct.get('title', ''),
                     'artist': direct.get('artist', ''),
@@ -2628,7 +3308,7 @@ def get_preview_url(request, ctx):
                 'client_id': cid,
             }
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with _yt_dlp().YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
 
         stream_url = info.get('url', '')
@@ -2697,7 +3377,7 @@ def get_preview_url(request, ctx):
 
         safe_print({
             'status': 'ok',
-            'streamUrl': stream_url,
+            'streamUrl': stream_url if is_hls else _stream_proxy().register(stream_url),
             'isHls': is_hls,
             'loudness': None,
             'title': info.get('title', ''),
@@ -2825,7 +3505,7 @@ def download_track(request, ctx):
                 sc_headers['Authorization'] = f'OAuth {sc_token}'
             ydl_opts['http_headers'] = sc_headers
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with _yt_dlp().YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
             ext = info.get('ext') or 'webm'
 
@@ -3029,7 +3709,7 @@ def download_direct(request, ctx):
 
     try:
         ytdlp_target = f'https://www.youtube.com/watch?v={yt_vid}' if (is_googlevideo and yt_vid) else (download_url if download_url else stream_url)
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with _yt_dlp().YoutubeDL(ydl_opts) as ydl:
             ydl.extract_info(ytdlp_target, download=True)
 
         filename = ""
@@ -3135,9 +3815,14 @@ def yandex_auth_status(request, ctx):
             safe_print({'status': 'ok', 'connected': False, 'callId': call_id})
         else:
             login = ''
-            if client.me and client.me.account:
-                login = client.me.account.display_name or client.me.account.login or ''
-            safe_print({'status': 'ok', 'connected': True, 'login': login, 'callId': call_id})
+            account = getattr(getattr(client, 'me', None), 'account', None)
+            if account:
+                login = account.display_name or account.login or ''
+            uid = getattr(account, 'uid', None)
+            response = {'status': 'ok', 'connected': True, 'login': login, 'callId': call_id}
+            if uid is not None:
+                response['id'] = str(uid)
+            safe_print(response)
     except Exception as e:
         print(f"[error] yandex_auth_status: {e}", file=sys.stderr)
         safe_print({'status': 'ok', 'connected': False, 'callId': call_id})
@@ -3145,6 +3830,8 @@ def yandex_auth_status(request, ctx):
 
 def yandex_logout(request, ctx):
     global _yandex_client
+    if NATIVE_CLIENT or os.environ.get('GOYMUSIC_NATIVE_YANDEX_FILE'):
+        return yandex_native_reload({'token': ''}, ctx)
     call_id = ctx.call_id
     if os.path.exists(YANDEX_FILE):
         os.remove(YANDEX_FILE)
@@ -3152,7 +3839,30 @@ def yandex_logout(request, ctx):
     safe_print({'status': 'ok', 'callId': call_id})
 
 
+def _yandex_stream_url_cmd(request, ctx):
+    if not _stream_proxy().is_enabled():
+        yandex.yandex_stream_url(request, ctx)
+        return
+
+    def _wrap_write(message):
+        if isinstance(message, dict) and message.get('status') == 'ok' and message.get('url'):
+            message = dict(message)
+            message['url'] = _stream_proxy().register(message['url'])
+        ctx.write(message)
+
+    wrapped = CommandContext(
+        ctx.call_id, _wrap_write, ctx.get_api, ctx.get_yandex_client, ctx.is_cancelled
+    )
+    yandex.yandex_stream_url(request, wrapped)
+
+
 _soundcloud = SoundCloudCommands(_sc_api_get, _sc_headers, get_sc_client_id)
+
+def _import_electron_data(request, ctx):
+    # Нативный клиент выполняет импорт в отдельном процессе. Не держим SQLite в основном API.
+    from electron_sync import import_electron_data
+    return import_electron_data(request, ctx)
+
 
 # The wire protocol is explicit: only these names are callable from the renderer.
 COMMANDS = {
@@ -3160,8 +3870,10 @@ COMMANDS = {
     'check_auth': check_auth,
     'load_auth': load_auth,
     'logout': logout,
+    'native_logout': native_logout,
     'set_po_token': set_po_token,
     'get_stream_url': get_stream_url,
+    'clear_native_streams': _clear_native_streams,
     'get_comments': get_comments,
     'search_alternatives': search_alternatives,
     'get_soundcloud_album': get_soundcloud_album,
@@ -3174,6 +3886,7 @@ COMMANDS = {
     'yandex_auth_start': yandex_auth_start,
     'yandex_auth_poll': yandex_auth_poll,
     'yandex_auth_status': yandex_auth_status,
+    'yandex_native_reload': yandex_native_reload,
     'yandex_logout': yandex_logout,
     'get_search_suggestions': catalog.get_search_suggestions,
     'search': catalog.search,
@@ -3190,6 +3903,7 @@ COMMANDS = {
     'get_song_related': discovery.get_song_related,
     'get_playlists': library.get_playlists,
     'get_liked_songs': library.get_liked_songs,
+    'get_library_confirmed_likes': library.get_library_confirmed_likes,
     'get_continuation': library.get_continuation,
     'get_playlist_tracks': library.get_playlist_tracks,
     'get_library': library.get_library,
@@ -3216,6 +3930,7 @@ COMMANDS = {
     'get_soundcloud_artist': _soundcloud.get_soundcloud_artist,
     'search_soundcloud_extra': _soundcloud.search_soundcloud_extra,
     'sc_me': _soundcloud.sc_me,
+    'sc_stream': sc_stream,
     'sc_liked_ids': _soundcloud.sc_liked_ids,
     'sc_liked_tracks': _soundcloud.sc_liked_tracks,
     'sc_liked_meta': _soundcloud.sc_liked_meta,
@@ -3239,19 +3954,57 @@ COMMANDS = {
     'yandex_album_like': yandex.yandex_album_like,
     'yandex_play_audio': yandex.yandex_play_audio,
     'yandex_rotor_feedback': yandex.yandex_rotor_feedback,
-    'yandex_stream_url': yandex.yandex_stream_url,
+    'yandex_stream_url': _yandex_stream_url_cmd,
     'yandex_artist': yandex.yandex_artist,
     'yandex_playlists': yandex.yandex_playlists,
     'yandex_playlist_tracks': yandex.yandex_playlist_tracks,
     'yandex_search': yandex.yandex_search,
+    'import_electron_data': _import_electron_data,
 }
 
 
-def handle_request(request):
+_LARGE_PAYLOAD_COMMANDS = frozenset({
+    'get_liked_songs',
+    'get_library_confirmed_likes',
+    'get_home',
+    'get_home_sections',
+    'get_library',
+})
+
+
+def _register_call(call_id):
+    if not call_id:
+        return None
+    event = threading.Event()
+    with tasks_lock:
+        active_tasks[call_id] = event
+    return event
+
+
+def _unregister_call(call_id, event):
+    with tasks_lock:
+        if active_tasks.get(call_id) is event:
+            del active_tasks[call_id]
+        return event is not None and event.is_set()
+
+
+def _dispatch_request(request):
+    if request.get('command') == 'cancel':
+        handle_request(request)
+        return
+    call_id = request.get('callId')
+    event = _register_call(call_id)
+    try:
+        threading.Thread(target=handle_request, args=(request, event), daemon=True).start()
+    except BaseException:
+        if event is not None:
+            _unregister_call(call_id, event)
+        raise
+
+
+def handle_request(request, cancel_event=None):
     command = request.get('command')
     call_id = request.get('callId')
-    
-    # Handle cancellation immediately
     if command == 'cancel':
         with tasks_lock:
             if call_id in active_tasks:
@@ -3259,13 +4012,14 @@ def handle_request(request):
                 active_tasks[call_id].set()
         return
 
-    # Register task and set context
-    cancel_event = None
+    playback = command in ('get_stream_url', 'sc_stream', 'yandex_stream_url') and request.get('playback') is True
+    if playback:
+        thread_local.playback_id = call_id
+        thread_local.playback_replied = False
     if call_id:
         thread_local.call_id = call_id
-        cancel_event = threading.Event()
-        with tasks_lock:
-            active_tasks[call_id] = cancel_event
+        if cancel_event is None:
+            cancel_event = _register_call(call_id)
 
     def _call_is_cancelled():
         if cancel_event is not None and cancel_event.is_set():
@@ -3274,49 +4028,35 @@ def handle_request(request):
 
     try:
         handler = COMMANDS.get(command) if isinstance(command, str) else None
+        if playback and _call_is_cancelled():
+            return
         if handler is None:
             safe_print({'status': 'error', 'message': f'Unknown command: {command}', 'callId': call_id})
         else:
             context = CommandContext(call_id, safe_print, get_api, get_yandex_client, _call_is_cancelled)
             handler(request, context)
+    except _PlaybackCancelled:
+        pass
     except Exception as e:
         if not _call_is_cancelled():
             traceback.print_exc()
             safe_print({'status': 'error', 'message': str(e), 'callId': call_id})
     finally:
-        if call_id:
-            with tasks_lock:
-                if active_tasks.get(call_id) is cancel_event:
-                    del active_tasks[call_id]
+        if cancel_event is not None:
+            cancelled = _unregister_call(call_id, cancel_event)
+            if playback and cancelled and not thread_local.playback_replied:
+                safe_print({'callId': call_id, 'status': 'error', 'message': 'Catalog request cancelled'})
+        if playback:
+            thread_local.playback_id = None
+        if command in _LARGE_PAYLOAD_COMMANDS:
+            gc.collect()
 
 _WARMUP_VIDEO_ID = 'dQw4w9WgXcQ'
 
 
 def _shutdown_node_helpers():
-    """Закрывает фоновые Node-процессы (botGuard/ejs) при выходе, чтобы не оставлять сирот."""
-    global _bg_proc, _ejs_proc
-    with _bg_lock:
-        if _bg_proc:
-            try:
-                _bg_proc[0].stdin.close()
-            except Exception:
-                pass
-            try:
-                _bg_proc[0].kill()
-            except Exception:
-                pass
-            _bg_proc = None
-    with _ejs_lock:
-        if _ejs_proc:
-            try:
-                _ejs_proc[0].stdin.close()
-            except Exception:
-                pass
-            try:
-                _ejs_proc[0].kill()
-            except Exception:
-                pass
-            _ejs_proc = None
+    _bg_helper.shutdown()
+    _ejs_helper.shutdown()
 
 
 def _start_stream_warmup():
@@ -3356,9 +4096,7 @@ def main():
     deps = ['ytmusicapi', 'yt_dlp', 'requests']
     missing = []
     for dep in deps:
-        try:
-            __import__(dep.replace('-', '_'))
-        except ImportError:
+        if importlib.util.find_spec(dep) is None:
             missing.append(dep)
     
     if missing:
@@ -3367,13 +4105,16 @@ def main():
         # We don't exit here to let the main loop report errors via JSON if possible
     
     try_load_auth()
-    _start_stream_warmup()
+    # Skip eager Node.js helper spawning (yt-dlp-ejs + botGuard, ~366 MB RSS) when
+    # GOYMUSIC_LAZY_STREAM_HELPERS=1; both helpers spawn lazily on first playback.
+    if os.environ.get('GOYMUSIC_LAZY_STREAM_HELPERS') != '1':
+        _start_stream_warmup()
     try:
         for line in sys.stdin:
             try:
                 if not line.strip(): continue
                 request = json.loads(line)
-                threading.Thread(target=handle_request, args=(request,), daemon=True).start()
+                _dispatch_request(request)
             except: traceback.print_exc()
     finally:
         _shutdown_node_helpers()

@@ -3,7 +3,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 import api
+from ytmusicapi.mixins.library import LibraryMixin
 from ytmusicapi.mixins.playlists import PlaylistsMixin
+from ytmusicapi.parsers.playlists import parse_playlist_items
 from ytmusicapi.parsers.songs import parse_song_menu_data
 
 
@@ -153,6 +155,106 @@ class LikedSongsIPC(unittest.TestCase):
         self.assertEqual([(t['id'], t['likeStatus']) for t in reply['tracks']],
                          [('saved', None), ('rated', 'LIKE')])
 
+    def test_library_confirmed_likes_require_usable_rows_and_explicit_ratings(self):
+        client = Mock()
+        client.get_library_songs.return_value = [
+            {'videoId': 'display', 'title': 'First', 'likeStatus': 'LIKE', 'likeTargetId': ' rated_a '},
+            {'videoId': 'other', 'title': 'Same rating target', 'likeStatus': 'LIKE', 'likeTargetId': 'rated_a'},
+            {'videoId': 'display', 'title': 'Second', 'likeStatus': 'LIKE', 'likeTargetId': 'rated_b'},
+            {'videoId': 'saved', 'title': 'Saved only', 'inLibrary': True},
+            {'videoId': 'counterpart', 'title': 'Counterpart only', 'counterpart': {'likeStatus': 'LIKE'}},
+            {'videoId': 'disliked', 'title': 'Disliked', 'likeStatus': 'DISLIKE'},
+            {'videoId': ' ', 'title': 'Missing ID', 'likeStatus': 'LIKE'},
+            {'videoId': 'missing_title', 'title': ' ', 'likeStatus': 'LIKE'},
+            {'videoId': 'unavailable', 'title': 'Unavailable', 'likeStatus': 'LIKE', 'isAvailable': False},
+            {'videoId': 'known_display', 'title': 'Known display', 'likeStatus': 'LIKE', 'likeTargetId': 'new_target'},
+            {'videoId': 'new_display', 'title': 'Known target', 'likeStatus': 'LIKE', 'likeTargetId': 'known_target'},
+            {'videoId': 'plain', 'title': 'Third', 'likeStatus': 'LIKE'},
+        ]
+        reply = self.request(client, 'get_library_confirmed_likes', knownIds=['known_display', 'known_target'])
+        self.assertEqual(reply['status'], 'ok')
+        self.assertEqual(
+            [(t['id'], t['title'], t.get('likeTargetId'), t['likeStatus']) for t in reply['tracks']],
+            [('display', 'First', 'rated_a', 'LIKE'), ('display', 'Second', 'rated_b', 'LIKE'),
+             ('plain', 'Third', None, 'LIKE')],
+        )
+        client.get_library_songs.assert_called_once_with(
+            limit=None, order='recently_added', follow_item_continuations=True,
+        )
+        client.get_liked_songs.assert_not_called()
+
+    def test_library_confirmed_likes_failed_request_reports_an_error(self):
+        client = Mock()
+        client.get_library_songs.side_effect = ValueError('Provider returned an error')
+        reply = self.request(client, 'get_library_confirmed_likes')
+        self.assertEqual(reply['status'], 'error')
+        self.assertNotIn('tracks', reply)
+
+    def _confirmed_likes_client(self, shelf, *continuations):
+        first = {'contents': {'singleColumnBrowseResultsRenderer': {'tabs': [{
+            'tabRenderer': {'content': {'sectionListRenderer': {'contents': [{
+                'musicShelfRenderer': shelf,
+            }]}}},
+        }]}}}
+        client = Mock(spec=LibraryMixin)
+        client.get_library_songs.side_effect = lambda **kwargs: LibraryMixin.get_library_songs(client, **kwargs)
+        client._send_request.side_effect = [first, *continuations]
+        return client
+
+    def test_library_confirmed_likes_follow_inline_cursors_past_empty_parsed_pages(self):
+        def cursor(token):
+            return {'continuationItemRenderer': {
+                'continuationEndpoint': {'continuationCommand': {'token': token}},
+            }}
+
+        client = self._confirmed_likes_client(
+            {'contents': [cursor('one')]},
+            {'onResponseReceivedActions': [{'updateToggleButtonStateCommand': {}}, self.append([cursor('two')])]},
+            {'onResponseReceivedActions': [self.append([self._lm_row('liked', menu=self._like_menu('liked'))])]},
+        )
+
+        reply = self.request(client, 'get_library_confirmed_likes')
+
+        self.assertEqual(reply['status'], 'ok')
+        self.assertEqual([track['id'] for track in reply['tracks']], ['liked'])
+        self.assertEqual(
+            [call.args[:2] for call in client._send_request.call_args_list[1:]],
+            [('browse', {'continuation': 'one'}), ('browse', {'continuation': 'two'})],
+        )
+
+    def test_library_confirmed_likes_follow_legacy_cursor_past_empty_shelf(self):
+        def shelf(token):
+            return {'contents': [], 'continuations': [{'nextContinuationData': {'continuation': token}}]}
+
+        client = self._confirmed_likes_client(
+            shelf('one'),
+            {'continuationContents': {'musicShelfContinuation': shelf('two')}},
+            {'continuationContents': {'musicShelfContinuation': {
+                'contents': [self._lm_row('liked', menu=self._like_menu('liked'))],
+            }}},
+        )
+
+        reply = self.request(client, 'get_library_confirmed_likes')
+
+        self.assertEqual(reply['status'], 'ok')
+        self.assertEqual([track['id'] for track in reply['tracks']], ['liked'])
+        self.assertEqual(
+            [call.args[2] for call in client._send_request.call_args_list[1:]],
+            ['&ctoken=one&continuation=one', '&ctoken=two&continuation=two'],
+        )
+
+    def test_library_confirmed_likes_reject_repeated_cursor(self):
+        shelf = {'contents': [], 'continuations': [{'nextContinuationData': {'continuation': 'same'}}]}
+        client = self._confirmed_likes_client(
+            shelf, {'continuationContents': {'musicShelfContinuation': shelf}},
+        )
+
+        reply = self.request(client, 'get_library_confirmed_likes')
+
+        self.assertEqual(reply['status'], 'error')
+        self.assertNotIn('tracks', reply)
+        self.assertEqual(client._send_request.call_count, 2)
+
     @staticmethod
     def _lm_row(video_id, *, title='Song', menu=None, available=True):
         run = {'text': title}
@@ -192,8 +294,10 @@ class LikedSongsIPC(unittest.TestCase):
             }
         }
 
-    def _lm_playlist_tracks(self, rows):
-        header = {'musicResponsiveHeaderRenderer': {'subtitle': {'runs': []}}}
+    def _lm_playlist_tracks(self, rows, command='get_playlist_tracks'):
+        header = {'musicResponsiveHeaderRenderer': {
+            'subtitle': {'runs': []}, 'secondSubtitle': {'runs': [{'text': '1,234 songs'}]},
+        }}
         shelf = {'musicPlaylistShelfRenderer': {'contents': rows}}
         response = {'contents': {'twoColumnBrowseResultsRenderer': {
             'tabs': [{'tabRenderer': {'content': {'sectionListRenderer': {'contents': [header]}}}}],
@@ -207,7 +311,45 @@ class LikedSongsIPC(unittest.TestCase):
         client.get_liked_songs.side_effect = (
             lambda limit=100: PlaylistsMixin.get_liked_songs(client, limit=limit)
         )
-        return self.request(client, 'get_playlist_tracks', playlistId='LM')
+        if command == 'get_liked_songs':
+            return self.request(client, command)
+        return self.request(client, command, playlistId='LM')
+
+    def test_liked_pages_keep_distinct_rating_targets_for_same_display_id(self):
+        first_row = self._lm_row('display', menu=self._like_menu('rated_a'))
+        cursor = {'continuationItemRenderer': {'continuationEndpoint': {'continuationCommand': {'token': 'next'}}}}
+        first_page = [first_row, cursor]
+        electron = self._lm_playlist_tracks(first_page)
+        native = self._lm_playlist_tracks(first_page, 'get_liked_songs')
+        for key in ('tracks', 'trackCount', 'continuation', 'unavailableCount'):
+            self.assertEqual(electron[key], native[key])
+        self.assertEqual(native['trackCount'], 1234)
+        self.assertEqual(native['continuation'], 'next')
+
+        second_row = self._lm_row('display', menu=self._like_menu('rated_b'))
+        last_page = self.continuation({'onResponseReceivedActions': [self.append([second_row])]})
+        self.assertEqual(last_page['status'], 'ok')
+        self.assertEqual(last_page['unavailableCount'], 0)
+        self.assertIsNone(last_page['continuation'])
+        self.assertEqual(
+            [(track['id'], track['likeTargetId']) for track in native['tracks'] + last_page['tracks']],
+            [('display', 'rated_a'), ('display', 'rated_b')],
+        )
+
+    def test_liked_pages_keep_title_when_playlist_item_data_is_the_only_id_source(self):
+        row = self._lm_row('known', title='Song title')
+        renderer = row['musicResponsiveListItemRenderer']
+        del renderer['overlay']
+        del renderer['flexColumns'][0]['musicResponsiveListItemFlexColumnRenderer']['text']['runs'][0]['navigationEndpoint']
+
+        for reply in (
+            self._lm_playlist_tracks([row]),
+            self._lm_playlist_tracks([row], 'get_liked_songs'),
+            self.continuation({'onResponseReceivedActions': [self.append([row])]}),
+        ):
+            self.assertEqual(reply['status'], 'ok')
+            self.assertEqual([(track['id'], track['title']) for track in reply['tracks']], [('known', 'Song title')])
+        self.assertIsNone(parse_playlist_items([row])[0]['title'])
 
     def test_lm_row_exposes_like_target_id_when_different_from_display_id(self):
         rows = [

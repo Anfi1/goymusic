@@ -8,8 +8,9 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "pack": "npm run build && electron-builder --dir",
-    "dist": "npm run build && electron-builder",
+    "build:native": "cargo build --release --locked --manifest-path native/Cargo.toml --bin goymusic-native --target-dir native/target/verified",
+    "pack": "npm run build && npm run build:native && electron-builder --dir",
+    "dist": "npm run build && npm run build:native && electron-builder --publish never",
     "mobile:build": "cd mobile && npm run build",
     "mobile:sync": "cd mobile && npm run sync",
     "mobile:apk": "cd mobile && npm run apk"
@@ -35,11 +36,22 @@
     ],
     "extraResources": [
       {
+        "from": "native/target/verified/release/goymusic-native.exe",
+        "to": "native/goymusic-native.exe"
+      },
+      {
         "from": "python",
         "to": "python",
         "filter": [
-          "**/*",
-          "!__pycache__/**",
+          "*.py",
+          "backend/**/*.py",
+          "backend/**/*.cjs",
+          "fork/**/*",
+          "bin/**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/*.log",
+          "!**/*.sqlite3*",
           "!test_moods.py"
         ]
       },

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, shell, session, screen, dialog, Tray, Menu, nativeImage, autoUpdater as electronAutoUpdater } from 'electron'
+import { app, BrowserWindow, ipcMain, shell, session, screen, dialog, Tray, Menu, nativeImage, autoUpdater as electronAutoUpdater, type IpcMainInvokeEvent } from 'electron'
 import { join, dirname } from 'path'
 import { pathToFileURL } from 'url'
 import { spawn, exec, ChildProcess } from 'child_process'
@@ -7,6 +7,8 @@ import { writeFileSync, appendFileSync, existsSync, mkdirSync, readFileSync, cop
 import * as DiscordRPC from 'discord-rpc'
 import { autoUpdater, NsisUpdater } from 'electron-updater'
 import { createScLikesController, type ScLikeRequest, type ScRefreshRequest, type ScSetTokensRequest } from './scLikes'
+import { hasNativePreview, launchNativePreview, savedNativeMode, savePlayerMode, validateNativeHandoffPreferences, type NativeHandoffResult } from './nativeHandoff'
+import { validateNativeQueue } from '../src/api/nativeQueueHandoff'
 import {
   createTrayController,
   getMainDialogStrings,
@@ -29,6 +31,12 @@ if (process.platform === 'win32') {
 let isQuitting = false
 let isShuttingDown = false
 let installRequested = false
+let nativeHandoff: AbortController | null = null
+let pendingLink: string | undefined
+let returnRequested = false
+// Изолированный прогон установленной пары не меняет обработчик ссылок и данные основного профиля.
+const isolatedRun = process.env.GOYMUSIC_ISOLATED_CHECK === '1' && !!process.env.LOCALAPPDATA
+if (isolatedRun) app.setPath('userData', join(process.env.LOCALAPPDATA!, 'GoyMusic-Check'))
 const forceQuitOnClose = process.argv.includes('--quit-on-close')
 
 let win: BrowserWindow | null
@@ -71,10 +79,40 @@ const gotTheLock = !installerIsWriting() && app.requestSingleInstanceLock()
 if (!gotTheLock) {
   app.exit(0)
 } else {
-  app.on('second-instance', (_event, argv) => activatePrimary(argv))
+  app.on('second-instance', (_event, argv) => {
+    if (nativeHandoff || !getLiveMainWindow()) {
+      if (argv.includes('--return-to-electron')) returnRequested = true
+      pendingLink = argv.find(arg => arg.startsWith('goymusic://')) ?? pendingLink
+      return
+    }
+    activatePrimary(argv)
+  })
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    if (app.isPackaged && process.platform === 'win32') {
+      const profile = app.getPath('userData')
+      const mode = savedNativeMode(profile)
+      if (returnRequested || process.argv.includes('--return-to-electron')) {
+        if (!savePlayerMode(profile, 'electron')) console.warn('Cannot reset player mode')
+      } else if (mode) {
+        // До подтверждения от Rust не запускаем окно, трей, Python и фоновые службы Electron.
+        nativeHandoff = new AbortController()
+        const result = await launchNativePreview(process.resourcesPath, nativeHandoff.signal, undefined, undefined, {
+          profile, resume: mode, session: () => scLikes.refresh(),
+          link: process.argv.find(arg => arg.startsWith('goymusic://')),
+        })
+        if (isShuttingDown) return
+        if (result === 'ready' && !returnRequested) {
+          await finishNativeSwitch()
+          if (!returnRequested) return
+        }
+        nativeHandoff = null
+        // При поврежденной установке оставляем пользователю рабочий Electron.
+        savePlayerMode(profile, 'electron')
+      }
+    }
     // True portable logs: next to the executable/resources
+    returnRequested = false
     const root = getAppRoot();
     logPath = join(root, 'app.log');
     
@@ -93,7 +131,7 @@ if (!gotTheLock) {
     // Регистрация протокола только в packaged-сборке.
     // В dev-режиме (vite) setAsDefaultProtocolClient работает некорректно —
     // протокол тестируется через npm run dist.
-    if (app.isPackaged) {
+    if (app.isPackaged && !isolatedRun) {
       app.setAsDefaultProtocolClient('goymusic')
     }
 
@@ -117,13 +155,30 @@ if (!gotTheLock) {
     createPyProc()
     createWindow()
     trayController.initTray()
-    initRPC()
-    initAutoUpdater()
-
-    if (process.argv.some(arg => arg.startsWith('goymusic://'))) {
-      win?.webContents.once('did-finish-load', () => activatePrimary(process.argv))
+    if (!isolatedRun) {
+      initRPC()
+      initAutoUpdater()
     }
+
+    const initialLink = pendingLink ?? process.argv.find(arg => arg.startsWith('goymusic://'))
+    pendingLink = undefined
+    if (initialLink) win?.webContents.once('did-finish-load', () => activatePrimary([initialLink]))
   })
+}
+
+async function finishNativeSwitch() {
+  // Повторный запуск во время старта Rust раньше терял ссылку вместе с окном Electron.
+  if (pendingLink && nativeHandoff && !returnRequested) {
+    const link = pendingLink
+    pendingLink = undefined
+    await launchNativePreview(process.resourcesPath, nativeHandoff.signal, undefined, undefined, {
+      profile: app.getPath('userData'), link, session: () => scLikes.refresh(),
+    })
+  }
+  if (returnRequested) return
+  autoUpdater.autoInstallOnAppQuit = false
+  app.releaseSingleInstanceLock()
+  app.quit()
 }
 
 function activatePrimary(argv: string[]) {
@@ -658,7 +713,7 @@ app.on('window-all-closed', () => {
 })
 
 app.on('activate', () => {
-  if (!gotTheLock || isShuttingDown || installRequested) return
+  if (!gotTheLock || isShuttingDown || installRequested || nativeHandoff) return
   if (win && !win.isDestroyed()) {
     showMainWindow(win)
   } else {
@@ -669,6 +724,7 @@ app.on('activate', () => {
 app.on('before-quit', () => {
   isQuitting = true
   isShuttingDown = true
+  nativeHandoff?.abort()
   trayController.destroyTray()
   if (rpc) {
     const currentRpc = rpc
@@ -683,6 +739,54 @@ app.on('before-quit', () => {
 })
 
 ipcMain.handle('app:get-version', () => app.getVersion())
+
+function canRequestNativePreview(event: IpcMainInvokeEvent) {
+  const window = getLiveMainWindow()
+  return app.isPackaged && process.platform === 'win32' && window !== null
+    && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
+}
+
+ipcMain.handle('native:available', (event) => {
+  if (!canRequestNativePreview(event)) return false
+  try {
+    return hasNativePreview(process.resourcesPath)
+  } catch {
+    return false
+  }
+})
+
+ipcMain.handle('native:launch', async (event, snapshot: unknown, settings: unknown): Promise<NativeHandoffResult> => {
+  if (!canRequestNativePreview(event)) return 'unavailable'
+  if (nativeHandoff || installRequested) return 'busy'
+
+  const queue = validateNativeQueue(snapshot)
+  if (snapshot !== undefined && !queue) return 'failed'
+  const preferences = validateNativeHandoffPreferences(settings)
+  if (settings !== undefined && !preferences) return 'failed'
+  const handoff = new AbortController()
+  nativeHandoff = handoff
+  const result = await launchNativePreview(process.resourcesPath, handoff.signal, queue, preferences, {
+    profile: app.getPath('userData'),
+    session: () => scLikes.refresh(),
+  })
+  if (result === 'ready') {
+    if (!savePlayerMode(app.getPath('userData'), 'rust', preferences?.scAccount)) {
+      logToFile('Cannot save player mode')
+    }
+    // Установщик не должен заменять Rust-плеер сразу после его запуска.
+    setImmediate(async () => {
+      await finishNativeSwitch()
+      if (returnRequested) {
+        savePlayerMode(app.getPath('userData'), 'electron')
+        nativeHandoff = null
+        returnRequested = false
+      }
+    })
+  } else {
+    nativeHandoff = null
+  }
+  return result
+})
 
 // Auto-updater IPC handlers
 ipcMain.handle('update:check', async () => {
@@ -715,7 +819,7 @@ ipcMain.handle('update:download', async () => {
 })
 
 ipcMain.handle('update:install', async () => {
-  if (installRequested || isShuttingDown) return
+  if (installRequested || isShuttingDown || nativeHandoff) return
   installRequested = true
   isQuitting = true
   autoUpdater.once('error', () => {
@@ -1067,11 +1171,17 @@ const scLikes = createScLikesController({
   log: logToFile,
 })
 
-ipcMain.handle('sc:login', () => scLikes.login())
-ipcMain.handle('sc:logout', () => scLikes.logout())
+// Отмена до READY не дает открыть Rust с аккаунтом, который уже сменился.
+function changeSoundCloudSession<T>(change: () => T): T {
+  nativeHandoff?.abort()
+  return change()
+}
+
+ipcMain.handle('sc:login', () => changeSoundCloudSession(() => scLikes.login()))
+ipcMain.handle('sc:logout', () => changeSoundCloudSession(() => scLikes.logout()))
 ipcMain.handle('sc:like', (_event, payload: ScLikeRequest) => scLikes.like(payload))
 ipcMain.handle('sc:refresh', (_event, payload?: ScRefreshRequest) => scLikes.refresh(payload))
-ipcMain.handle('sc:set-tokens', (_event, payload: ScSetTokensRequest) => scLikes.setTokens(payload))
+ipcMain.handle('sc:set-tokens', (_event, payload: ScSetTokensRequest) => changeSoundCloudSession(() => scLikes.setTokens(payload)))
 
 // Путь к кастомному профилю Chrome для лайков SC.
 ipcMain.handle('sc:profile-path', () => {
