@@ -1220,6 +1220,8 @@ class PlayerStore {
                 this.notify('state');
                 return;
             }
+            // Карточка по ссылке загружается одновременно с первой попыткой.
+            if (this.currentTrack?.id === track.id) track = this.currentTrack;
             if (!isRetry) {
                 void this.startPlayback(track, true, startTime);
                 return;
@@ -1279,6 +1281,9 @@ class PlayerStore {
                         this.startPlayback(track, true, startTime);
                         return;
                     }
+                    if (isRetry && (!streamTrack.source || streamTrack.source === 'youtube')) {
+                        void streamCache.delete(streamTrack.id, entry.url);
+                    }
                     await recover();
                 };
 
@@ -1326,7 +1331,7 @@ class PlayerStore {
                         this.prefetchBuffer();
                     } catch (error) {
                         if (currentPlaybackId !== this.playbackId) return;
-                        if (error instanceof DOMException && error.name === 'NotSupportedError') await recover();
+                        if (error instanceof DOMException && error.name === 'NotSupportedError') await onMediaError();
                         else {
                             this.isStreamLoading = false;
                             this.notify('state');
@@ -1583,7 +1588,8 @@ class PlayerStore {
 
     async startRadio(track: YTMTrack, startTime = 0) {
         if (track.isAvailable === false) return;
-        const alreadyPlayingThisTrack = this.currentTrack?.id === track.id && !this.hasStreamError;
+        const alreadyPlayingThisTrack = this.currentTrack?.id === track.id && !this.hasStreamError
+            && (this.isStreamLoading ? startTime === 0 : hasAudioSource(this.activeAudio));
         if (this.currentTrack?.id === track.id && this.currentTrack.artistIds?.some(Boolean)) {
             track = withVideoCredits(track, this.currentTrack);
         }
@@ -1608,7 +1614,8 @@ class PlayerStore {
             }
         } else {
             if (startTime > 0) this.seek(startTime);
-            await this.fetchRecommendations(track.id, true);
+            if (!this.isPlaying) await this.togglePlay();
+            if (this.currentTrack?.id === track.id) await this.fetchRecommendations(track.id, true);
         }
     }
 

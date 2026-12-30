@@ -209,9 +209,30 @@ export async function ensureLoudness(id: string, url: string): Promise<number | 
     return requestPromise;
 }
 
-/**
- * Контроллер для отмены текущего высокоприоритетного запроса (при быстром переключении).
- */
+// Даем фоновому запросу короткую фору. Зависшая предзагрузка не должна удерживать Play.
+const backgroundStreams = new Map<string, AbortController>();
+const PREFETCH_JOIN_MS = 600;
+
+async function takePrefetch(id: string, signal: AbortSignal) {
+    const controller = backgroundStreams.get(id);
+    const pending = pendingRequests.get(id);
+    if (!controller || !pending) return null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        const ready = await Promise.race([
+            pending,
+            new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), PREFETCH_JOIN_MS); }),
+        ]);
+        if (!ready && !signal.aborted && backgroundStreams.get(id) === controller) {
+            controller.abort();
+            backgroundStreams.delete(id);
+        }
+        return ready;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 let currentAbortController: AbortController | null = null;
 
 /**
@@ -265,7 +286,7 @@ export function getExpirationFromUrl(url: string): number {
 /**
  * Выполняет реальный вызов к Python-мосту с защитой от дублей и поддержкой отмены.
  */
-async function fetchStreamFromPython(videoId: string, signal?: AbortSignal, expectedSec?: number, skipFast: boolean = false): Promise<CacheEntry | null> {
+async function fetchStreamFromPython(videoId: string, signal?: AbortSignal, expectedSec?: number, skipFast: boolean = false, retryRoute?: string): Promise<CacheEntry | null> {
     // SoundCloud/URL-shaped и Yandex id никогда не должны идти в YouTube get_stream_url
     if (videoId.includes('://') || videoId.startsWith('yandex:')) return null;
 
@@ -277,21 +298,15 @@ async function fetchStreamFromPython(videoId: string, signal?: AbortSignal, expe
 
     const callId = createCallId();
     
-    // Если передан сигнал отмены — связываем его с мостом
-    if (signal) {
-        if (signal.aborted) return null;
-        signal.addEventListener('abort', () => {
-            console.log(`[stream] Aborting Python call: ${videoId} (${callId})`);
-            (window as any).bridge.pyCancel(callId);
-        }, { once: true });
-    }
-
+    if (signal?.aborted) return null;
     console.log(`[stream] Python fetch: ${videoId}${skipFast ? ' (skipFast fallback)' : ''}`);
     const requestPromise = (async () => {
         try {
             const payload: Record<string, unknown> = { videoId, callId, expectedDuration: expectedSec };
             if (skipFast) payload.skipFast = true;
+            if (retryRoute) payload.retryRoute = retryRoute;
             const res = await (window as any).bridge.pyCall('get_stream_url', payload);
+            if (signal?.aborted) return null;
             if (res.status === 'ok' && res.url) {
                 const expires = getExpirationFromUrl(res.url);
                 const loudness = res.loudness ?? null;
@@ -306,14 +321,24 @@ async function fetchStreamFromPython(videoId: string, signal?: AbortSignal, expe
                 }
             }
         } catch (e) {
-            console.error(`[stream] Python fetch: ${videoId} -> Error`, e);
-        } finally {
-            pendingRequests.delete(pendingKey);
+            if (!signal?.aborted) console.error(`[stream] Python fetch: ${videoId} -> Error`, e);
         }
         return null;
     })();
 
+    const release = () => {
+        if (pendingRequests.get(pendingKey) === requestPromise) pendingRequests.delete(pendingKey);
+    };
+    const cancel = () => {
+        release();
+        (window as any).bridge.pyCancel(callId);
+    };
     pendingRequests.set(pendingKey, requestPromise);
+    signal?.addEventListener('abort', cancel, { once: true });
+    void requestPromise.then(() => {
+        signal?.removeEventListener('abort', cancel);
+        release();
+    });
     return requestPromise;
 }
 
@@ -402,28 +427,52 @@ export async function getStreamUrl(videoId: string, forceBypassCache: boolean = 
         return fetchSoundCloudStream(videoId, scUrl);
     }
 
-    if (!forceBypassCache) {
-        const cached = await streamCache.get(videoId);
+    if (forceBypassCache) {
+        backgroundStreams.get(videoId)?.abort();
+        backgroundStreams.delete(videoId);
+    }
+    const cached = await streamCache.get(videoId);
+    let retryRoute: string | undefined;
+    if (!forceBypassCache && cached) {
+        console.log(`[stream] SOURCE: youtube-cache (${videoId})`);
+        return cached;
+    }
+    if (forceBypassCache) {
         if (cached) {
-            console.log(`[stream] SOURCE: youtube-cache (${videoId})`);
-            return cached;
+            try {
+                const url = new URL(cached.url);
+                if (url.hostname.endsWith('.googlevideo.com') && url.searchParams.get('c') === 'VISIONOS') {
+                    retryRoute = 'visionos';
+                }
+            } catch { /* Поврежденную запись все равно удаляем. */ }
         }
-    } else {
         console.log(`[stream] Bypassing cache and clearing entry for ${videoId}`);
-        await streamCache.delete(videoId);
+        if (cached) await streamCache.delete(videoId, cached.url);
     }
 
     // ОТМЕНА ПРЕДЫДУЩЕГО ЗАПРОСА
     if (currentAbortController) {
         currentAbortController.abort();
     }
-    currentAbortController = new AbortController();
+    const controller = new AbortController();
+    currentAbortController = controller;
+    if (!forceBypassCache && backgroundStreams.has(videoId)) {
+        const ready = await takePrefetch(videoId, controller.signal);
+        if (controller.signal.aborted) return null;
+        if (ready) return ready;
+    }
 
     console.log(`[stream] SOURCE: youtube-fetch (${videoId})`);
-    const entry = await fetchStreamFromPython(videoId, currentAbortController.signal, expectedSec, forceBypassCache);
-    if (entry) console.log(`[stream] SOURCE: youtube-stream (${videoId})`);
-    
-    return entry;
+    // У общего IPC таймаут пять минут. Для Play ограничиваем и первое обращение, и повтор.
+    const timeout = setTimeout(() => controller.abort(), forceBypassCache ? 15000 : 8000);
+    try {
+        const entry = await fetchStreamFromPython(videoId, controller.signal, expectedSec, forceBypassCache, retryRoute);
+        if (entry) console.log(`[stream] SOURCE: youtube-stream (${videoId})`);
+        return entry;
+    } finally {
+        clearTimeout(timeout);
+        if (currentAbortController === controller) currentAbortController = null;
+    }
 }
 
 const WARM_HOST_TTL_MS = 60_000;
@@ -501,15 +550,21 @@ export async function prefetchStreamUrl(videoId: string, expectedSec?: number) {
         return;
     }
 
-    if (pendingRequests.has(videoId)) {
+    if (pendingRequests.has(videoId) || pendingRequests.has(`${videoId}:fallback`)) {
         return;
     }
 
     console.log(`[stream] Prefetch started: ${videoId}`);
-    const entry = await fetchStreamFromPython(videoId, undefined, expectedSec);
-    if (entry) {
-        warmStreamConnection(entry.url);
-        console.log(`[stream] Prefetch finished successfully: ${videoId}`);
+    const controller = new AbortController();
+    backgroundStreams.set(videoId, controller);
+    try {
+        const entry = await fetchStreamFromPython(videoId, controller.signal, expectedSec);
+        if (entry) {
+            warmStreamConnection(entry.url);
+            console.log(`[stream] Prefetch finished successfully: ${videoId}`);
+        }
+    } finally {
+        if (backgroundStreams.get(videoId) === controller) backgroundStreams.delete(videoId);
     }
 }
 

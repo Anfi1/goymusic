@@ -2132,7 +2132,7 @@ def _wait_playback(ctx, futures, *, deadline=None):
             raise TimeoutError()
 
 
-def _race_youtube_stream(video_id, playback_ctx=None, *, preferred_only=None, primary=None, retry_route=None):
+def _race_youtube_stream(video_id, playback_ctx=None, *, preferred_only=None, primary=None, retry_route=None, max_wait=None):
     """Приоритетная гонка запасных резолверов (visionos > pytubefix > web > tv+cookies).
     Возвращает (stream_url, method) или (None, None)."""
     url = f"https://www.youtube.com/watch?v={video_id}"
@@ -2274,15 +2274,18 @@ def _race_youtube_stream(video_id, playback_ctx=None, *, preferred_only=None, pr
                 racers[primary] = 'visionos'
         pending = set(racers)
         results = {}
-        retry_deadline = None
+        retry_deadline = time.monotonic() + max_wait if max_wait is not None else None
         if retry_route in PRIORITY:
             PRIORITY.remove(retry_route)
             PRIORITY.append(retry_route)
         while pending:
             if playback_ctx is None:
+                timeout = max(0.0, retry_deadline - time.monotonic()) if retry_deadline else None
                 done, pending = concurrent.futures.wait(
-                    pending, return_when=concurrent.futures.FIRST_COMPLETED,
+                    pending, timeout=timeout, return_when=concurrent.futures.FIRST_COMPLETED,
                 )
+                if not done:
+                    break
             else:
                 try:
                     done, pending = _wait_playback(playback_ctx, pending, deadline=retry_deadline)
@@ -2300,8 +2303,9 @@ def _race_youtube_stream(video_id, playback_ctx=None, *, preferred_only=None, pr
                 # лишь прежний, используем его новый адрес без долгого ожидания.
                 if any(value for name, value in results.items() if name != retry_route):
                     break
-                if results.get(retry_route) and retry_deadline is None:
-                    retry_deadline = time.monotonic() + 1.0
+                if results.get(retry_route):
+                    grace = time.monotonic() + 1.0
+                    retry_deadline = min(retry_deadline, grace) if retry_deadline is not None else grace
                 continue
             best_name = PRIORITY[0]
             if results.get(best_name):
@@ -2396,7 +2400,8 @@ def get_stream_url(request, ctx):
     if playback:
         _check_playback(ctx)
 
-    if not prefetch and skip_fast:
+    retry_route = 'visionos' if not playback and skip_fast and request.get('retryRoute') == 'visionos' else None
+    if not prefetch and skip_fast and not retry_route:
         # Renderer получил ошибку воспроизведения (например 403 Format error на WEB_REMIX):
         # сбрасываем кэш pot для этого видео и переводим fast-путь в cooldown после 2 подряд осечек.
         _ptf_pot_cache.pop(video_id, None)
@@ -2564,14 +2569,17 @@ def get_stream_url(request, ctx):
             else:
                 meta_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
                 meta_future = meta_pool.submit(_fetch_meta)
-                raced_url, raced_method = _race_youtube_stream(video_id)
+                # Не ждем самый медленный ответ десятки секунд перед повтором в Electron.
+                raced_url, raced_method = _race_youtube_stream(
+                    video_id, retry_route=retry_route, max_wait=12.0 if skip_fast else 6.0,
+                )
             if raced_url:
                 stream_url = raced_url
                 method = raced_method
                 if playback:
                     _last_playback_resolver = raced_method
             if meta_future is not None and (not playback or meta_future.done()):
-                ld, watchtime_url, playback_url = meta_future.result(timeout=10)
+                ld, watchtime_url, playback_url = meta_future.result(timeout=0.25 if stream_url else 0)
                 if loudness is None and ld is not None:
                     loudness = ld
         except _PlaybackCancelled:

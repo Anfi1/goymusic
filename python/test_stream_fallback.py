@@ -48,6 +48,22 @@ class TestStreamFallbackAndPoToken(unittest.TestCase):
             self.assertEqual(api._yt_po_token, valid_token)
             self.assertEqual(api._yt_data_sync_id, 'ds-2')
 
+    def test_rejected_secondary_url_does_not_disable_fast_path(self):
+        with patch.object(api, '_race_youtube_stream', return_value=('https://audio.invalid/test', 'web')) as race, \
+             patch.object(api, 'get_api', side_effect=RuntimeError('no metadata')), \
+             patch.object(api, 'safe_print'):
+            api.get_stream_url({'videoId': 'example', 'skipFast': True, 'retryRoute': 'visionos'}, _DummyCtx())
+            race.assert_called_once_with('example', retry_route='visionos', max_wait=12.0)
+            self.assertEqual(api._fast_consecutive_skips, 0)
+
+    def test_slow_background_resolvers_have_a_deadline(self):
+        import concurrent.futures
+        futures = [concurrent.futures.Future() for _ in range(4)]
+        futures[0].set_result('https://audio.invalid/retry')
+        with patch.object(concurrent.futures.ThreadPoolExecutor, 'submit', side_effect=futures):
+            self.assertEqual(api._race_youtube_stream('example', retry_route='visionos', max_wait=0.01),
+                             ('https://audio.invalid/retry', 'visionos'))
+
     def test_skip_fast_bypasses_fast_and_activates_cooldown_after_two_retries(self):
         api._ptf_pot_cache['vid1'] = (9999999999.0, 'vd', 'pot')
         emitted = []

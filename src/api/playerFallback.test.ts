@@ -8,7 +8,7 @@ const { searchMore, searchSoundCloud, getStreamUrl, toggleLike } = vi.hoisted(()
 vi.mock('./yt', () => ({ searchMore, getQueueRecommendations: async () => ({ tracks: [] }) }));
 vi.mock('./soundcloud', () => ({
   searchSoundCloud,
-  getScRecommendations: vi.fn().mockResolvedValue([]),
+  getScRecommendations: async () => [],
   interleaveMany: (lists: YTMTrack[][]) => lists.flat(),
   isSoundCloudEnabled: () => true,
   isSoundCloudId: () => false,
@@ -25,7 +25,7 @@ vi.mock('./stream', () => ({
   ensureLocalLoudness: vi.fn().mockResolvedValue(null),
   getLocalOverrideEntry: vi.fn().mockResolvedValue(null),
 }));
-vi.mock('./cache', () => ({ streamCache: { init: async () => {}, clearExpired: async () => {} } }));
+vi.mock('./cache', () => ({ streamCache: { init: async () => {}, clearExpired: async () => {}, delete: vi.fn() } }));
 vi.mock('./likedManager', () => ({ likedManager: { toggleLike } }));
 vi.mock('./localOverrides', () => ({ onOverrideChanged: vi.fn() }));
 
@@ -229,4 +229,31 @@ it('dispatches an error toast when all fallbacks fail and playback skips to the 
     await player.playTrackList([broken, second], 0);
     await vi.waitFor(() => expect(player.currentTrack?.id).toBe(second.id));
     expect(toasts.some(t => t.type === 'error' && t.message.includes('Broken SC Track'))).toBe(true);
+});
+
+it('starts a restored shared track that has no audio source, without restarting an active one', async () => {
+    player.currentTrack = { ...original };
+    getStreamUrl.mockResolvedValue({ url: youtubeUrl, loudness: 0 });
+    await player.startRadio({ ...original });
+    await vi.waitFor(() => expect(audio[0].src).toBe(youtubeUrl));
+    await player.startRadio({ ...original });
+    expect(getStreamUrl).toHaveBeenCalledTimes(1);
+});
+
+it('uses hydrated link duration on recovery and drops the rejected retry URL', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { streamCache } = await import('./cache');
+    searchMore.mockResolvedValue([alternative]);
+    getStreamUrl.mockResolvedValueOnce({ url: youtubeUrl, loudness: 0 })
+        .mockResolvedValueOnce({ url: youtubeUrl + '?retry=1', loudness: 0 })
+        .mockResolvedValueOnce({ url: youtubeUrl + '?replacement=1', loudness: 0 });
+    await player.playSingle({ ...original, duration: '' });
+    await vi.waitFor(() => expect(audio[0].src).toBe(youtubeUrl));
+    audio[0].dispatchEvent(new Event('error'));
+    await vi.waitFor(() => expect(audio[0].src).toBe(youtubeUrl + '?retry=1'));
+    player.applySharedVideoCard({ ...original });
+    audio[0].dispatchEvent(new Event('error'));
+    await vi.waitFor(() => expect(audio[0].src).toBe(youtubeUrl + '?replacement=1'));
+    expect(streamCache.delete).toHaveBeenCalledWith(original.id, youtubeUrl + '?retry=1');
+    expect(getStreamUrl.mock.calls.map(([id]) => id)).toEqual(['original', 'original', 'alternate']);
 });

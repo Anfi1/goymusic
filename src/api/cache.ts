@@ -60,13 +60,21 @@ class DbCache {
         });
     }
 
-    async delete(id: string): Promise<void> {
+    async delete(id: string, expectedUrl?: string): Promise<void> {
         if (!this.db || !id) return;
         return new Promise((resolve) => {
             const transaction = this.db!.transaction(this.storeName, 'readwrite');
-            const request = transaction.objectStore(this.storeName).delete(id);
-            request.onsuccess = () => resolve();
-            request.onerror = () => resolve();
+            const store = transaction.objectStore(this.storeName);
+            transaction.oncomplete = transaction.onabort = () => resolve();
+            if (!expectedUrl) {
+                store.delete(id);
+                return;
+            }
+            // Поздняя ошибка старого плеера не должна удалять новую ссылку.
+            const request = store.get(id);
+            request.onsuccess = () => {
+                if (request.result?.url === expectedUrl) store.delete(id);
+            };
         });
     }
 
