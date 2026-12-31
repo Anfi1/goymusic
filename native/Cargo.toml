@@ -35,3 +35,4 @@ embed-resource = "3.0.11"
 
 [patch.crates-io]
 cryoglyph = { path = "vendor/cryoglyph" }
+iced_winit = { path = "vendor/iced_winit" }

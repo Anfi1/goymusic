@@ -3918,8 +3918,7 @@ fn localize_duration(raw: &str, lang: Language) -> String {
     trimmed.to_owned()
 }
 
-/// Сокращает подробные строки просмотров/прослушиваний YouTube Music ("460 тыс. прослушиваний" -> "460K").
-/// Корректно обрабатывает обычные пробелы и NBSP (`\u{00a0}`) внутри чисел.
+/// Сокращает счетчики SoundCloud и локализованные строки YouTube Music.
 pub fn format_compact_views(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3942,10 +3941,6 @@ pub fn format_compact_views(raw: &str) -> String {
         }
     }
     let rest = lower[consumed..].trim();
-    let has_space_grouping = raw_num
-        .trim()
-        .chars()
-        .any(|c| c.is_whitespace() || c == '\u{00a0}');
     let compact_digits: String = raw_num
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '\u{00a0}')
@@ -3967,29 +3962,28 @@ pub fn format_compact_views(raw: &str) -> String {
     if let Some(unit) = suffix {
         return format!("{clean_num}{unit}");
     }
-    if has_space_grouping {
-        if let Ok(value) = clean_num.parse::<f64>() {
-            if value >= 1_000_000_000.0 {
-                return format!("{:.1}B", value / 1_000_000_000.0).replace(".0B", "B");
-            }
-            if value >= 1_000_000.0 {
-                return format!("{:.1}M", value / 1_000_000.0).replace(".0M", "M");
-            }
-            if value >= 1_000.0 {
-                return format!("{:.1}K", value / 1_000.0).replace(".0K", "K");
-            }
-        }
-    }
-    if rest.is_empty() {
-        trimmed.to_owned()
-    } else if rest.contains("прослуш")
+    let has_label = rest.contains("прослуш")
         || rest.contains("подпис")
         || rest.contains("просмотр")
         || rest.contains("play")
         || rest.contains("view")
         || rest.contains("subscriber")
-        || rest.contains("listener")
-    {
+        || rest.contains("listener");
+    if !rest.is_empty() && !has_label {
+        return trimmed.to_owned();
+    }
+    if let Ok(value) = clean_num.parse::<f64>() {
+        if value >= 1_000_000_000.0 {
+            return format!("{:.1}B", value / 1_000_000_000.0).replace(".0B", "B");
+        }
+        if value >= 1_000_000.0 {
+            return format!("{:.1}M", value / 1_000_000.0).replace(".0M", "M");
+        }
+        if value >= 1_000.0 {
+            return format!("{:.1}K", value / 1_000.0).replace(".0K", "K");
+        }
+    }
+    if has_label {
         clean_num.to_owned()
     } else {
         trimmed.to_owned()
@@ -4543,6 +4537,25 @@ mod tests {
         assert!(measured(0.0) > measured(1.0));
         assert!(measured(0.0) <= album_space(0.0));
         assert!(measured(1.0) <= album_space(1.0));
+    }
+
+    #[test]
+    fn compacts_soundcloud_play_counts() {
+        for (raw, expected) in [
+            ("1239977", "1.2M"),
+            ("769389", "769.4K"),
+            ("433220", "433.2K"),
+            ("366734", "366.7K"),
+            ("274897", "274.9K"),
+            ("999", "999"),
+            ("1000", "1K"),
+            ("1000000", "1M"),
+            ("1000000000", "1B"),
+            ("1239977 plays", "1.2M"),
+            ("2026 edition", "2026 edition"),
+        ] {
+            assert_eq!(format_compact_views(raw), expected, "{raw}");
+        }
     }
 
     #[test]
