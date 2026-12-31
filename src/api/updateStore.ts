@@ -29,7 +29,7 @@ export interface UpdateSnapshot {
 export interface UpdateBridge {
   getAppVersion?: () => Promise<string>;
   checkForUpdates?: () => Promise<UpdateCheckResponse | null>;
-  downloadUpdate?: () => Promise<void>;
+  downloadUpdate?: () => Promise<void | 'current' | 'downloaded'>;
   installUpdate?: () => Promise<void>;
   onUpdateAvailable?: (
     callback: (info: { version: string; releaseNotes?: unknown }) => void
@@ -38,7 +38,7 @@ export interface UpdateBridge {
     callback: (info: { version: string }) => void
   ) => (() => void) | void;
   onUpdateProgress?: (
-    callback: (progress: { percent: number; speed?: number; transferred?: number; total?: number }) => void
+    callback: (progress: { percent: number; version?: string; speed?: number; transferred?: number; total?: number }) => void
   ) => (() => void) | void;
   onUpdateDownloaded?: (callback: () => void) => (() => void) | void;
   onUpdateError?: (callback: (err: { message?: string }) => void) => (() => void) | void;
@@ -171,6 +171,7 @@ export function createUpdateStore(bridge?: UpdateBridge | null): UpdateStore {
         setState({
           status: 'downloading',
           progress: percent,
+          availableVersion: progressInfo.version || snapshot.availableVersion,
           errorMessage: '',
         });
       })
@@ -314,7 +315,12 @@ export function createUpdateStore(bridge?: UpdateBridge | null): UpdateStore {
     }
 
     try {
-      await bridge.downloadUpdate();
+      const result = await bridge.downloadUpdate();
+      if (result === 'current') {
+        setState({ status: 'up-to-date', availableVersion: '', progress: 0, errorMessage: '' });
+      } else if (result === 'downloaded') {
+        setState({ status: 'downloaded', progress: 100, errorMessage: '' });
+      }
     } catch (err) {
       if (getSnapshot().status === 'downloaded') return;
       setState({

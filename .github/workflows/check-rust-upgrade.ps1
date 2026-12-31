@@ -11,7 +11,8 @@ if ($UpdateParent) {
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.Environment['GOYMUSIC_UPDATE_JOB'] = Split-Path $env:GOYMUSIC_CI_JOB -Leaf
-    $start.Environment['GOYMUSIC_UPDATE_VERSION'] = $env:EXPECTED
+    # Устаревшее предложение должно обновиться до кандидата за одно нажатие.
+    $start.Environment['GOYMUSIC_UPDATE_VERSION'] = $env:PREVIOUS
     $helper = [Diagnostics.Process]::Start($start)
     Write-Output "Hidden update helper PID $($helper.Id)"
     $statusPath = Join-Path $env:GOYMUSIC_CI_JOB 'status'

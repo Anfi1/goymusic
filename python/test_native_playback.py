@@ -21,6 +21,8 @@ class NativePlayback(unittest.TestCase):
         self.req = dict(videoId='testaudioA0', playback=True)
         for key in ('_fast_cooldown_until', '_fast_consecutive_skips', '_fast_last_skip_at'):
             stack.enter_context(patch.object(api, key, 0))
+        stack.enter_context(patch.object(api, '_auth_type', None))
+        stack.enter_context(patch.object(api, '_auth_data', None))
         stack.enter_context(patch.object(api, '_last_playback_resolver', None))
         stack.enter_context(patch.object(api, '_last_native_route', (None, None)))
         self.emit = stack.enter_context(patch.object(api, 'safe_print'))
@@ -64,6 +66,14 @@ class NativePlayback(unittest.TestCase):
             api.get_stream_url(self.req, self.ctx)
             api._clear_native_streams({}, Mock())
             self.assertIsNone(api._native_stream_store().get(api._native_stream_scope(), self.req['videoId']))
+
+    def test_active_session_starts_with_account_for_play_and_prefetch(self):
+        self.fast.return_value = ('ready', None, 'testaudioA0', {}, {})
+        with patch.object(api, '_auth_type', 'browser'), patch.object(api, '_auth_data', {'fixture': True}):
+            for prefetch in (False, True):
+                api.get_stream_url(dict(self.req, prefetch=prefetch), self.ctx)
+        self.assertEqual(self.fast.call_count, 2)
+        self.resolve.assert_not_called()
 
     def test_primary_hit_does_not_start_helpers(self):
         self.resolve.return_value = ('fixture', 'visionos')

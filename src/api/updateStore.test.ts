@@ -11,7 +11,7 @@ import {
 function createMockBridge(overrides: Partial<UpdateBridge> = {}) {
   let availableCb: ((info: { version: string; releaseNotes?: unknown }) => void) | null = null;
   let notAvailableCb: ((info: { version: string }) => void) | null = null;
-  let progressCb: ((p: { percent: number; speed?: number; transferred?: number; total?: number }) => void) | null = null;
+  let progressCb: ((p: { percent: number; version?: string; speed?: number; transferred?: number; total?: number }) => void) | null = null;
   let downloadedCb: (() => void) | null = null;
   let errorCb: ((err: { message?: string }) => void) | null = null;
 
@@ -56,7 +56,7 @@ function createMockBridge(overrides: Partial<UpdateBridge> = {}) {
     bridge,
     emitAvailable: (version: string) => availableCb?.({ version }),
     emitNotAvailable: (version: string) => notAvailableCb?.({ version }),
-    emitProgress: (percent: number) => progressCb?.({ percent }),
+    emitProgress: (percent: number, version?: string) => progressCb?.({ percent, version }),
     emitDownloaded: () => downloadedCb?.(),
     emitError: (message: string) => errorCb?.({ message }),
     unsubs: {
@@ -70,6 +70,25 @@ function createMockBridge(overrides: Partial<UpdateBridge> = {}) {
 }
 
 describe('updateStore', () => {
+  it('показывает фактическую версию после повторной проверки перед загрузкой', async () => {
+    const mock = createMockBridge();
+    const store = createUpdateStore(mock.bridge);
+    mock.emitAvailable('7.1.47');
+    await store.downloadUpdate();
+    mock.emitProgress(0, '7.1.49');
+    mock.emitProgress(54);
+    mock.emitDownloaded();
+    expect(store.getSnapshot()).toMatchObject({ status: 'downloaded', availableVersion: '7.1.49' });
+  });
+
+  it('убирает отозванное предложение при клике', async () => {
+    const mock = createMockBridge({ downloadUpdate: async () => 'current' });
+    const store = createUpdateStore(mock.bridge);
+    mock.emitAvailable('7.1.47');
+    await store.downloadUpdate();
+    expect(store.getSnapshot()).toMatchObject({ status: 'up-to-date', availableVersion: '' });
+  });
+
   it('загружает текущую версию приложения и стартует в idle', async () => {
     const mock = createMockBridge();
     const store = createUpdateStore(mock.bridge);

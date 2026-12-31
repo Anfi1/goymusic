@@ -3,12 +3,13 @@ import { join, dirname } from 'path'
 import { pathToFileURL } from 'url'
 import { spawn, exec, ChildProcess } from 'child_process'
 import { randomUUID } from 'crypto'
+import { refreshWatchScope } from './youtubeWatch'
 import { writeFileSync, appendFileSync, existsSync, mkdirSync, readFileSync, copyFileSync, unlinkSync, readdirSync, openSync, closeSync } from 'fs'
 import * as DiscordRPC from 'discord-rpc'
 import { autoUpdater, NsisUpdater } from 'electron-updater'
 import { createScLikesController, type ScLikeRequest, type ScRefreshRequest, type ScSetTokensRequest } from './scLikes'
 import { hasNativePreview, launchNativePreview, savedNativeMode, savePlayerMode, validateNativeHandoffPreferences, type NativeHandoffResult } from './nativeHandoff'
-import { parentAlive, prepareUpdate, updateDirectory, writeStatus } from './nativeUpdate'
+import { createUpdateDownloads, parentAlive, prepareUpdate, updateDirectory, writeStatus } from './nativeUpdate'
 import { validateNativeQueue } from '../src/api/nativeQueueHandoff'
 import {
   createTrayController,
@@ -96,6 +97,8 @@ if (!gotTheLock) {
       await runNativeUpdate()
       return
     }
+    migrateUserData()
+    await refreshWatchScope(getUserDataDir(), () => session.fromPartition('persist:google-auth', { cache: false }).cookies)
     let modeResetFailed = false
     if (app.isPackaged && process.platform === 'win32') {
       const profile = app.getPath('userData')
@@ -132,8 +135,6 @@ if (!gotTheLock) {
     logToFile(`Platform: ${process.platform}, Arch: ${process.arch}`);
     logToFile(`Packaged: ${app.isPackaged}`);
     logToFile(`AppData: ${app.getPath('userData')}`);
-
-    migrateUserData()
 
     // В dev-режиме нужно явно передать путь к скрипту, иначе Electron
     // получит URL как первый аргумент и попытается загрузить его как модуль
@@ -502,6 +503,10 @@ async function runNativeUpdate() {
   }
 }
 
+const releaseDownloads = createUpdateDownloads(autoUpdater, version => {
+  getLiveMainWindow()?.webContents.send('update:progress', { version, percent: 0 })
+})
+
 function initAutoUpdater() {
   configureUpdater(true)
   autoUpdater.on('update-available', (info) => {
@@ -544,7 +549,7 @@ function initAutoUpdater() {
 
   const safeCheck = () => {
     if (isShuttingDown) return
-    autoUpdater.checkForUpdates().catch((err: any) => {
+    releaseDownloads.check().catch((err: any) => {
       logToFile(`Update check failed: ${err.message}`)
     })
   }
@@ -858,7 +863,7 @@ ipcMain.handle('update:check', async () => {
     return { status: 'dev' as const, currentVersion }
   }
   try {
-    const result = await autoUpdater.checkForUpdates()
+    const result = await releaseDownloads.check()
     if (!result) {
       return { status: 'up-to-date' as const, currentVersion }
     }
@@ -877,9 +882,7 @@ ipcMain.handle('update:check', async () => {
   }
 })
 
-ipcMain.handle('update:download', async () => {
-  await autoUpdater.downloadUpdate()
-})
+ipcMain.handle('update:download', () => releaseDownloads.download())
 
 ipcMain.handle('update:install', async () => {
   if (installRequested || isShuttingDown || nativeHandoff) return
@@ -1054,13 +1057,13 @@ ipcMain.handle('auth:start', async () => {
             const path = join(root, 'browser.json');
             writeFileSync(path, JSON.stringify(browserData, null, 4));
             
-            getLiveMainWindow()?.webContents.send('py:event', { event: 'auth_complete' });
-            
-            closeTimer = setTimeout(() => {
-              if (!loginWin.isDestroyed()) loginWin.close();
-            }, 1000);
-            
-            resolve({ status: 'ok' });
+            void refreshWatchScope(root, () => authSession.cookies).then(() => {
+              getLiveMainWindow()?.webContents.send('py:event', { event: 'auth_complete' });
+              closeTimer = setTimeout(() => {
+                if (!loginWin.isDestroyed()) loginWin.close();
+              }, 1000);
+              resolve({ status: 'ok' });
+            });
           } catch (e) {
             resolve({ status: 'error', message: 'Failed to save credentials' });
           }

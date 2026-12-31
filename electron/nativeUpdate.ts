@@ -13,7 +13,45 @@ export function updateDirectory(root: string | undefined, job: string | undefine
 
 export function targetVersion(requested: string | undefined, offered: string | undefined) {
   if (!offered || !versionPattern.test(offered)) return 'error'
-  return requested && requested === offered ? 'download' : 'available'
+  if (!requested) return 'available'
+  if (!versionPattern.test(requested)) return 'error'
+  const previous = requested.split('.').map(Number)
+  for (const [i, part] of offered.split('.').map(Number).entries()) {
+    if (part !== previous[i]) return part > previous[i] ? 'download' : 'available'
+  }
+  return 'download'
+}
+
+// Фоновая проверка могла начаться до клика. Дожидаемся ее и запрашиваем свежий манифест.
+export function createUpdateDownloads(updater: AppUpdater, selected: (version: string) => void) {
+  let checking: ReturnType<AppUpdater['checkForUpdates']> | undefined
+  let downloading: Promise<'current' | 'downloaded'> | undefined
+  let downloaded = false
+
+  async function downloadLatest(): Promise<'current' | 'downloaded'> {
+    if (checking) await checking.catch(() => null)
+    const result = await updater.checkForUpdates()
+    if (!result) throw new Error('No update response')
+    if (!result.isUpdateAvailable) return 'current'
+    const version = result.updateInfo.version
+    if (!versionPattern.test(version)) throw new Error('Invalid release version')
+    selected(version)
+    const paths = await updater.downloadUpdate()
+    if (!paths.length) throw new Error('Update download failed')
+    downloaded = true
+    return 'downloaded'
+  }
+
+  return {
+    check() {
+      if (downloading || downloaded) return Promise.resolve(null)
+      return checking ??= updater.checkForUpdates().finally(() => { checking = undefined })
+    },
+    download() {
+      if (downloaded) return Promise.resolve('downloaded' as const)
+      return downloading ??= downloadLatest().finally(() => { downloading = undefined })
+    },
+  }
 }
 
 export function parentAlive(pid: number) {
@@ -56,7 +94,8 @@ export async function prepareUpdate(updater: AppUpdater, directory: string, requ
     writeStatus(directory, action === 'available' ? 'available ' + offered : 'error')
     return false
   }
-  let percent = -1
+  writeStatus(directory, 'progress 0')
+  let percent = 0
   updater.on('download-progress', progress => {
     const next = Math.max(0, Math.min(100, Math.floor(progress.percent)))
     if (!Number.isFinite(next) || next <= percent) return

@@ -122,7 +122,7 @@ class PlaybackCancellation(unittest.TestCase):
         finally:
             nested.set_result((None, None, None))
 
-    def test_electron_keeps_waiting_for_fallback_metadata(self):
+    def test_electron_bounds_wait_for_fallback_metadata(self):
         ctx = SimpleNamespace(call_id='fixture', is_cancelled=lambda: False)
         request = {'videoId': 'abcdefghijk', 'prefetch': True}
         with patch.object(api, '_fast_cooldown_until', float('inf')), \
@@ -133,8 +133,8 @@ class PlaybackCancellation(unittest.TestCase):
             meta = pool.return_value.submit.return_value
             meta.result.return_value = (-12.0, 'watchtime-fixture', 'playback-fixture')
             api.get_stream_url(request, ctx)
-        race.assert_called_once_with('abcdefghijk')
-        meta.result.assert_called_once_with(timeout=10)
+        race.assert_called_once_with('abcdefghijk', retry_route=None, max_wait=6.0)
+        meta.result.assert_called_once_with(timeout=0.25)
         self.assertEqual(reply.call_args.args[0]['watchtimeUrl'], 'watchtime-fixture')
         self.assertEqual(reply.call_args.args[0]['loudness'], -12.0)
         pool.return_value.shutdown.assert_called_once_with(wait=False)

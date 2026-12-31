@@ -34,6 +34,7 @@ from ytmusicapi.navigation import nav
 from ytmusicapi.mixins._utils import get_datestamp
 from backend import catalog, discovery, history, imports, library, local_media, lyrics, yandex
 from backend.context import CommandContext
+from backend.youtube_watch import WatchSession, WatchUnavailable, scoped_profile
 from backend.local_media import _ffmpeg_loudness_i, get_ffmpeg_exe, measure_local_gain_db, measure_loudness_full
 from backend.soundcloud import (
     ScAccessError, ScUnauthorizedError, ScStreamUnavailableError, SoundCloudCommands, _sc_api_url_is_trusted, _sc_extract_track_id,
@@ -1209,6 +1210,19 @@ def _cipher_for(js, js_url):
     return cipher
 
 
+_youtube_watch = WatchSession()
+
+
+def _load_watch_page(video_id):
+    try_load_auth()
+    profile = _auth_data if _auth_type == 'browser' else None
+    headers = scoped_profile(profile, _auth_profile[0] if _auth_profile else None)
+    page = _youtube_watch.load(video_id, headers)
+    if profile is not (_auth_data if _auth_type == 'browser' else None):
+        raise WatchUnavailable('YouTube session changed')
+    return page
+
+
 def _pytubefix_dependencies():
     global _ptf_dependencies
     if _ptf_dependencies is not None:
@@ -1242,8 +1256,15 @@ def _pytubefix_dependencies():
 
             _PtfCipher._extract_xor_branch_nsig_params = staticmethod(_extract_xor_branch_no_newlines)
 
+        class SessionYouTube(YouTube):
+            @property
+            def watch_html(self):
+                if not self._watch_html:
+                    self._watch_html = _load_watch_page(self.video_id)
+                return self._watch_html
+
         _ptf_dependencies = SimpleNamespace(
-            YouTube=YouTube,
+            YouTube=SessionYouTube,
             ptf_extract=ptf_extract,
             _ptf_bot_guard=_ptf_bot_guard,
             _PtfCipher=_PtfCipher,
@@ -1985,7 +2006,10 @@ def check_auth(request, ctx):
 
 def load_auth(request, ctx):
     call_id = ctx.call_id
+    previous = _auth_data
     success = try_load_auth(force=True)
+    if previous != _auth_data:
+        _invalidate_pytubefix_state()
     safe_print({'status': 'ok', 'authenticated': success, 'callId': call_id})
 
 
@@ -2020,6 +2044,7 @@ def logout(request, ctx):
         _auth_type = None
         _auth_profile = None
         _api_cache = None
+    _invalidate_pytubefix_state()
     safe_print({'status': 'ok', 'message': 'Logged out', 'callId': call_id})
 
 
@@ -2400,8 +2425,9 @@ def get_stream_url(request, ctx):
     if playback:
         _check_playback(ctx)
 
+    account = _auth_data
     retry_route = 'visionos' if not playback and skip_fast and request.get('retryRoute') == 'visionos' else None
-    if not prefetch and skip_fast and not retry_route:
+    if not prefetch and skip_fast and not retry_route and not _youtube_watch.retry_after():
         # Renderer получил ошибку воспроизведения (например 403 Format error на WEB_REMIX):
         # сбрасываем кэш pot для этого видео и переводим fast-путь в cooldown после 2 подряд осечек.
         _ptf_pot_cache.pop(video_id, None)
@@ -2464,7 +2490,19 @@ def get_stream_url(request, ctx):
                     safe_print({'status': 'ok', 'url': proxy.register(url), 'loudness': gain,
                                 'videoId': video_id, 'streamExpires': expires, 'callId': call_id})
                     return
-    native_first = native and use_fast
+
+    def watch_limited():
+        delay = _youtube_watch.retry_after()
+        if not delay:
+            return False
+        safe_print({'status': 'error', 'code': 'rate_limited', 'retryAfter': delay,
+                    'message': 'YouTube rate limit reached. Try again later.', 'callId': call_id})
+        return True
+
+    if watch_limited():
+        return
+    # Если аккаунт уже подключен, не начинаем каждый запрос с гостевого клиента.
+    native_first = native and use_fast and not (_auth_type == 'browser' and _auth_data)
     meta_future = None
     meta_finished = threading.Event() if playback and not prefetch else None
     primary_pending = False
@@ -2528,6 +2566,11 @@ def get_stream_url(request, ctx):
             ld, watchtime_url, playback_url = _extract_player_meta(fast_resp)
             if loudness is None and ld is not None:
                 loudness = ld
+
+    if not stream_url and watch_limited():
+        if meta_finished is not None:
+            meta_finished.set()
+        return
 
     if prefetch and not native_first and not stream_url and use_fast and _last_playback_resolver:
         # Используем только уже прогретый резолвер. Полную гонку оставляем явному Play.
@@ -2598,6 +2641,9 @@ def get_stream_url(request, ctx):
 
     if playback:
         _check_playback(ctx)
+    if account is not None and account is not _auth_data:
+        safe_print({'status': 'error', 'message': 'YouTube session changed', 'callId': call_id})
+        return
     if stream_url:
         if native and not prefetch:
             _last_native_route = (video_id, method)
@@ -2611,7 +2657,7 @@ def get_stream_url(request, ctx):
                     **({'streamExpires': expiry} if store is not None else {}),
                     'watchtimeUrl': watchtime_url, 'playbackUrl': playback_url, 'videoId': effective_id,
                     'callId': call_id})
-    else:
+    elif not watch_limited():
         safe_print({'status': 'error', 'message': 'Failed to obtain stream URL', 'callId': call_id})
 
 
