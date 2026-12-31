@@ -1586,21 +1586,18 @@ fn song_row<'a>(
     anim_phase: f32,
     pictures: &impl Fn(&str) -> Option<&'a Picture>,
 ) -> Element<'a, Message> {
-    let base_art = artwork(
+    let loading = active && is_loading;
+    let shade = if active { 0.5 } else if hovered { 0.2 } else { 0.0 };
+    let base_art = artwork_from_pic(
         item.id.as_str(),
+        pictures(item.id.as_str()),
         SONG_COVER_SIZE,
         false,
         SONG_COVER_RADIUS,
         palette,
-        pictures,
+        shade,
     );
-
-    let loading = active && is_loading;
-    let shade = if active { 0.5 } else if hovered { 0.2 } else { 0.0 };
-    let mut cover_layers = stack![
-        base_art,
-        fade_surface(Color::BLACK, SONG_COVER_RADIUS, shade, SONG_COVER_SIZE, SONG_COVER_SIZE),
-    ];
+    let mut cover_layers = stack![base_art];
     if loading {
         cover_layers = cover_layers.push(container(anim::spinner(24.0, palette.accent, anim_phase)).center(SONG_COVER_SIZE));
     } else if active && is_playing && !hovered {
@@ -1812,18 +1809,7 @@ fn artist_aware_artwork<'a>(
     } else {
         pictures(id)
     };
-    artwork_from_pic(id, pic, size, use_cover, radius, palette)
-}
-
-fn artwork<'a>(
-    id: &str,
-    size: f32,
-    use_cover: bool,
-    radius: f32,
-    palette: DeckPalette,
-    pictures: &impl Fn(&str) -> Option<&'a Picture>,
-) -> Element<'a, Message> {
-    artwork_from_pic(id, pictures(id), size, use_cover, radius, palette)
+    artwork_from_pic(id, pic, size, use_cover, radius, palette, 0.0)
 }
 
 fn artwork_from_pic<'a>(
@@ -1833,6 +1819,7 @@ fn artwork_from_pic<'a>(
     use_cover: bool,
     radius: f32,
     palette: DeckPalette,
+    shade: f32,
 ) -> Element<'a, Message> {
     let placeholder = pic.is_none().then(|| {
         container(mini_icon(MiniIcon::Note, palette.text_dim, (size * 0.34).clamp(14.0, 44.0)))
@@ -1852,6 +1839,7 @@ fn artwork_from_pic<'a>(
         placeholder,
         side: size,
         radius,
+        shade,
         motion: crate::animations_enabled(),
     });
 

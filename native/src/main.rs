@@ -849,6 +849,27 @@ enum Phase {
     Failed,
 }
 
+#[derive(Clone, Copy, Default)]
+struct FailureStreak(u8);
+
+impl FailureStreak {
+    fn allow_skip(&mut self) -> bool {
+        self.0 += 1;
+        if self.0 < 3 { return true; }
+        self.0 = 0;
+        false
+    }
+}
+
+#[test]
+fn third_consecutive_failure_stops_until_a_new_start() {
+    let mut failures = FailureStreak::default();
+    assert!(failures.allow_skip());
+    assert!(failures.allow_skip());
+    assert!(!failures.allow_skip());
+    assert!(failures.allow_skip());
+}
+
 fn prefetch_wait(elapsed: Duration) -> Duration {
     Duration::from_millis(900).saturating_sub(elapsed)
 }
@@ -996,6 +1017,7 @@ enum Message {
     CollectionPinDone(CollectionPinRequest, bool),
     CollectionPinFeedback(CollectionPinRequest, Option<catalog::HomeFeedback>),
     Discovery(discovery_view::Message),
+    ChartArtistPortraitLoaded(String, Option<String>),
     ReleasesLoaded(u64, Result<HomePage, String>),
     SoundCloudStationLoaded(u64, u64, Result<Vec<EntityTrack>, String>),
     YandexStationLoaded(u64, u64, u64, Result<catalog::YandexWaveBatch, String>),
@@ -1815,6 +1837,7 @@ struct Deck {
     cache_epoch: u64,
     clearing_cache: bool,
     resolve_retried: bool,
+    consecutive_failures: FailureStreak,
     stream_retried: Option<u64>,
     retry_paused: bool,
     overrides: LocalOverrides,
@@ -2157,6 +2180,7 @@ impl Deck {
             cache_epoch: 0,
             clearing_cache: false,
             resolve_retried: false,
+            consecutive_failures: FailureStreak::default(),
             stream_retried: None,
             retry_paused: false,
             overrides,
@@ -3434,13 +3458,14 @@ impl Deck {
         } else {
             self.recommendations.len()
         };
-        if !force && !queue::should_replenish_suggestions(
+        // Если дальше только треки отключенных сервисов, длина очереди не должна блокировать автоплей.
+        let needs_next = looking_ahead && self.queue.autoplay() && suggestions == 0;
+        if !force && !needs_next && !queue::should_replenish_suggestions(
             self.queue.len(), self.queue.current_index(), suggestions, context, looking_ahead,
         ) {
             return Task::none();
         }
-        let advance = looking_ahead && self.queue.autoplay() && suggestions == 0
-            && !self.wave_autoplay_pending && self.wave_start.is_none();
+        let advance = needs_next && !self.wave_autoplay_pending && self.wave_start.is_none();
         if !force && self.recommendations_loading {
             if advance { self.suggested_advance = Some(self.generation); }
             return Task::none();
@@ -4011,8 +4036,27 @@ impl Deck {
         };
         let tile = ArtworkSize::tile(home_view::CARD_ART, pixel_scale);
         let mut tile_budget = pictures::TILE_CACHE_BYTES;
+        let chart_artist_ids = if self.page == Page::History && self.discovery.history_charts_open {
+            discovery_view::history_chart_artist_ids(&self.discovery, self.prefs.appearance.language)
+        } else {
+            Vec::new()
+        };
+        let portraits = self.discovery.history_chart_portraits.start(&chart_artist_ids);
+        let portrait_job = Task::batch(portraits.into_iter().map(|id| {
+            let request_id = id.clone();
+            Task::perform(async move {
+                tokio::task::spawn_blocking(move || {
+                    use catalog::ArtistProfile;
+                    match entity_state::load_artist_profile(request_id, true, CatalogCall::new()).ok()? {
+                        ArtistProfile::Artist(artist) => artist.artwork,
+                        ArtistProfile::Channel(channel) => channel.artwork,
+                    }
+                }).await.ok().flatten()
+            }, move |url| Message::ChartArtistPortraitLoaded(id.clone(), url))
+        }));
         let ambient_job = Task::batch([
             self.refresh_ambient(), self.prepare_album_blur(), self.refresh_override_badges(false),
+            portrait_job,
         ]);
         if !self.cache.available() {
             return ambient_job;
@@ -4216,6 +4260,13 @@ impl Deck {
             }
             Page::History => {
                 if self.discovery.history_charts_open {
+                    for id in &chart_artist_ids {
+                        let Some(url) = self.discovery.history_chart_portraits.url(id) else { continue; };
+                        let key = discovery_view::chart_portrait_key(id);
+                        if !request_sized(&key, Some(url), None, false, false, ArtworkSize::Row) {
+                            return Task::batch(jobs);
+                        }
+                    }
                     for track in discovery_view::history_chart_artwork(&self.discovery, self.prefs.appearance.language) {
                         if !request!(entity_state::Artwork::track(track)) {
                             return Task::batch(jobs);
@@ -4451,6 +4502,14 @@ impl Deck {
     }
 
     fn begin_at(&mut self, id: QueueEntryId, position: f64) -> Task<Message> {
+        self.start_entry(id, position, FailureStreak::default())
+    }
+
+    fn continue_queue(&mut self, id: QueueEntryId) -> Task<Message> {
+        self.start_entry(id, 0.0, self.consecutive_failures)
+    }
+
+    fn start_entry(&mut self, id: QueueEntryId, position: f64, failures: FailureStreak) -> Task<Message> {
         if qa_driver::live_soundcloud() { return Task::none(); }
         self.suggested_advance = None;
         if !self.wave_start_matches(WaveStartPhase::Playback(self.generation + 1)) {
@@ -4461,6 +4520,7 @@ impl Deck {
         if !self.queue.select(id) {
             return Task::none();
         }
+        self.consecutive_failures = failures;
         self.finish_yandex_station_track(false);
         self.clear_yandex_station_advance();
         if self.discovery.wave_selected_id.as_deref() == Some(wave_curate::STATION_ID)
@@ -5766,7 +5826,60 @@ impl Deck {
             })
     }
 
+    fn next_entry(&mut self, skipping: bool) -> Option<QueueEntryId> {
+        if let Some(next) = self.queue.next_matching(false, |track| self.playable_source(track)) {
+            if !skipping || Some(next) != self.queue.current_id() {
+                return Some(next);
+            }
+        }
+        if !self.queue.autoplay() { return None; }
+        let current = self.track().map(|track| track.id.as_str());
+        let index = self.recommendations.iter().position(|track|
+            (!skipping || Some(track.id.as_str()) != current) && self.playable_source(track))?;
+        let next = self.recommendations.remove(index);
+        self.recommendations.retain(|track| track.id != next.id);
+        Some(self.queue.append(next))
+    }
+
+    fn fail_track(&mut self, error: String) -> Task<Message> {
+        let active = self.phase == Phase::Playing || (self.phase == Phase::Loading && !self.retry_paused);
+        let blocked = stream_resolve::blocks_advance(&error);
+        let lang = self.prefs.appearance.language;
+        let error = if error == "rate_limited" {
+            match lang {
+                Language::En => "Request limit reached. Try again later.",
+                Language::Ru => "Слишком много запросов. Попробуйте позже.",
+            }.to_owned()
+        } else { error };
+        self.fail(error);
+        if !active || blocked || self.discovery.wave_curate_building || self.wave_start.is_some() {
+            return Task::none();
+        }
+        // Считаем треки после всех повторов. Ответ с URL еще не означает, что звук пошел.
+        let advance = self.consecutive_failures.allow_skip();
+        let next = if advance { self.next_entry(true) } else { None };
+        let suggestions = if advance && next.is_none() && self.queue.autoplay() {
+            self.finish_yandex_station_track(false);
+            self.fetch_queue_recommendations(false, true)
+        } else { Task::none() };
+        let skipping = next.is_some() || self.suggested_advance == Some(self.generation) || self.yandex_station_waiting();
+        if let Some(track) = self.track() {
+            let title = &track.title;
+            let toast = match (lang, skipping) {
+                (Language::En, true) => format!("Track \"{title}\" is unavailable, skipping to next"),
+                (Language::En, false) => format!("Could not play \"{title}\""),
+                (Language::Ru, true) => format!("Трек «{title}» недоступен, включаем следующий"),
+                (Language::Ru, false) => format!("Не удалось воспроизвести «{title}»"),
+            };
+            self.show_toast(ui::ToastKind::Error, toast);
+        }
+        if let Some(next) = next { return self.continue_queue(next); }
+        suggestions
+    }
+
     fn fail(&mut self, error: String) {
+        self.suggested_advance = None;
+        self.clear_yandex_station_advance();
         let _ = self.finish_wave_start(WaveStartPhase::Playback(self.generation));
         self.save_listening();
         self.pending_generation = None;
@@ -8697,6 +8810,12 @@ impl Deck {
                     }
                 }
             }
+            Message::ChartArtistPortraitLoaded(id, url) => {
+                self.discovery.history_chart_portraits.finish(id, url);
+                if self.page == Page::History && self.discovery.history_charts_open {
+                    return self.fetch_pictures();
+                }
+            }
             Message::Discovery(msg) => match msg {
                 discovery_view::Message::SwitchReleasesSource(src) => {
                     if self.discovery.releases_source != src {
@@ -9013,6 +9132,7 @@ impl Deck {
                     if state.history_charts_open {
                         state.history_chart_period = discovery_view::HistoryChartPeriod::All;
                         state.history_chart_metric = discovery_view::HistoryChartMetric::Artists;
+                        state.history_chart_portraits.reopen();
                         return self.fetch_pictures();
                     }
                 }
@@ -10163,13 +10283,8 @@ impl Deck {
                     }
                 }
                 if self.suggested_advance == Some(self.generation) {
-                    if let Some(next) = self.queue.next_matching(false, |track| self.playable_source(track)) {
-                        return self.begin(next);
-                    }
-                    if let Some(index) = self.recommendations.iter().position(|track| self.playable_source(track)) {
-                        let track = self.recommendations.remove(index);
-                        let entry = self.queue.append(track);
-                        return self.begin(entry);
+                    if let Some(next) = self.next_entry(self.phase == Phase::Failed) {
+                        return self.continue_queue(next);
                     }
                     if completed { self.suggested_advance = None; }
                 }
@@ -10520,7 +10635,7 @@ impl Deck {
                                 self.pending_generation = Some(id);
                                 return self.resolve(false);
                             }
-                            self.fail(e);
+                            return self.fail_track(e);
                         }
                     }
                 } else if remote
@@ -10591,10 +10706,11 @@ impl Deck {
                 }
             }
             Message::Audio(Audio::State { generation: id, seek, playing, position, duration })
-                if self.generation == id && self.seek_nonce == seek =>
+                if self.generation == id && self.seek_nonce == seek && self.phase != Phase::Failed =>
             {
                 self.update_yandex_station_clock(id, position, playing);
                 let phase = if playing {
+                    self.consecutive_failures = FailureStreak::default();
                     Phase::Playing
                 } else {
                     Phase::Paused
@@ -10664,7 +10780,7 @@ impl Deck {
                 }
             }
             Message::Audio(Audio::End { generation, seek })
-                if self.generation == generation && self.seek_nonce == seek =>
+                if self.generation == generation && self.seek_nonce == seek && self.phase != Phase::Failed =>
             {
                 self.buffered = None;
                 self.finish_yandex_station_track(true);
@@ -10699,7 +10815,7 @@ impl Deck {
                 self.sync_media(false);
                 return suggestions;
             }
-            Message::Audio(Audio::Error(id, e)) if self.generation == id => {
+            Message::Audio(Audio::Error(id, e)) if self.generation == id && self.phase != Phase::Failed => {
                 self.buffered = None;
                 if self.override_playback == Some((id, OverridePlayback::Loaded)) {
                     self.override_playback = Some((id, OverridePlayback::Unavailable));
@@ -10714,7 +10830,7 @@ impl Deck {
                     }
                 }
                 self.seeking = false;
-                self.fail(e.message);
+                return self.fail_track(e.message);
             }
             Message::Audio(Audio::SettingsError(e)) => {
                 self.notice = Some(format!("Could not save preview settings: {e}"));
@@ -10762,16 +10878,9 @@ impl Deck {
                 self.sync_media(false);
             }
             Message::Next => {
-                if let Some(next) = self.queue.next_matching(false, |track| self.playable_source(track)) {
+                self.consecutive_failures = FailureStreak::default();
+                if let Some(next) = self.next_entry(false) {
                     return self.begin(next);
-                }
-                if self.queue.autoplay() {
-                    if let Some(next_rec) = self.recommendations.iter().find(|r| self.playable_source(r)).cloned() {
-                        let next_id = next_rec.id.clone();
-                        self.recommendations.retain(|r| r.id != next_id);
-                        let entry = self.queue.append(next_rec);
-                        return self.begin(entry);
-                    }
                 }
                 self.finish_yandex_station_track(false);
                 let suggestions = self.fetch_queue_recommendations(false, true);

@@ -251,7 +251,7 @@ impl Deck {
         }
         if let Some(first) = first {
             self.discovery.wave_error = None;
-            if advance && self.queue.autoplay() { return self.begin(first); }
+            if advance && self.queue.autoplay() { return self.continue_queue(first); }
             self.revision += 1;
             self.save_queue();
             return self.fetch_pictures();

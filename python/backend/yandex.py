@@ -578,6 +578,8 @@ def _resolve_plain_yandex_stream(token, track_id):
         return None
     headers = {'Authorization': f'OAuth {token}'}
     r = requests.get(f'https://api.music.yandex.net/tracks/{track_id}/download-info', headers=headers, timeout=10)
+    if r.status_code in (401, 429):
+        r.raise_for_status()
     if r.status_code != 200:
         return None
     infos = (r.json() or {}).get('result') or []
@@ -589,6 +591,8 @@ def _resolve_plain_yandex_stream(token, track_id):
         return None
     sep = '&' if '?' in info_url else '?'
     r2 = requests.get(f'{info_url}{sep}format=json', headers=headers, timeout=10)
+    if r2.status_code == 429:
+        r2.raise_for_status()
     if r2.status_code != 200:
         return None
     data = r2.json() or {}
@@ -614,6 +618,9 @@ def yandex_stream_url(request, ctx):
             plain = None
             try:
                 plain = _resolve_plain_yandex_stream(getattr(client, 'token', None), track_id)
+            except requests.HTTPError as error:
+                if error.response is not None and error.response.status_code in (401, 429):
+                    raise
             except Exception as pe:
                 print(f"[warn] yandex_stream_url plain failed for {track_id}: {pe}", file=sys.stderr)
             if plain and plain.get('url'):
@@ -641,8 +648,14 @@ def yandex_stream_url(request, ctx):
                     'codec': best.codec,
                 })
     except Exception as e:
-        print(f"[error] yandex_stream_url: {e}", file=sys.stderr)
-        ctx.emit({'status': 'error', 'message': str(e)})
+        status = getattr(getattr(e, 'response', None), 'status_code', None)
+        if status == 429 or '(429):' in str(e):
+            ctx.emit({'status': 'error', 'code': 'rate_limited', 'message': 'HTTP 429'})
+        elif status == 401 or type(e).__name__ == 'UnauthorizedError':
+            ctx.emit({'status': 'error', 'message': 'not authenticated'})
+        else:
+            print(f"[error] yandex_stream_url: {type(e).__name__}", file=sys.stderr)
+            ctx.emit({'status': 'error', 'message': str(e)})
 
 
 def yandex_artist(request, ctx):

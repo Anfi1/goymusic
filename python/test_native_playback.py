@@ -171,7 +171,38 @@ class NativePlayback(unittest.TestCase):
         self.assertEqual(self.emit.call_args.args[0]['loudness'], 1.5)
 
 
+class ChartPortrait(unittest.TestCase):
+    def test_only_header_is_needed_for_a_chart(self):
+        youtube = Mock()
+        ctx = SimpleNamespace(emit=Mock(), get_api=lambda: youtube)
+        thumbnails = [{'url': 'small'}, {'url': 'large'}]
+        for header in ['musicImmersiveHeaderRenderer', 'musicVisualHeaderRenderer']:
+            youtube._send_request.return_value = {'header': {header: {
+                'thumbnail': {'musicThumbnailRenderer': {'thumbnail': {'thumbnails': thumbnails}}}
+            }}}
+            api.catalog.get_artist({'artistId': 'UC' + 'a' * 22, 'portraitOnly': True}, ctx)
+            self.assertEqual(ctx.emit.call_args.args[0]['thumbUrl'], 'large')
+        self.assertEqual(youtube._send_request.call_count, 2)
+        youtube.get_artist.assert_not_called()
+
+
 class NativeYandex(unittest.TestCase):
+    def test_stream_limit_and_disconnected_account_do_not_try_a_second_route(self):
+        import requests
+        client = Mock()
+        ctx = SimpleNamespace(emit=Mock(), get_yandex_client=lambda: client)
+        for status in (429, 401):
+            response = requests.Response()
+            response.status_code = status
+            with patch.object(api.yandex.requests, 'get', return_value=response):
+                api.yandex.yandex_stream_url({'yandexId': '42'}, ctx)
+            reply = ctx.emit.call_args.args[0]
+            if status == 429:
+                self.assertEqual(reply['code'], 'rate_limited')
+            else:
+                self.assertEqual(reply['message'], 'not authenticated')
+        client.tracks_download_info.assert_not_called()
+
     def test_imports_yandex_only_electron_profile_and_respects_local_logout(self):
         account = SimpleNamespace(me=SimpleNamespace(account=object()))
         with tempfile.TemporaryDirectory() as root:

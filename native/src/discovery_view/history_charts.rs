@@ -1,5 +1,6 @@
 use super::*;
 use iced::widget::column;
+use std::collections::{HashSet, VecDeque};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 const COLORS: [(u8, u8, u8); 8] = [
@@ -12,6 +13,45 @@ const ROTATION: f32 = -FRAC_PI_2 - std::f32::consts::FRAC_PI_3;
 const GAP: f32 = 3.0 * TAU / 360.0;
 const MIN_SWEEP: f32 = 0.5 * TAU / 360.0;
 const DAY_MS: u64 = 86_400_000;
+const PORTRAIT_CACHE_LIMIT: usize = 128;
+const PORTRAIT_REQUEST_LIMIT: usize = 4;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChartPortraits {
+    pending: HashSet<String>,
+    resolved: VecDeque<(String, Option<String>)>,
+}
+
+impl ChartPortraits {
+    pub(crate) fn start(&mut self, ids: &[String]) -> Vec<String> {
+        let mut requests = Vec::new();
+        for id in ids {
+            if let Some(position) = self.resolved.iter().position(|(key, _)| key == id) {
+                if let Some(entry) = self.resolved.remove(position) {
+                    self.resolved.push_front(entry);
+                }
+            } else if self.pending.len() < PORTRAIT_REQUEST_LIMIT && self.pending.insert(id.clone()) {
+                requests.push(id.clone());
+            }
+        }
+        requests
+    }
+
+    pub(crate) fn finish(&mut self, id: String, url: Option<String>) {
+        if self.pending.remove(&id) {
+            self.resolved.push_front((id, url));
+            self.resolved.truncate(PORTRAIT_CACHE_LIMIT);
+        }
+    }
+
+    pub(crate) fn reopen(&mut self) {
+        self.resolved.retain(|(_, url)| url.is_some());
+    }
+
+    pub(crate) fn url(&self, id: &str) -> Option<&str> {
+        self.resolved.iter().find(|(key, _)| key == id)?.1.as_deref()
+    }
+}
 
 #[derive(Debug)]
 struct ChartItem {
@@ -247,6 +287,19 @@ pub fn history_chart_artwork(state: &DiscoveryState, lang: Language) -> Vec<&Tra
         .or_else(|| item.track(&state.history).map(|track| &track.track))).collect()
 }
 
+pub(crate) fn history_chart_artist_ids(state: &DiscoveryState, lang: Language) -> Vec<String> {
+    if state.history_chart_metric != HistoryChartMetric::Artists {
+        return Vec::new();
+    }
+    chart_summary(state, history_now(), lang).items.iter()
+        .filter_map(|item| item.group.as_ref()?.0.clone())
+        .collect()
+}
+
+pub(crate) fn chart_portrait_key(id: &str) -> String {
+    format!("history-artist:{id}")
+}
+
 #[derive(Clone, Copy)]
 pub struct ChartPlayback<'a> {
     pub track_id: Option<&'a str>,
@@ -379,10 +432,10 @@ pub fn history_charts<'a>(
             .height(legend_height), false)]
             .spacing(24).align_y(Alignment::Center).width(FillLen).into()
     };
-    let inner = column![header, separator, metrics, content].spacing(16).width(FillLen);
-    let dialog = container(crate::wheel_scroll::smooth(scrollable(inner)
-        .direction(thin_vertical_direction())
-        .style(move |theme, status| deck_scroll_style(theme, status, p)), false))
+    let body = column![metrics, content].spacing(16).width(FillLen);
+    let body = crate::wheel_scroll::smooth(scrollable(body)
+        .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::hidden())), false);
+    let dialog = container(column![header, separator, body].spacing(16).width(FillLen))
         .max_height(max_height)
         .width(modal_width)
         .padding(padding)
@@ -444,6 +497,25 @@ fn fitted(value: String, size: f32, font: Font, color: Color) -> Element<'static
     })
 }
 
+fn legend_picture<'a>(
+    item: &ChartItem,
+    entries: &[HistoryEntry],
+    metric: HistoryChartMetric,
+    pictures: &impl Fn(&str) -> Option<&'a Picture>,
+) -> Option<&'a Picture> {
+    let track = item.track(entries)?;
+    let entity = match metric {
+        HistoryChartMetric::Artists => first(&track.artist_ids).and_then(|id|
+            pictures(&chart_portrait_key(id))
+                .or_else(|| pictures(&format!("artist-circle:{id}")))
+                .or_else(|| pictures(id))),
+        HistoryChartMetric::Albums => track.album_id.as_deref().and_then(pictures),
+        HistoryChartMetric::Tracks => None,
+    };
+    entity.or_else(|| pictures(&track.track.id))
+        .or_else(|| item.cover(entries).and_then(|cover| pictures(&cover.id)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn legend_item<'a>(item: &ChartItem, entries: &[HistoryEntry], index: usize, total: u64, metric: HistoryChartMetric,
     selected: Option<usize>, narrow: bool, compact: bool, p: DeckPalette, lang: Language,
@@ -455,16 +527,7 @@ fn legend_item<'a>(item: &ChartItem, entries: &[HistoryEntry], index: usize, tot
     let marker = container(Space::new().width(if compact { 6 } else if narrow { 8 } else { 10 }).height(44))
         .style(move |_| container::Style { background: Some(ink.into()), border: border::rounded(10),
             ..Default::default() });
-    let cover = item.track(entries).and_then(|track| {
-        let entity = match metric {
-            HistoryChartMetric::Artists => first(&track.artist_ids).and_then(|id|
-                pictures(&format!("artist-circle:{id}")).or_else(|| pictures(id))),
-            HistoryChartMetric::Albums => track.album_id.as_deref().and_then(pictures),
-            HistoryChartMetric::Tracks => None,
-        };
-        entity.or_else(|| pictures(&track.track.id))
-            .or_else(|| item.cover(entries).and_then(|cover| pictures(&cover.id)))
-    });
+    let cover = legend_picture(item, entries, metric, pictures);
     let cover = artwork_from_pic(cover, if compact { 36.0 } else if narrow { 40.0 } else { 48.0 },
         false, if narrow { 4.0 } else { 5.0 }, p);
     let name_size = if compact { 14.0 } else { 16.0 };
@@ -762,6 +825,71 @@ mod tests {
             HistoryChartMetric::Artists, 0, Language::En);
         assert_eq!(groups[0].track(&entries).unwrap().track.id, "first");
         assert_eq!(groups[0].cover(&entries).unwrap().id, "second");
+    }
+
+    #[test]
+    fn artist_legend_prefers_the_profile_portrait_and_falls_back_to_the_cover() {
+        fn picture() -> Picture {
+            let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+            Picture {
+                cover: handle.clone(), thumbnail: handle.clone(), ambient: handle,
+                has_cover: true, cover_rgb: None,
+            }
+        }
+
+        let entries = [entry("song", "Album", 60, 0)];
+        let groups = aggregate(&entries, HistoryChartPeriod::All, HistoryChartMetric::Artists, 0, Language::En);
+        let portrait = picture();
+        let cover = picture();
+        let pictures = |key: &str| match key {
+            "history-artist:artist-id" => Some(&portrait),
+            "song" => Some(&cover),
+            _ => None,
+        };
+        let item = &groups.items[0];
+        assert!(std::ptr::eq(
+            legend_picture(item, &entries, HistoryChartMetric::Artists, &pictures).unwrap(),
+            &portrait,
+        ));
+        assert!(std::ptr::eq(
+            legend_picture(item, &entries, HistoryChartMetric::Tracks, &pictures).unwrap(),
+            &cover,
+        ));
+        let only_cover = |key: &str| (key == "song").then_some(&cover);
+        assert!(std::ptr::eq(
+            legend_picture(item, &entries, HistoryChartMetric::Artists, &only_cover).unwrap(),
+            &cover,
+        ));
+    }
+
+    #[test]
+    fn portrait_candidates_follow_the_selected_period_and_metric() {
+        let mut state = DiscoveryState::default();
+        let mut recent = entry("recent", "Album", 60, history_now());
+        recent.track.artist_ids = vec![Some("recent-artist".into()), Some("other-credit".into())];
+        state.replace_history(vec![recent, entry("old", "Album", 30, 0)]);
+        assert_eq!(history_chart_artist_ids(&state, Language::En), ["recent-artist", "artist-id"]);
+        state.history_chart_period = HistoryChartPeriod::Week;
+        assert_eq!(history_chart_artist_ids(&state, Language::En), ["recent-artist"]);
+        state.history_chart_metric = HistoryChartMetric::Tracks;
+        assert!(history_chart_artist_ids(&state, Language::En).is_empty());
+        state.history_chart_metric = HistoryChartMetric::Artists;
+        assert_eq!(history_chart_artist_ids(&state, Language::En), ["recent-artist"]);
+    }
+
+    #[test]
+    fn portrait_requests_deduplicate_and_retry_misses_on_reopen() {
+        let mut portraits = ChartPortraits::default();
+        let ids: Vec<_> = (0..5).map(|id| id.to_string()).collect();
+        assert_eq!(portraits.start(&ids), ids[..4]);
+        assert!(portraits.start(&ids).is_empty());
+        portraits.finish(ids[0].clone(), Some("https://example.test/portrait.png".into()));
+        portraits.finish(ids[1].clone(), None);
+        assert_eq!(portraits.start(&ids), ids[4..]);
+        assert_eq!(portraits.url("0"), Some("https://example.test/portrait.png"));
+        assert!(portraits.start(&ids).is_empty());
+        portraits.reopen();
+        assert_eq!(portraits.start(&ids), ids[1..2]);
     }
 
     #[test]

@@ -3860,10 +3860,11 @@ impl Deck {
             style
         });
 
+        let bottom = if self.notice.is_some() { 156.0 } else { 100.0 };
         container(pill)
             .width(Fill)
             .height(Fill)
-            .padding(Padding { top: 0.0, right: 0.0, bottom: (100.0 - slide_y).max(0.0), left: 0.0 })
+            .padding(Padding { top: 0.0, right: 0.0, bottom: (bottom - slide_y).max(0.0), left: 0.0 })
             .center_x(Fill)
             .align_bottom(Fill)
             .into()

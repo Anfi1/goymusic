@@ -26,6 +26,7 @@ use crate::pictures::Picture;
 mod wave_scroll;
 mod history_charts;
 pub use history_charts::{history_chart_artwork, history_charts, ChartPlayback};
+pub(crate) use history_charts::{chart_portrait_key, history_chart_artist_ids};
 mod history_virtual;
 use history_virtual::{HistoryRow, HistoryRows, ObserveHistory};
 pub use history_virtual::HistoryViewport;
@@ -770,6 +771,7 @@ pub struct DiscoveryState {
     history_data_revision: u64,
     history_listening_revision: u64,
     history_chart_cache: RefCell<Option<history_charts::ChartCache>>,
+    pub(crate) history_chart_portraits: history_charts::ChartPortraits,
     history_index: RefCell<Option<HistoryIndexCache>>,
     pub history_viewports: HashMap<u64, HistoryViewport>,
     pub history_charts_open: bool,
@@ -841,6 +843,7 @@ impl Default for DiscoveryState {
             history_data_revision: 0,
             history_listening_revision: 0,
             history_chart_cache: RefCell::new(None),
+            history_chart_portraits: history_charts::ChartPortraits::default(),
             history_index: RefCell::new(None),
             history_viewports: HashMap::new(),
             history_charts_open: false,

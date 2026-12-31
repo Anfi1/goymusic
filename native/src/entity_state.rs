@@ -74,6 +74,14 @@ fn soundcloud_entity_request(id: &str, kind: SoundCloudEntityKind) -> Result<Opt
     Ok(None)
 }
 
+pub(crate) fn load_artist_profile(id: String, portrait_only: bool, call: CatalogCall) -> Result<ArtistProfile, String> {
+    if let Some(url) = soundcloud_entity_request(&id, SoundCloudEntityKind::Artist)? {
+        catalog::get_soundcloud_artist(url, call)
+    } else {
+        catalog::get_artist(id, portrait_only, call)
+    }
+}
+
 impl Request {
     pub fn identity(&self) -> Identity {
         match self {
@@ -101,13 +109,7 @@ impl Request {
                     catalog::get_album(id, call)
                 }
             }).map(ResponseData::Album),
-            Self::Artist { id, call, .. } => soundcloud_entity_request(&id, SoundCloudEntityKind::Artist).and_then(|url| {
-                if let Some(url) = url {
-                    catalog::get_soundcloud_artist(url, call)
-                } else {
-                    catalog::get_artist(id, call)
-                }
-            }).map(ResponseData::Artist),
+            Self::Artist { id, call, .. } => load_artist_profile(id, false, call).map(ResponseData::Artist),
             Self::Songs { browse_id, params, continuation, releases, call, .. } => {
                 let fetch = if releases { catalog::get_artist_releases } else { catalog::get_artist_songs };
                 fetch(browse_id, params, continuation, call).map(ResponseData::Songs)

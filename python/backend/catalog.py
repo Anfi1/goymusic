@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 from requests.exceptions import RequestException
 from ytmusicapi.exceptions import YTMusicError
 from ytmusicapi.navigation import (
-    CAROUSEL_TITLE, NAVIGATION_BROWSE_ID, SECTION_LIST, SINGLE_COLUMN_TAB, TITLE, TITLE_TEXT, nav,
+    CAROUSEL_TITLE, NAVIGATION_BROWSE_ID, SECTION_LIST, SINGLE_COLUMN_TAB, THUMBNAILS, TITLE, TITLE_TEXT, nav,
 )
 from ytmusicapi.parsers._utils import parse_duration
 
@@ -169,6 +169,14 @@ def get_artist(request, ctx):
     # Creator pages have a visual header, unlike an official artist's immersive
     # header. A network failure or a broken artist parser is not a channel.
     header = raw_response.get('header') or {}
+    if request.get('portraitOnly') is True:
+        # Чартам достаточно шапки из первого ответа, без дискографии и списка видео.
+        artist = header.get('musicImmersiveHeaderRenderer') or header.get('musicVisualHeaderRenderer') or {}
+        photos = nav(artist, THUMBNAILS, True) or []
+        ctx.emit({'status': 'ok', 'channelId': artist_id,
+                  'name': nav(artist, TITLE_TEXT, True) or artist_id,
+                  'thumbUrl': photos[-1].get('url') if photos else None})
+        return
     if (youtube_channel.CHANNEL_ID.fullmatch(artist_id or '') and 'musicVisualHeaderRenderer' in header
             and 'musicImmersiveHeaderRenderer' not in header):
         ctx.emit({'status': 'ok', **youtube_channel.channel_profile(artist_id, header['musicVisualHeaderRenderer'])})

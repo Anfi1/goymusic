@@ -4,6 +4,25 @@ pub fn retryable_failure(error: &str) -> bool {
     matches!(error, "Failed to obtain stream URL" | "Catalog disconnected")
 }
 
+pub fn blocks_advance(error: &str) -> bool {
+    matches!(error, "rate_limited" | "HTTP 429" | "YouTube rate limit reached. Try again later."
+        | "SoundCloud rate limit reached. Try again later." | "Connect a SoundCloud account"
+        | crate::sc_auth::UNAUTHORIZED | "not authenticated")
+}
+
+#[test]
+fn provider_limits_and_missing_sessions_are_not_track_failures() {
+    for reason in ["rate_limited", "HTTP 429", "Connect a SoundCloud account",
+        crate::sc_auth::UNAUTHORIZED, "not authenticated", "SoundCloud rate limit reached. Try again later."]
+    {
+        assert!(blocks_advance(reason));
+        assert!(!retryable_failure(reason));
+    }
+    for reason in ["Video unavailable", "Failed to obtain stream URL", "Audio stream timed out", "HTTP 403"] {
+        assert!(!blocks_advance(reason));
+    }
+}
+
 #[test]
 fn retry_temporary_stream_failures_only() {
     assert!(retryable_failure("Failed to obtain stream URL"));

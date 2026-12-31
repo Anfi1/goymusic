@@ -52,6 +52,7 @@ impl Fade {
 struct State {
     id: u64,
     fade: Fade,
+    shade: crate::anim::Motion,
 }
 
 pub(super) struct ArtworkFade<'a> {
@@ -60,6 +61,7 @@ pub(super) struct ArtworkFade<'a> {
     pub placeholder: Option<Element<'a, Message>>,
     pub side: f32,
     pub radius: f32,
+    pub shade: f32,
     pub motion: bool,
 }
 
@@ -72,6 +74,7 @@ impl Widget<Message, Theme, Renderer> for ArtworkFade<'_> {
         tree::State::new(State {
             id: self.id,
             fade: Fade::new(self.handle.is_some(), self.motion),
+            shade: crate::anim::Motion::at(self.shade),
         })
     }
 
@@ -83,6 +86,7 @@ impl Widget<Message, Theme, Renderer> for ArtworkFade<'_> {
         let state = tree.state.downcast_mut::<State>();
         if state.id != self.id {
             state.id = self.id;
+            state.shade = crate::anim::Motion::at(self.shade);
             state.fade = Fade::new(self.handle.is_some(), self.motion);
         } else if matches!(state.fade, Fade::Waiting) && self.handle.is_some() {
             state.fade.observe(true, self.motion, Instant::now());
@@ -119,8 +123,10 @@ impl Widget<Message, Theme, Renderer> for ArtworkFade<'_> {
         viewport: &Rectangle,
     ) {
         if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
-            let fading = tree.state.downcast_mut::<State>().fade.step(*now);
-            if fading && self.handle.is_some() && viewport.intersection(&layout.bounds()).is_some() {
+            let state = tree.state.downcast_mut::<State>();
+            let fading = state.fade.step(*now) && self.handle.is_some();
+            let shading = state.shade.step(*now, self.shade, if self.motion { FADE_DURATION.as_secs_f32() } else { 0.0 });
+            if (fading || shading) && viewport.intersection(&layout.bounds()).is_some() {
                 shell.request_redraw();
             }
         }
@@ -136,14 +142,28 @@ impl Widget<Message, Theme, Renderer> for ArtworkFade<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        use iced::advanced::Renderer as _;
+        if viewport.intersection(&layout.bounds()).is_none() { return; }
+        let state = tree.state.downcast_ref::<State>();
+        let shade = state.shade.value.clamp(0.0, 1.0);
+        if let Some(placeholder) = &self.placeholder {
+            placeholder.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        }
+        // Затемняем саму текстуру. У отдельной маски Canvas другое сглаживание на краях.
+        let opacity = if self.handle.is_some() { state.fade.opacity() * (1.0 - shade) } else { 0.0 };
+        if shade > 0.0 {
+            let black = (shade / (1.0 - opacity)).min(1.0);
+            renderer.fill_quad(renderer::Quad {
+                bounds: layout.bounds(),
+                border: iced::border::rounded(self.radius),
+                ..Default::default()
+            }, iced::Color::from_rgba(0.0, 0.0, 0.0, black));
+        }
         if let Some(handle) = self.handle {
-            let opacity = tree.state.downcast_ref::<State>().fade.opacity();
-            if opacity > 0.0 && viewport.intersection(&layout.bounds()).is_some() {
+            if opacity > 0.0 {
                 image::draw(renderer, layout, handle, None, self.radius.into(), ContentFit::Cover,
                     image::FilterMethod::default(), iced::Rotation::default(), opacity, 1.0);
             }
-        } else if let Some(placeholder) = &self.placeholder {
-            placeholder.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
         }
     }
 }

@@ -217,6 +217,7 @@ struct Status {
     duration_bits: AtomicU64,
     measured: Mutex<Option<f64>>,
     retry_stream: AtomicBool,
+    rate_limited: AtomicBool,
     meter_unavailable: AtomicBool,
     error: Mutex<Option<PlaybackError>>,
 }
@@ -310,7 +311,11 @@ fn read_header(mut stderr: impl Read, status: &Status) {
                         last_update = elapsed;
                     }
                 }
-                if stream_error_can_retry(&line[..len]) {
+                if (line[..len].starts_with(b"[http @ ") || line[..len].starts_with(b"[https @ "))
+                    && line[..len].windows(b"HTTP error 429".len()).any(|s| s == b"HTTP error 429")
+                {
+                    status.rate_limited.store(true, Ordering::Relaxed);
+                } else if stream_error_can_retry(&line[..len]) {
                     status.retry_stream.store(true, Ordering::Relaxed);
                 }
                 len = 0;
@@ -529,6 +534,8 @@ impl Decoder {
             if exit.is_ok() { let _ = metadata.join(); }
             if status.cancel.load(Ordering::Acquire) { return; }
             let error = match (result, exit) {
+                (_, Ok(s)) if remote && !s.success() && status.rate_limited.load(Ordering::Relaxed) =>
+                    PlaybackError::terminal("rate_limited"),
                 (Err(e), _) => PlaybackError::terminal(format!("Read decoded audio: {e}")),
                 (Ok(_), Err(e)) => PlaybackError::terminal(format!("Wait for FFmpeg: {e}")),
                 (Ok(0), Ok(s)) if s.success() && offset == 0.0 =>
@@ -1225,6 +1232,16 @@ mod tests {
         mixer.render(&mut output, None);
         assert!((output[0] - 0.891_250_9).abs() < 0.0001);
         assert!((output[0] + 2.0 * output[1]).abs() < 0.0001);
+    }
+
+    #[test]
+    fn ffmpeg_rate_limit_requires_http_diagnostics() {
+        let status = Status::default();
+        read_header(&b"  title : HTTP error 429\n"[..], &status);
+        assert!(!status.rate_limited.load(Ordering::Relaxed));
+        read_header(&b"[https @ 0x1234] HTTP error 429 Too Many Requests\n"[..], &status);
+        assert!(status.rate_limited.load(Ordering::Relaxed));
+        assert!(!status.retry_stream.load(Ordering::Relaxed));
     }
 
     #[test]

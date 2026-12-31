@@ -817,7 +817,12 @@ enum Operation {
     #[serde(rename = "get_track_info")]
     TrackInfo { #[serde(rename = "videoId")] id: String, compact: bool },
     #[serde(rename = "get_artist")]
-    Artist { #[serde(rename = "artistId")] id: String },
+    Artist {
+        #[serde(rename = "artistId")]
+        id: String,
+        #[serde(rename = "portraitOnly", skip_serializing_if = "std::ops::Not::not")]
+        portrait_only: bool,
+    },
     #[serde(rename = "get_artist_songs")]
     ArtistSongs {
         #[serde(rename = "browseId")]
@@ -1298,7 +1303,7 @@ impl Reply {
             Some("ok") => Ok(self),
             Some("unauthorized") => Err(crate::sc_auth::UNAUTHORIZED.into()),
             Some("error") => match self.code.as_ref().and_then(serde_json::Value::as_str) {
-                Some(code @ ("cancelled" | "timeout" | "browser_unavailable")) => Err(code.to_owned()),
+                Some(code @ ("cancelled" | "timeout" | "browser_unavailable" | "rate_limited")) => Err(code.to_owned()),
                 _ => Err(self.message.filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "Catalog request failed".into())),
             },
@@ -2351,9 +2356,9 @@ pub(crate) fn get_track_artist_credit(video_id: String, name: String, call: Cata
 }
 
 /// Loads either an official artist profile or a creator channel profile.
-pub fn get_artist(artist_id: String, call: CatalogCall) -> Result<ArtistProfile, String> {
+pub fn get_artist(artist_id: String, portrait_only: bool, call: CatalogCall) -> Result<ArtistProfile, String> {
     if artist_id.trim().is_empty() { return Err("Missing artist ID".into()); }
-    rpc(Operation::Artist { id: artist_id }, Duration::from_secs(45), &call)?.into_artist()
+    rpc(Operation::Artist { id: artist_id, portrait_only }, Duration::from_secs(45), &call)?.into_artist()
 }
 
 /// Loads artist songs, videos or discography items, optionally from a continuation token.
@@ -4181,6 +4186,14 @@ mod tests {
     }
 
     #[test]
+    fn rate_limit_survives_a_localized_backend_message() {
+        let reply: Reply = serde_json::from_value(serde_json::json!({
+            "status": "error", "code": "rate_limited", "message": "Повторите позже", "retryAfter": 60
+        })).unwrap();
+        assert_eq!(reply.check().err().as_deref(), Some("rate_limited"));
+    }
+
+    #[test]
     fn sign_in_failures_keep_their_reason_across_rpc() {
         use crate::sc_auth::SignInIssue;
         for (code, expected) in [
@@ -4461,7 +4474,7 @@ mod tests {
         assert_eq!(serde_json::to_value(album).unwrap(), serde_json::json!({
             "command": "get_album", "albumId": "MPRE1", "callId": 22
         }));
-        let artist = Request { id: 23, operation: Operation::Artist { id: "UC1".into() } };
+        let artist = Request { id: 23, operation: Operation::Artist { id: "UC1".into(), portrait_only: false } };
         assert_eq!(serde_json::to_value(artist).unwrap(), serde_json::json!({
             "command": "get_artist", "artistId": "UC1", "callId": 23
         }));
