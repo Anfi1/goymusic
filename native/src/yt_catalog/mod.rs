@@ -55,8 +55,10 @@ pub(super) fn guest_allowed(
     data: &std::path::Path,
 ) -> Result<bool, String> {
     let no_worker = no_session(call)?;
-    Ok(crate::offline_start::can_skip_load_auth(data)
-        && crate::stream_disk::guest_available(generation, data, no_worker))
+    let no_usable_profile = crate::offline_start::can_skip_load_auth(data)
+        || super::youtube_signed_out()
+        || browser_scope(data).is_none();
+    Ok(no_usable_profile && crate::stream_disk::guest_available(generation, data, no_worker))
 }
 
 fn resolve_recommendation_plan(

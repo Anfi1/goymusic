@@ -210,6 +210,15 @@ pub(super) fn client_id(call: &CatalogCall) -> Result<String, String> {
     Ok(id)
 }
 
+pub(super) fn refresh_client_id(call: &CatalogCall) -> Result<String, String> {
+    let client = Client::new(None, Duration::from_secs(15), call);
+    check_call(call)?;
+    let _permit = Permit::acquire()?;
+    let id = client.refresh_public_client_id()?;
+    check_call(call)?;
+    Ok(id)
+}
+
 pub(super) fn resolve_track_v2(
     token: &str,
     track_ref: &str,
@@ -252,7 +261,7 @@ pub(super) fn user_recent_like_ids(
         return Err("Invalid SoundCloud account".into());
     }
     with_client(Some(token), 15, call, |api| {
-        let page = api.get(&format!("/users/{uid}/track_likes"), &[("limit", "15".into())])?;
+        let page = api.get(&format!("/users/{uid}/track_likes"), &[("limit", "50".into())])?;
         let ids = page["collection"]
             .as_array()
             .into_iter()

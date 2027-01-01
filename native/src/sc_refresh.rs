@@ -1,6 +1,8 @@
 use std::time::Duration;
 
 const SC_REFRESH_PROXY_URL: &str = "https://soundcloud.com/n/api/refresh-token";
+const SC_OAUTH_TOKEN_URL: &str = "https://secure.soundcloud.com/oauth/token";
+const DEFAULT_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 const ACCESS_COOKIE: &str = "oauth_token";
 const REFRESH_COOKIE: &str = "oauth_refresh_token";
 const MAX_COOKIE_VALUE: usize = 8192;
@@ -13,7 +15,16 @@ pub enum Error {
 }
 
 pub fn renew(access: &str, refresh: &str) -> Result<(String, Option<String>), Error> {
-    let cookie = cookie_header(access, refresh)?;
+    let cached_dd = crate::cdp_login::load_sc_datadome();
+    let cookie = match cached_dd.as_ref().map(|(dd, _)| dd.as_str()) {
+        Some(dd) if valid_cookie_value(dd) => format!("{}; datadome={dd}", cookie_header(access, refresh)?),
+        _ => cookie_header(access, refresh)?,
+    };
+    let ua = cached_dd
+        .as_ref()
+        .map(|(_, ua)| ua.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_CHROME_UA);
     let mut cookie = ureq::http::HeaderValue::from_str(&cookie).map_err(|_| Error::Unauthorized)?;
     cookie.set_sensitive(true);
     let agent: ureq::Agent = crate::direct_network::agent(
@@ -27,10 +38,85 @@ pub fn renew(access: &str, refresh: &str) -> Result<(String, Option<String>), Er
     let response = agent
         .post(SC_REFRESH_PROXY_URL)
         .header("Accept", "application/json")
+        .header("Origin", "https://soundcloud.com")
+        .header("Referer", "https://soundcloud.com/")
+        .header("User-Agent", ua)
         .header("Cookie", cookie)
         .send_empty()
         .map_err(|_| Error::Temporary)?;
-    parse_response(response.status(), response.headers())
+    let status = response.status();
+    if matches!(
+        status,
+        ureq::http::StatusCode::FORBIDDEN | ureq::http::StatusCode::NOT_FOUND
+    ) {
+        if let Ok(client_id) = crate::catalog::sc_client_id() {
+            return renew_oauth_token(&agent, refresh, &client_id, ua);
+        }
+    }
+    parse_response(status, response.headers())
+}
+
+fn renew_oauth_token(
+    agent: &ureq::Agent,
+    refresh: &str,
+    client_id: &str,
+    ua: &str,
+) -> Result<(String, Option<String>), Error> {
+    if !valid_cookie_value(refresh) {
+        return Err(Error::Unauthorized);
+    }
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("refresh_token", refresh)
+        .append_pair("client_id", client_id)
+        .finish();
+    let mut response = agent
+        .post(SC_OAUTH_TOKEN_URL)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Origin", "https://soundcloud.com")
+        .header("Referer", "https://soundcloud.com/")
+        .header("User-Agent", ua)
+        .send(body.as_bytes())
+        .map_err(|_| Error::Temporary)?;
+    let status = response.status();
+    let text = response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_string()
+        .map_err(|_| Error::Temporary)?;
+    parse_oauth_token_response(status, &text)
+}
+
+fn parse_oauth_token_response(
+    status: ureq::http::StatusCode,
+    body: &str,
+) -> Result<(String, Option<String>), Error> {
+    if status == ureq::http::StatusCode::UNAUTHORIZED {
+        return Err(Error::Unauthorized);
+    }
+    if status == ureq::http::StatusCode::BAD_REQUEST {
+        if body.contains("invalid_grant") {
+            return Err(Error::Unauthorized);
+        }
+        return Err(Error::Temporary);
+    }
+    if !status.is_success() {
+        return Err(Error::Temporary);
+    }
+    let doc: serde_json::Value = serde_json::from_str(body).map_err(|_| Error::Temporary)?;
+    let access = doc["access_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| valid_cookie_value(v))
+        .ok_or(Error::Temporary)?;
+    let refresh = doc["refresh_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| valid_cookie_value(v))
+        .map(str::to_owned);
+    Ok((access.to_owned(), refresh))
 }
 
 pub(crate) fn valid_cookie_value(value: &str) -> bool {
@@ -245,5 +331,24 @@ mod tests {
             response(StatusCode::OK, &[]),
             Err(Error::Temporary)
         ));
+    }
+
+    #[test]
+    fn oauth_token_fallback_parses_tokens_and_invalid_grant() {
+        assert_eq!(
+            parse_oauth_token_response(
+                StatusCode::OK,
+                r#"{"access_token":"acc-1","refresh_token":"ref-2"}"#
+            ),
+            Ok(("acc-1".into(), Some("ref-2".into())))
+        );
+        assert_eq!(
+            parse_oauth_token_response(StatusCode::OK, r#"{"access_token":"acc-1"}"#),
+            Ok(("acc-1".into(), None))
+        );
+        assert_eq!(
+            parse_oauth_token_response(StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#),
+            Err(Error::Unauthorized)
+        );
     }
 }

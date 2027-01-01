@@ -7,9 +7,33 @@ pub(super) fn resolve(api: &dyn Api, id: &str) -> Result<String, String> {
     let path = format!("/tracks/{id}/download-info");
     let attempt = |body| {
         let options = api.request(&path, &[], body)?;
-        let info = best(array(&options)?).ok_or(UNAVAILABLE)?;
-        let data = api.request(info, &[], Payload::DownloadMetadata)?;
-        media_url(&data).ok_or_else(|| BAD_RESPONSE.to_owned())
+        let candidates = ranked(array(&options)?);
+        if candidates.is_empty() {
+            return Err(UNAVAILABLE.to_owned());
+        }
+        let mut last_err = BAD_RESPONSE.to_owned();
+        for info in candidates {
+            let data = match api.request(info, &[], Payload::DownloadMetadata) {
+                Ok(data) => data,
+                Err(err)
+                    if matches!(
+                        err.as_str(),
+                        "Yandex Music connection failed"
+                            | "Yandex Music HTTP 403"
+                            | "Yandex Music HTTP 404"
+                    ) =>
+                {
+                    last_err = err;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(url) = media_url(&data) {
+                return Ok(url);
+            }
+            last_err = BAD_RESPONSE.to_owned();
+        }
+        Err(last_err)
     };
     match attempt(Payload::PlainDownload) {
         Err(err)
@@ -62,33 +86,33 @@ fn media_url(data: &Value) -> Option<String> {
     crate::progressive::yandex_url(&url).then_some(url)
 }
 
+fn ranked(rows: &[Value]) -> Vec<&str> {
+    let mut items: Vec<(bool, u64, usize, &str)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let row = item.as_object()?;
+            let url = row
+                .get("downloadInfoUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty())?;
+            let rate = match row.get("bitrateInKbps") {
+                None | Some(Value::Null) => 0,
+                Some(Value::Number(n)) => n.as_u64()?,
+                _ => return None,
+            };
+            let mp3 = row.get("codec").and_then(Value::as_str) == Some("mp3");
+            Some((mp3, rate, idx, url))
+        })
+        .collect();
+    items.sort_by(|a, b| (b.0, b.1, a.2).cmp(&(a.0, a.1, b.2)));
+    items.into_iter().map(|(_, _, _, url)| url).collect()
+}
+
+#[cfg(test)]
 fn best(rows: &[Value]) -> Option<&str> {
-    let mut picked: Option<(bool, u64, &str)> = None;
-    for item in rows {
-        let Some(row) = item.as_object() else {
-            continue;
-        };
-        let Some(url) = row
-            .get("downloadInfoUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-        else {
-            continue;
-        };
-        let Some(rate) = (match row.get("bitrateInKbps") {
-            None | Some(Value::Null) => Some(0),
-            Some(Value::Number(n)) => n.as_u64(),
-            _ => None,
-        }) else {
-            continue;
-        };
-        let mp3 = row.get("codec").and_then(Value::as_str) == Some("mp3");
-        if picked.is_none_or(|(p_mp3, p_rate, _)| (mp3, rate) > (p_mp3, p_rate)) {
-            picked = Some((mp3, rate, url));
-        }
-    }
-    picked.map(|(_, _, url)| url)
+    ranked(rows).into_iter().next()
 }
 
 #[cfg(test)]
@@ -209,5 +233,34 @@ mod tests {
             Some("raw")
         );
         assert_eq!(best(&[]), None);
+    }
+
+    #[test]
+    fn falls_back_to_next_download_info_candidate() {
+        use super::{Api, Payload};
+        struct Fake;
+        impl Api for Fake {
+            fn request(
+                &self,
+                path: &str,
+                _: &[(&str, &str)],
+                payload: Payload<'_>,
+            ) -> Result<serde_json::Value, String> {
+                match payload {
+                    Payload::PlainDownload => Ok(json!([
+                        {"codec": "mp3", "bitrateInKbps": 320, "downloadInfoUrl": "https://mds.storage.yandex.net/bad"},
+                        {"codec": "mp3", "bitrateInKbps": 192, "downloadInfoUrl": "https://mds.storage.yandex.net/good"}
+                    ])),
+                    Payload::DownloadMetadata if path.ends_with("/bad") => {
+                        Err("Yandex Music HTTP 404".into())
+                    }
+                    Payload::DownloadMetadata if path.ends_with("/good") => Ok(
+                        json!({"host":"mds.storage.yandex.net","path":"/ok/track","ts":"000012ef","s":"fixture"}),
+                    ),
+                    _ => Err("unexpected".into()),
+                }
+            }
+        }
+        assert!(super::resolve(&Fake, "17").unwrap().ends_with("/000012ef/ok/track"));
     }
 }

@@ -93,15 +93,48 @@ pub(super) fn get(agent: &Agent, url: &str) -> Result<Response<Body>, ()> {
     Err(())
 }
 
+fn latest_tag_from_location(location: &str) -> Option<String> {
+    let url = Url::parse("https://github.com/Anfi1/goymusic/releases/latest")
+        .ok()?
+        .join(location)
+        .ok()?;
+    if !allowed(&url) {
+        return None;
+    }
+    let tag = url.path().strip_prefix("/Anfi1/goymusic/releases/tag/")?;
+    let tag = tag.trim_end_matches('/');
+    (!tag.is_empty() && !tag.contains(['/', '?', '#', '\\'])).then(|| tag.to_owned())
+}
+
 pub(super) fn manifest(agent: &Agent) -> Result<String, ()> {
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|_| ())?
         .as_millis();
-    read_manifest(get(
-        agent,
-        &format!("{RELEASES}/latest/download/{MANIFEST}?t={stamp}"),
-    )?)
+    let tag = agent
+        .get(&format!("{RELEASES}/latest?t={stamp}"))
+        .config()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .header("User-Agent", "GoyMusic-Native/update")
+        .header("Cache-Control", "no-cache")
+        .call()
+        .ok()
+        .and_then(|resp| {
+            let status = resp.status().as_u16();
+            if !(301..=308).contains(&status) {
+                return None;
+            }
+            resp.headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .and_then(latest_tag_from_location)
+        });
+    let url = match tag {
+        Some(tag) => format!("{RELEASES}/download/{tag}/{MANIFEST}?t={stamp}"),
+        None => format!("{RELEASES}/latest/download/{MANIFEST}?t={stamp}"),
+    };
+    read_manifest(get(agent, &url)?)
 }
 
 pub(super) fn read_manifest(mut response: Response<Body>) -> Result<String, ()> {
@@ -199,4 +232,12 @@ fn update_redirects_cannot_target_unrelated_hosts_or_protocols() {
     ] {
         assert!(allowed(&Url::parse(&good).unwrap()));
     }
+    assert_eq!(
+        latest_tag_from_location("https://github.com/Anfi1/goymusic/releases/tag/v7.1.53"),
+        Some("v7.1.53".to_owned())
+    );
+    assert_eq!(
+        latest_tag_from_location("https://evil.example/Anfi1/goymusic/releases/tag/v7.1.53"),
+        None
+    );
 }

@@ -15,20 +15,26 @@ pub(super) fn fetch(
 }
 
 fn parse(raw: &Value) -> Result<Vec<String>, Failure> {
-    let sections = raw
-        .get("contents")
-        .and_then(Value::as_array)
-        .ok_or(Failure::Format)?;
+    let root = raw.as_object().ok_or(Failure::Format)?;
+    let Some(contents) = root.get("contents") else {
+        return Ok(Vec::new());
+    };
+    let sections = contents.as_array().ok_or(Failure::Format)?;
 
     let Some(first) = sections.first() else {
         return Ok(Vec::new());
     };
 
-    let rows = first
+    let Some(section) = first
         .get("searchSuggestionsSectionRenderer")
-        .and_then(|section| section.get("contents"))
-        .and_then(Value::as_array)
-        .ok_or(Failure::Format)?;
+        .and_then(Value::as_object)
+    else {
+        return Err(Failure::Format);
+    };
+    let Some(rows_val) = section.get("contents") else {
+        return Ok(Vec::new());
+    };
+    let rows = rows_val.as_array().ok_or(Failure::Format)?;
 
     rows.iter().map(parse_row).collect()
 }
@@ -157,7 +163,9 @@ mod tests {
     #[test]
     fn empty_arrays_return_empty_suggestions() {
         for payload in [
+            json!({}),
             json!({ "contents": [] }),
+            json!({ "contents": [{ "searchSuggestionsSectionRenderer": {} }] }),
             json!({ "contents": [{ "searchSuggestionsSectionRenderer": { "contents": [] } }] }),
         ] {
             let reply = expect_ok(fetch("q", |_| Ok(payload)));
@@ -169,10 +177,10 @@ mod tests {
     #[test]
     fn unknown_shape_or_malformed_row_returns_format_without_partial_output() {
         let invalid_payloads = [
-            json!({}),
+            json!([]),
             json!({ "contents": "not-an-array" }),
             json!({ "contents": [{ "otherSectionRenderer": { "contents": [] } }] }),
-            json!({ "contents": [{ "searchSuggestionsSectionRenderer": {} }] }),
+            json!({ "contents": [{ "searchSuggestionsSectionRenderer": { "contents": "bad" } }] }),
             json!({
                 "contents": [{
                     "searchSuggestionsSectionRenderer": {

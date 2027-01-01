@@ -65,7 +65,7 @@ fn rank_transcoding(proto: &str, mime: &str, preset: &str) -> u8 {
     }
 }
 
-fn choose(track: &Value, id: u64) -> Option<(String, bool)> {
+fn candidates(track: &Value, id: u64) -> Vec<(String, bool)> {
     if id == 0
         || track["id"].as_u64() != Some(id)
         || track.get("kind").is_some_and(|v| v != "track")
@@ -73,14 +73,20 @@ fn choose(track: &Value, id: u64) -> Option<(String, bool)> {
         || track.get("access").is_some_and(|v| v != "playable")
         || track.get("streamable").is_some_and(|v| v != true)
     {
-        return None;
+        return Vec::new();
     }
     let urn = format!("soundcloud:tracks:{id}");
     if track.get("urn").is_some_and(|v| v != &urn) {
-        return None;
+        return Vec::new();
     }
-    let variants = track.get("media")?.get("transcodings")?.as_array()?;
-    variants
+    let Some(variants) = track
+        .get("media")
+        .and_then(|m| m.get("transcodings"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(u8, String, bool)> = variants
         .iter()
         .filter_map(|row| {
             if row.get("snipped")?.as_bool()? {
@@ -100,8 +106,14 @@ fn choose(track: &Value, id: u64) -> Option<(String, bool)> {
                 protocol == "hls",
             ))
         })
-        .min_by_key(|row| row.0)
-        .map(|(_, path, hls)| (path, hls))
+        .collect();
+    ranked.sort_by_key(|row| row.0);
+    ranked.into_iter().map(|(_, path, hls)| (path, hls)).collect()
+}
+
+#[cfg(test)]
+fn choose(track: &Value, id: u64) -> Option<(String, bool)> {
+    candidates(track, id).into_iter().next()
 }
 
 pub(super) fn resolve(api: &dyn Read, track_id: &str) -> RpcResult {
@@ -127,26 +139,50 @@ pub(super) fn resolve(api: &dyn Read, track_id: &str) -> RpcResult {
         .as_u64()
         .filter(|&n| n > 0 && expected.is_none_or(|want| want == n))
         .ok_or("Invalid SoundCloud track response")?;
-    let (path, hls) = choose(&track, id).ok_or(UNAVAILABLE)?;
+    let options = candidates(&track, id);
+    if options.is_empty() {
+        return Err(UNAVAILABLE.into());
+    }
     let param = track["track_authorization"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(|s| ("track_authorization", s.to_owned()));
-    let response = api.get(&path, param.as_slice())?;
-    let raw = response["url"]
-        .as_str()
-        .filter(|s| s.len() <= 16_384)
-        .ok_or(BAD_URL)?;
-    // В некоторых ответах перед параметром Policy отсутствует разделитель.
-    let mut origin = raw.to_owned();
-    if !origin.contains('?') {
-        if let Some(at) = origin.find("Policy=") {
-            origin.insert(at, '?');
+    let mut last_err = BAD_URL.to_owned();
+    let mut selected = None;
+    for (path, hls) in options {
+        let response = match api.get(&path, param.as_slice()) {
+            Ok(resp) => resp,
+            Err(err)
+                if err == crate::sc_auth::UNAUTHORIZED || err == crate::catalog::CANCELLED =>
+            {
+                return Err(err);
+            }
+            Err(err) => {
+                last_err = err;
+                continue;
+            }
+        };
+        let Some(raw) = response["url"].as_str().filter(|s| s.len() <= 16_384) else {
+            last_err = BAD_URL.into();
+            continue;
+        };
+        // В некоторых ответах перед параметром Policy отсутствует разделитель.
+        let mut origin = raw.to_owned();
+        if !origin.contains('?') {
+            if let Some(at) = origin.find("Policy=") {
+                origin.insert(at, '?');
+            }
         }
+        if !crate::progressive::soundcloud_url(&origin) {
+            last_err = BAD_URL.into();
+            continue;
+        }
+        selected = Some((origin, hls));
+        break;
     }
-    if !crate::progressive::soundcloud_url(&origin) {
-        return Err(BAD_URL.into());
-    }
+    let Some((origin, hls)) = selected else {
+        return Err(last_err);
+    };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -279,5 +315,37 @@ mod tests {
             row["url"] = json!(value);
             assert!(choose(&track(97, vec![row.clone()]), 97).is_none());
         }
+    }
+
+    #[test]
+    fn resolves_fallback_transcoding_when_primary_fails() {
+        use super::{resolve, Read};
+        struct Fake;
+        impl Read for Fake {
+            fn authorized(&self) -> bool {
+                true
+            }
+            fn get(&self, path: &str, _: &[(&str, String)]) -> Result<Value, String> {
+                match path {
+                    "/tracks/97" => Ok(track(
+                        97,
+                        vec![
+                            option("bad", "progressive", "audio/mpeg", "mp3"),
+                            option("good", "hls", "audio/mp4", "aac_160k"),
+                        ],
+                    )),
+                    p if p.contains("/bad/") => Err("HTTP 404".into()),
+                    p if p.contains("/good/") => {
+                        Ok(json!({ "url": "https://cf-hls-media.sndcdn.com/playlist/good.m3u8" }))
+                    }
+                    _ => Err("unexpected".into()),
+                }
+            }
+            fn next(&self, _: &str) -> Result<Value, String> {
+                unreachable!()
+            }
+        }
+        let reply = resolve(&Fake, "soundcloud:tracks:97").unwrap();
+        assert!(reply.url.is_some());
     }
 }

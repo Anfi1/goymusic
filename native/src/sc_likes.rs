@@ -1419,6 +1419,7 @@ pub(crate) enum ApiV2LikeOutcome {
     Ok,
     Unauthorized,
     DataDomeChallenge,
+    Forbidden,
     RateLimited,
     Error(String),
 }
@@ -1532,7 +1533,7 @@ pub(crate) fn try_api_v2_like(
         if is_datadome_challenge(status, response.headers(), &body) {
             return ApiV2LikeOutcome::DataDomeChallenge;
         }
-        return ApiV2LikeOutcome::DataDomeChallenge;
+        return ApiV2LikeOutcome::Forbidden;
     }
     ApiV2LikeOutcome::Error(format!("SoundCloud returned HTTP {status}"))
 }
@@ -1616,9 +1617,9 @@ fn rate_raw(
         serde_json::from_value(raw_track).map_err(|_| "Invalid SoundCloud track response")?;
     let track_url = remote.permalink_url.clone();
     let track = entity(remote)?;
-    let client_id = crate::catalog::sc_client_id()?;
+    let mut client_id = crate::catalog::sc_client_id()?;
     let cached = crate::cdp_login::load_sc_datadome();
-    let outcome = try_api_v2_like(
+    let mut outcome = try_api_v2_like(
         &uid,
         track_id,
         &client_id,
@@ -1627,11 +1628,27 @@ fn rate_raw(
         cached.as_ref().map(|(dd, _)| dd.as_str()),
         cached.as_ref().map(|(_, ua)| ua.as_str()),
     );
+    if outcome == ApiV2LikeOutcome::Forbidden {
+        if let Ok(fresh_id) = crate::catalog::sc_refresh_client_id() {
+            if fresh_id != client_id {
+                client_id = fresh_id;
+                outcome = try_api_v2_like(
+                    &uid,
+                    track_id,
+                    &client_id,
+                    token,
+                    liked,
+                    cached.as_ref().map(|(dd, _)| dd.as_str()),
+                    cached.as_ref().map(|(_, ua)| ua.as_str()),
+                );
+            }
+        }
+    }
     match outcome {
         ApiV2LikeOutcome::Ok => Ok(track),
         ApiV2LikeOutcome::Unauthorized => Err(crate::sc_auth::UNAUTHORIZED.into()),
         ApiV2LikeOutcome::RateLimited => Err("SoundCloud rate limit reached. Try again later.".into()),
-        ApiV2LikeOutcome::DataDomeChallenge if allow_browser => {
+        ApiV2LikeOutcome::DataDomeChallenge | ApiV2LikeOutcome::Forbidden if allow_browser => {
             crate::cdp_login::soundcloud_verify_like(
                 token,
                 &uid,
@@ -1644,7 +1661,7 @@ fn rate_raw(
             )?;
             Ok(track)
         }
-        ApiV2LikeOutcome::DataDomeChallenge => {
+        ApiV2LikeOutcome::DataDomeChallenge | ApiV2LikeOutcome::Forbidden => {
             Err("SoundCloud declined access. Check the connected account.".into())
         }
         ApiV2LikeOutcome::Error(err) => Err(err),

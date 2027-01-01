@@ -516,6 +516,25 @@ fn reserved_standby_bytes_are_bounded_for_header_and_tail_probes() {
 }
 
 #[test]
+fn activate_clears_transient_standby_502_error() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    static FAIL: AtomicBool = AtomicBool::new(true);
+    fn fetch(_: &str, range: Range) -> Result<Source, u16> {
+        if range.start == 0 && FAIL.swap(false, SeqCst) {
+            return Err(502);
+        }
+        bytes_source(FIRST, range, "audio/wav")
+    }
+    let buffer = super::Buffer::new("standby-502".into(), fetch, None).unwrap();
+    buffer.standby();
+    buffer.prime();
+    let mut out = [0u8; 4];
+    let _ = buffer.read(0, &mut out);
+    buffer.activate();
+    assert_eq!(buffer.read(0, &mut out), Ok(4));
+}
+
+#[test]
 fn only_redirects_to_the_local_backup_before_sending_audio() {
     fn fetch(_: &str, _: Range) -> Result<Source, u16> {
         Err(502)

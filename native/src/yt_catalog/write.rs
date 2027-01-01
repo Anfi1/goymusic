@@ -204,15 +204,14 @@ fn execute(
                 .collect::<Vec<_>>();
             // Участник общего плейлиста может добавлять треки без права менять порядок.
             match send(EDIT, add_to_top(id)) {
-                Ok(doc)
-                    if doc["status"] == "STATUS_FAILED"
-                        && doc.get("error").is_none()
-                        && doc.get("actions").is_none()
-                        && doc.get("alerts").is_none() => {}
-                Ok(doc) => accepted(&doc)?,
-                Err(Failure::Playlist) => {}
-                Err(Failure::Stop(e)) if e == "YouTube Music: HTTP 403" => {}
-                Err(e) => return Err(e),
+                Err(Failure::Stop(e))
+                    if e == super::super::CANCELLED
+                        || e == super::super::YOUTUBE_SESSION_EXPIRED
+                        || e == "rate_limited" =>
+                {
+                    return Err(Failure::Stop(e));
+                }
+                _ => {}
             }
             edit_result(send(EDIT, json!({"playlistId":id,"actions":actions}))?)?;
         }
@@ -657,7 +656,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(count, 2);
-        for error in ["rate_limited", CANCELLED, "YouTube Music unavailable"] {
+        for error in ["rate_limited", CANCELLED, crate::catalog::YOUTUBE_SESSION_EXPIRED] {
             let mut attempts = 0;
             assert!(execute(&op, |_, _| {
                 attempts += 1;

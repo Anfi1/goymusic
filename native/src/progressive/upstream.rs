@@ -348,7 +348,6 @@ pub(super) fn fetch(url: &str, range: Range) -> Result<Source, u16> {
         .map(str::to_owned);
     if status == 200
         && range.start == 0
-        && range.end.is_none()
         && content_length.is_none()
         && content_range.is_none()
         && allowed_yt_segment(url)

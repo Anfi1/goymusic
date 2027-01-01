@@ -30,11 +30,12 @@ pub(super) fn fetch(
             "contents",
         )
     };
-    let (rows, cursor) = if continuation && list.as_object().is_some_and(|map| map.is_empty()) {
-        (&[][..], None)
-    } else {
-        super::shelf::page_rows(list, key, super::shelf::BROWSE_REQUEST)?
-    };
+    let (rows, cursor) =
+        if continuation && super::shelf::is_empty_terminal_continuation(list, key) {
+            (&[][..], None)
+        } else {
+            super::shelf::page_rows(list, key, super::shelf::BROWSE_REQUEST)?
+        };
     let mut sections = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(value) = section(row)? {

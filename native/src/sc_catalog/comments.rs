@@ -22,7 +22,14 @@ pub(super) fn fetch(api: &dyn Read, url: &str, continuation: Option<&str>) -> Rp
     let (description, path, data) = if let Some(next) = current.as_ref() {
         (None, next.path().to_owned(), api.next(next.as_str())?)
     } else {
-        let track = api.get("/resolve", &[("url", url.into())])?;
+        let track = if let Some(numeric) = url.strip_prefix("soundcloud:tracks:") {
+            if numeric.is_empty() || !numeric.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Track not found".into());
+            }
+            api.get(&format!("/tracks/{numeric}"), &[])?
+        } else {
+            api.get("/resolve", &[("url", url.into())])?
+        };
         let number = id(&track["id"])
             .filter(|_| track["kind"].as_str().is_none_or(|k| k == "track"))
             .ok_or("Track not found")?;

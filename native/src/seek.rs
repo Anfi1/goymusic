@@ -238,6 +238,23 @@ fn buffer_ratios(range: Option<(f64, f64)>, duration: Option<f64>) -> Option<(f3
     (start < end).then_some((start, end))
 }
 
+fn visible_buffer_span(
+    range: Option<(f64, f64)>,
+    duration: Option<f64>,
+    progress: f32,
+    active: bool,
+) -> Option<(f32, f32)> {
+    if !active {
+        return None;
+    }
+    let (start, end) = buffer_ratios(range, duration)?;
+    // Не рисуем оторванный сегмент буфера справа от ползунка (например, при отмотке назад).
+    if start > progress + 0.015 || end <= progress {
+        return None;
+    }
+    Some((start.max(progress), end))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SeekPointer {
     Mouse,
@@ -576,7 +593,11 @@ impl canvas::Program<Message> for Rail<'_> {
         let bounds = self.hit_bounds(bounds);
         state.sync_generation(self.generation);
         let (buffer_redraw, playback_redraw) = if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
-            let buffer = state.buffer.step(*now, (self.generation, self.seek_nonce), buffer_ratios(self.buffered, self.duration));
+            let dragging = state.last_gen == self.generation && state.active.is_some();
+            let position = self.position + self.sample_time.map_or(0.0, |time| time.elapsed().as_secs_f64().min(1.0));
+            let progress = rail_progress(position, self.duration, state.drag_ratio.filter(|_| dragging));
+            let span = visible_buffer_span(self.buffered, self.duration, progress, !dragging && !self.seeking);
+            let buffer = state.buffer.step(*now, (self.generation, self.seek_nonce), span);
             let playback = self.redraw_interval.map(|interval| Action::request_redraw_at(*now + interval));
             (buffer, playback)
         } else {
@@ -757,17 +778,18 @@ impl canvas::Program<Message> for Rail<'_> {
         }
         f.fill_rectangle(Point::new(0.0, rail_y), Size::new(w, rail_h), track_bg);
 
-        if let Some((start, end)) = buffer_ratios(self.buffered, duration) {
+        let drag_ratio = state.drag_ratio.filter(|_| dragging);
+        let position = self.position + self.sample_time.map_or(0.0, |time| time.elapsed().as_secs_f64().min(1.0));
+        let progress = rail_progress(position, duration, drag_ratio);
+        let x = w * progress;
+
+        if let Some((start, end)) = visible_buffer_span(self.buffered, duration, progress, !dragging && !self.seeking) {
             let width = state.buffer.width((self.generation, self.seek_nonce), end - start) * w;
             if width > 0.0 {
                 f.fill_rectangle(Point::new(start * w, rail_y), Size::new(width, rail_h),
                     Color::from_rgba(1.0, 1.0, 1.0, 0.15));
             }
         }
-
-        let drag_ratio = state.drag_ratio.filter(|_| dragging);
-        let position = self.position + self.sample_time.map_or(0.0, |time| time.elapsed().as_secs_f64().min(1.0));
-        let x = w * rail_progress(position, duration, drag_ratio);
 
         // Превью позиции при наведении или перетаскивании.
         let hover_x = if dragging {
@@ -985,6 +1007,14 @@ mod tests {
         assert_eq!(buffer_ratios(Some((2.0, f64::INFINITY)), Some(8.0)), None);
         assert_eq!(buffer_ratios(Some((2.0, 4.0)), None), None);
         assert_eq!(buffer_ratios(None, Some(8.0)), None);
+    }
+
+    #[test]
+    fn buffered_span_hides_detached_ghost_after_seeking_back() {
+        assert_eq!(visible_buffer_span(Some((76.0, 80.0)), Some(100.0), 0.18, true), None);
+        assert_eq!(visible_buffer_span(Some((20.0, 24.0)), Some(100.0), 0.20, false), None);
+        assert_eq!(visible_buffer_span(Some((20.0, 24.0)), Some(100.0), 0.20, true), Some((0.20, 0.24)));
+        assert_eq!(visible_buffer_span(Some((19.0, 24.0)), Some(100.0), 0.20, true), Some((0.20, 0.24)));
     }
 
     #[test]

@@ -370,10 +370,7 @@ impl Page {
             (None, Some(list)) => (list, true),
             _ => return Err(Failure::Format),
         };
-        if list
-            .as_object()
-            .is_some_and(|map| map.keys().all(|field| field == "trackingParams"))
-        {
+        if super::shelf::is_empty_terminal_continuation(list, "contents") {
             self.cursor = None;
             return Ok(());
         }

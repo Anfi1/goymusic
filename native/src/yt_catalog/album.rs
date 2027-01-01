@@ -58,7 +58,15 @@ pub(super) fn fetch(
         };
         let music = &doc["continuationContents"]["musicShelfContinuation"];
         let page = if music.is_object() {
-            shelf::initial(music)
+            if shelf::is_empty_terminal_continuation(music, "contents") {
+                Ok(shelf::Shelf {
+                    items: &[],
+                    count: 0,
+                    cursor: None,
+                })
+            } else {
+                shelf::initial(music)
+            }
         } else {
             shelf::continuation(&doc)
         }

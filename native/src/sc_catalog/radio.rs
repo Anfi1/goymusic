@@ -104,9 +104,10 @@ pub(super) fn station(api: &dyn Read, id: &str) -> Result<Value, String> {
             }
         }
     }
+    let mut seen_missing = std::collections::HashSet::new();
     let missing: Vec<_> = ids
         .iter()
-        .filter(|id| !embedded.contains_key(*id))
+        .filter(|id| !embedded.contains_key(*id) && seen_missing.insert(*id))
         .cloned()
         .collect();
     let extra = if missing.is_empty() {
@@ -114,7 +115,11 @@ pub(super) fn station(api: &dyn Read, id: &str) -> Result<Value, String> {
     } else {
         api.get("/tracks", &[("ids", missing.join(","))])?
     };
-    for row in rows(&extra, "Invalid SoundCloud track batch")? {
+    let batch_source = match extra.get("collection") {
+        Some(col) if col.is_array() => col,
+        _ => &extra,
+    };
+    for row in rows(batch_source, "Invalid SoundCloud track batch")? {
         if let Some(id) = track_id(row).filter(|id| ids.contains(id)) {
             embedded.insert(id, row);
         }
@@ -262,7 +267,7 @@ mod tests {
                 ]})),
             ),
             (
-                "/tracks?ids=3,1,3",
+                "/tracks?ids=3,1",
                 Ok(json!([
                     {"urn":"soundcloud:tracks:1","permalink_url":"https://soundcloud.com/artist/first"},
                     {"id":3,"permalink_url":"https://soundcloud.com/artist/third"}

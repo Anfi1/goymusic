@@ -160,7 +160,25 @@ pub(super) fn parse_legacy_cursor(obj: &Map<String, Value>) -> Result<Option<&st
     }
 }
 
+pub(super) fn is_empty_terminal_continuation(value: &Value, key: &str) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    !map.contains_key(key)
+        && !map.contains_key("items")
+        && !map.contains_key("contents")
+        && !map.contains_key("continuationItems")
+        && !map.contains_key("continuations")
+}
+
 pub(super) fn initial(shelf: &Value) -> Result<Shelf<'_>, String> {
+    if is_empty_terminal_continuation(shelf, "contents") {
+        return Ok(Shelf {
+            items: &[],
+            count: 0,
+            cursor: None,
+        });
+    }
     rows_with_cursor(shelf, "contents")
 }
 
@@ -225,6 +243,13 @@ pub(super) fn track_continuation(doc: &Value, songs_only: bool) -> Result<Shelf<
             }
         })
         .ok_or_else(err)?;
+    if is_empty_terminal_continuation(shelf, "contents") {
+        return Ok(Shelf {
+            items: &[],
+            count: 0,
+            cursor: None,
+        });
+    }
     initial(shelf)
 }
 
@@ -329,9 +354,13 @@ mod tests {
 
     #[test]
     fn initial_rejects_conflicts_and_malformed() {
+        let empty_obj = json!({});
+        let empty = initial(&empty_obj).unwrap();
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.count, 0);
+        assert_eq!(empty.cursor, None);
         let cases = [
             json!(null),
-            json!({}),
             json!({ "contents": null }),
             json!({ "contents": [123] }),
             json!({ "contents": [{}] }),

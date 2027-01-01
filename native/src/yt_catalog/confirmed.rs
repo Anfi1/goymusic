@@ -103,11 +103,16 @@ fn shelf_page(shelf: &Value) -> Result<(&[Value], Option<Cursor<'_>>), Failure> 
 fn next_page(doc: &Value) -> Result<(&[Value], Option<Cursor<'_>>), Failure> {
     let shelf = &doc["continuationContents"]["musicShelfContinuation"];
     if !shelf.is_null() {
+        if super::shelf::is_empty_terminal_continuation(shelf, "contents") {
+            return Ok((&[], None));
+        }
         return shelf_page(shelf);
     }
-    let mut appends = doc["onResponseReceivedActions"]
+    let actions = doc["onResponseReceivedActions"]
         .as_array()
-        .ok_or(Failure::Format)?
+        .or_else(|| doc["onResponseReceivedEndpoints"].as_array())
+        .ok_or(Failure::Format)?;
+    let mut appends = actions
         .iter()
         .filter_map(|action| action.get("appendContinuationItemsAction"));
     let action = appends.next().ok_or(Failure::Format)?;

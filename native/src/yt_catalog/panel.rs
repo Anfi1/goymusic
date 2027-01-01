@@ -90,6 +90,15 @@ fn item_cursor(item: &Value) -> Option<&str> {
 pub(super) fn parse(doc: &Value, continuation: bool) -> Result<Panel, String> {
     let panel = if continuation {
         let cont = &doc["continuationContents"];
+        if super::shelf::is_empty_terminal_continuation(
+            &cont["playlistPanelContinuation"],
+            "contents",
+        ) {
+            return Ok(Panel {
+                tracks: Vec::new(),
+                cursor: None,
+            });
+        }
         [
             &cont["playlistPanelContinuation"],
             &cont["playlistPanelRenderer"],

@@ -10357,7 +10357,7 @@ impl Deck {
                     Err(err) if err == catalog::YOUTUBE_SESSION_EXPIRED => {
                         // Устаревший ответ другого входа отсекается по yt_auth_epoch выше.
                         let next = self.yt_auth_epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-                        stream_disk::reset_session();
+                        catalog::bind_guest_after_expiry();
                         self.invalidate_youtube_home();
                         self.notice = Some(err);
                         return self.update(Message::AuthChecked(next, Ok(false)));
@@ -10378,10 +10378,23 @@ impl Deck {
                 }
                 self.sidebar_playlists_loading = false;
                 let changes = self.playlist_changes.sidebar.take().unwrap_or_default();
-                if let Ok(mut playlists) = res {
-                    for change in changes { change.sidebar(&mut playlists); }
-                    self.playlists = playlists;
-                    return self.fetch_pictures();
+                match res {
+                    Ok(mut playlists) => {
+                        for change in changes { change.sidebar(&mut playlists); }
+                        self.playlists = playlists;
+                        return self.fetch_pictures();
+                    }
+                    Err(err) if err == catalog::YOUTUBE_SESSION_EXPIRED => {
+                        let next = self.yt_auth_epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                        catalog::bind_guest_after_expiry();
+                        self.invalidate_youtube_home();
+                        self.notice = Some(err);
+                        return self.update(Message::AuthChecked(next, Ok(false)));
+                    }
+                    Err(err) if err != catalog::CANCELLED => {
+                        self.notice = Some(err);
+                    }
+                    Err(_) => {}
                 }
             }
             Message::LibraryLikesChecked(generation, base, extra) => {

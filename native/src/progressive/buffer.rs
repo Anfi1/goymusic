@@ -84,7 +84,7 @@ impl Buffer {
     pub fn activate(&self) {
         let mut state = self.state.lock().unwrap();
         state.limit = MAX_TRACK;
-        state.errors.retain(|(_, code)| *code != 409);
+        state.errors.retain(|(_, code)| *code != 409 && *code != 502);
         self.ready.notify_all();
     }
     pub fn parked(&self) -> bool {

@@ -2127,7 +2127,14 @@ pub fn logout(call: CatalogCall) -> Result<(), String> {
 
 fn clear_google_session(_call: &CatalogCall) {
     lock(&CATALOG).youtube_signed_out = true;
-    crate::stream_disk::reset_session();
+    let generation = crate::stream_disk::reset_session();
+    if let Ok(data) = resolve_user_data_dir() {
+        crate::stream_disk::bind_guest(generation, &data);
+    }
+}
+
+pub(crate) fn bind_guest_after_expiry() {
+    clear_google_session(&CatalogCall::new());
 }
 
 /// Fetches paginated home feed sections.
@@ -2275,6 +2282,10 @@ pub fn sc_liked_meta(token: &str, call: CatalogCall) -> Result<(usize, Vec<Strin
 
 pub(crate) fn sc_client_id() -> Result<String, String> {
     sc_catalog::client_id(&CatalogCall::new())
+}
+
+pub(crate) fn sc_refresh_client_id() -> Result<String, String> {
+    sc_catalog::refresh_client_id(&CatalogCall::new())
 }
 
 pub(crate) fn sc_resolve_track_v2(token: &str, id: &str) -> Result<(String, u64, serde_json::Value), String> {
@@ -3187,6 +3198,8 @@ pub fn get_comments(
         yt_catalog::comments(&track_id, continuation.as_deref(), Duration::from_secs(30), &call)?
     } else if let Some(url) = soundcloud_track_url(&track_id) {
         ScQuery::Comments(&url, continuation.as_deref()).run(&call)?
+    } else if let Some(urn) = crate::sc_likes::track_urn(&track_id) {
+        ScQuery::Comments(&urn, continuation.as_deref()).run(&call)?
     } else {
         return Ok(CommentsPage::default());
     };

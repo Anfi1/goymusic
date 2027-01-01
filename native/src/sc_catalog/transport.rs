@@ -93,6 +93,18 @@ impl<'a> Client<'a> {
         .map(|id| id.to_string())
     }
 
+    pub(super) fn refresh_public_client_id(&self) -> Result<String, String> {
+        let agent = AGENT.get_or_init(crate::sc_likes::agent);
+        let stale = match &*CLIENT_ID.lock().unwrap_or_else(|e| e.into_inner()) {
+            Bootstrap::Ready(id) => Some(id.clone()),
+            _ => None,
+        };
+        self.public_id(&CLIENT_ID, stale.as_ref(), |_| {
+            super::bootstrap::load(agent, || self.remaining())
+        })
+        .map(|id| id.to_string())
+    }
+
     fn request(&self, url: Url) -> Result<Value, String> {
         let agent = AGENT.get_or_init(crate::sc_likes::agent);
         self.request_with(
@@ -122,14 +134,15 @@ impl<'a> Client<'a> {
             result
         };
         let result = fetch(url.clone(), &id);
-        // Ошибку авторизованного запроса обрабатывает владелец сессии, без второго обновления.
-        if self.token.is_none()
-            && result
-                .as_ref()
-                .is_err_and(|e| e == crate::sc_auth::UNAUTHORIZED)
+        if result
+            .as_ref()
+            .is_err_and(|e| e == crate::sc_auth::UNAUTHORIZED)
         {
-            let fresh = self.public_id(cache, Some(&id), bootstrap)?;
-            return fetch(url, &fresh);
+            if let Ok(fresh) = self.public_id(cache, Some(&id), bootstrap) {
+                if self.token.is_none() || fresh.as_ref() != id.as_ref() {
+                    return fetch(url, &fresh);
+                }
+            }
         }
         result
     }
@@ -266,10 +279,10 @@ mod tests {
     }
 
     #[test]
-    fn refreshes_only_anonymous_unauthorized_responses_once() {
+    fn refreshes_client_id_once_on_unauthorized_when_changed() {
         for (token, status, count) in [
             (None, crate::sc_auth::UNAUTHORIZED, 2),
-            (Some("fixture"), crate::sc_auth::UNAUTHORIZED, 1),
+            (Some("fixture"), crate::sc_auth::UNAUTHORIZED, 2),
             (None, "HTTP 403", 1),
             (None, "HTTP 429", 1),
             (Some("fixture"), "HTTP 429", 1),

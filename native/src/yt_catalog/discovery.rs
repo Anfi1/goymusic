@@ -240,7 +240,7 @@ pub(super) fn fetch(
             (None, None, Some(list)) if owner.is_some() => (list, "contents"),
             _ => return Err(Failure::Format),
         };
-        if list.as_object().is_some_and(|obj| obj.is_empty()) {
+        if super::shelf::is_empty_terminal_continuation(list, key) {
             return Ok(Reply::default());
         }
         (list, key)

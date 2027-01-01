@@ -153,16 +153,22 @@ fn continued_page<'a>(
 ) -> Result<Vec<ReleasePage<'a>>, Failure> {
     if let Some(cont) = root.get("continuationContents") {
         if let Some(section) = cont.get("sectionListContinuation") {
+            if super::shelf::is_empty_terminal_continuation(section, "contents") {
+                return Ok(Vec::new());
+            }
             let page = renderer_page(section.as_object().ok_or(Failure::Format)?, &["contents"])?;
             let mut out = Vec::new();
             expand(page, 0, false, &mut out)?;
             return Ok(out);
         }
-        if let Some(grid) = cont
+        if let Some(grid_val) = cont
             .get("gridContinuation")
             .or_else(|| cont.get("musicShelfContinuation"))
-            .and_then(Value::as_object)
         {
+            if super::shelf::is_empty_terminal_continuation(grid_val, "items") {
+                return Ok(Vec::new());
+            }
+            let grid = grid_val.as_object().ok_or(Failure::Format)?;
             return Ok(vec![renderer_page(grid, &["items", "contents"])?]);
         }
     }

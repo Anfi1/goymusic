@@ -19,15 +19,12 @@ struct Attempts {
 }
 
 impl Attempts {
-    fn permitted(&self, generation: u64, now: Instant) -> Result<bool, String> {
+    fn permitted(&self, _generation: u64, now: Instant) -> Result<bool, String> {
         if self.limited.is_some_and(|until| now < until) {
             return Err(RATE_LIMITED.into());
         }
-        // В самостоятельной сборке пауза после двух промахов лишила бы доступа ко всей очереди.
-        Ok(cfg!(feature = "standalone")
-            || !self
-                .unsupported
-                .is_some_and(|(previous, until)| previous == generation && now < until))
+        // Пауза после двух промахов лишила бы доступа ко всей очереди без резервного процесса.
+        Ok(true)
     }
 
     // Один неподходящий трек не должен замедлять остальную очередь.
@@ -314,7 +311,7 @@ fn parse_player<'a>(
         .or(fallback_loudness_db);
     let streams = &doc["streamingData"];
     if doc["videoDetails"]["isLiveContent"] == true || !streams["licenseInfos"].is_null() {
-        return Ok(ParsedPlayer::Missing { loudness_db });
+        return Ok(ParsedPlayer::Unavailable);
     }
     let Some(expiry) = server_expiry(streams, started) else {
         return Ok(ParsedPlayer::Missing { loudness_db });
@@ -502,11 +499,7 @@ pub(in super::super) fn resolve(
         if !available().map_err(Failure::Stop)? {
             return Err(Failure::Stop(CANCELLED.into()));
         }
-        let client_deadline = if cfg!(feature = "standalone") {
-            deadline.min(Instant::now() + Duration::from_secs(8))
-        } else {
-            deadline.min(Instant::now() + Duration::from_millis(2500))
-        };
+        let client_deadline = deadline.min(Instant::now() + Duration::from_secs(8));
         let result = if client.supports_auth() {
             match account.as_ref() {
                 Some(account) => session::request(account, call, |headers| {
@@ -810,7 +803,7 @@ mod tests {
             let mut doc = fixture();
             let (obj, key) = field.rsplit_once('/').unwrap();
             doc.pointer_mut(obj).unwrap()[key] = json!(true);
-            assert!(direct(&doc, VID, now()).unwrap().is_none());
+            assert_eq!(direct(&doc, VID, now()).unwrap_err(), UNAVAILABLE);
         }
     }
 
@@ -839,7 +832,7 @@ mod tests {
         gate.report(8, now, false);
         assert_eq!(gate.permitted(8, now), Ok(true));
         gate.report(8, now, false);
-        assert_eq!(gate.permitted(8, now), Ok(cfg!(feature = "standalone")));
+        assert_eq!(gate.permitted(8, now), Ok(true));
         assert_eq!(gate.permitted(9, now), Ok(true));
         assert_eq!(gate.permitted(8, now + Duration::from_secs(30)), Ok(true));
         gate.limit(now, Duration::from_secs(40));

@@ -440,7 +440,7 @@ fn extract_sc_cookies(cookies: &[Value]) -> (Option<String>, Option<String>) {
         }
         match name {
             "oauth_token" if access.is_none() => access = Some(val.to_owned()),
-            "refresh_token" | "sc_refresh_token" if refresh.is_none() => {
+            "oauth_refresh_token" | "refresh_token" | "sc_refresh_token" if refresh.is_none() => {
                 refresh = Some(val.to_owned())
             }
             _ => {}
@@ -545,12 +545,6 @@ fn build_youtube_profile(cookies: &[Value], raw_ua: &str) -> Option<Vec<u8>> {
     profile.insert("X-Goog-AuthUser".into(), Value::String("0".into()));
     profile.insert("x-origin".into(), Value::String(YT_ORIGIN.into()));
     profile.insert("Origin".into(), Value::String(YT_ORIGIN.into()));
-    if let Some((_, visitor)) = selected
-        .get("VISITOR_INFO1_LIVE")
-        .filter(|(_, v)| !v.is_empty())
-    {
-        profile.insert("X-Goog-Visitor-Id".into(), Value::String(visitor.clone()));
-    }
     let bytes = serde_json::to_vec_pretty(&Value::Object(profile)).ok()?;
     crate::catalog::yt_profile_valid(&bytes).then_some(bytes)
 }
@@ -605,8 +599,19 @@ fn sleep_cancellable(
 }
 
 fn resolve_chromium(preferred: Option<PathBuf>) -> Result<PathBuf, &'static str> {
+    let is_default = preferred.is_none();
     match browser::route(preferred) {
         browser::Route::Integrated(Some(path)) => Ok(path),
+        browser::Route::External(_) if is_default => {
+            for candidate in browser::installed() {
+                if let browser::Route::Integrated(Some(path)) =
+                    browser::route(Some(candidate.path))
+                {
+                    return Ok(path);
+                }
+            }
+            Err("browser_unavailable")
+        }
         browser::Route::External(_) | browser::Route::Integrated(None) | browser::Route::Unavailable => {
             Err("browser_unavailable")
         }
@@ -727,7 +732,7 @@ pub(crate) fn save_sc_datadome(datadome: &str, user_agent: &str) {
     }
 }
 
-pub(crate) fn browser_user_agent(ws: &mut WsClient, deadline: Instant, cancelled: &mut dyn FnMut() -> bool) -> String {
+fn browser_user_agent(ws: &mut WsClient, deadline: Instant, cancelled: &mut dyn FnMut() -> bool) -> String {
     if let Ok(ver) = ws.call(
         "Browser.getVersion",
         json!({}),
@@ -817,7 +822,7 @@ pub(crate) fn soundcloud_verify_like(
     let mut is_cancelled = || process.exited();
     let user_agent = browser_user_agent(&mut ws, deadline, &mut is_cancelled);
 
-    let mut initial_cookies = vec![json!({
+    let initial_cookies = vec![json!({
         "name": "oauth_token",
         "value": token,
         "url": "https://soundcloud.com/",
@@ -825,17 +830,6 @@ pub(crate) fn soundcloud_verify_like(
         "path": "/",
         "secure": true,
     })];
-    let saved_dd = load_sc_datadome().map(|(dd, _)| dd);
-    if let Some(ref dd) = saved_dd {
-        initial_cookies.push(json!({
-            "name": "datadome",
-            "value": dd,
-            "url": "https://soundcloud.com/",
-            "domain": ".soundcloud.com",
-            "path": "/",
-            "secure": true,
-        }));
-    }
     let _ = ws.call(
         "Storage.setCookies",
         json!({ "cookies": initial_cookies }),
@@ -882,7 +876,7 @@ pub(crate) fn soundcloud_verify_like(
     } else {
         false
     };
-    let mut last_tried_datadome = saved_dd;
+    let mut last_tried_datadome: Option<String> = None;
     let mut tick: u32 = 0;
 
     loop {
@@ -1204,7 +1198,7 @@ mod tests {
         let doc: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(doc["X-Goog-AuthUser"], "0");
         assert_eq!(doc["x-origin"], YT_ORIGIN);
-        assert_eq!(doc["X-Goog-Visitor-Id"], "visitor-1");
+        assert!(doc.get("X-Goog-Visitor-Id").is_none());
         assert!(doc["User-Agent"].as_str().unwrap().contains("Chrome/134.0.0.0"));
         assert!(!doc["User-Agent"].as_str().unwrap().contains("HeadlessChrome"));
         let cookie = doc["Cookie"].as_str().unwrap();
@@ -1234,5 +1228,17 @@ mod tests {
             json!({"domain": ".soundcloud.com", "name": "datadome", "value": "good_dd_token"}),
         ];
         assert_eq!(extract_datadome_cookie(&cookies).as_deref(), Some("good_dd_token"));
+    }
+
+    #[test]
+    fn extracts_oauth_refresh_token_cookie() {
+        let cookies = vec![
+            json!({"domain": ".soundcloud.com", "name": "oauth_token", "value": "tok_a"}),
+            json!({"domain": ".soundcloud.com", "name": "oauth_refresh_token", "value": "ref_b"}),
+        ];
+        assert_eq!(
+            extract_sc_cookies(&cookies),
+            (Some("tok_a".into()), Some("ref_b".into()))
+        );
     }
 }

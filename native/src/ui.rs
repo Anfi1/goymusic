@@ -7466,7 +7466,7 @@ impl Deck {
             sample_time,
             redraw_interval,
             duration: self.duration,
-            buffered: self.buffered,
+            buffered: (!self.seeking && self.preview.is_none()).then_some(self.buffered).flatten(),
             seek_nonce: self.seek_nonce,
             interactive: self.ready(),
             cat,
