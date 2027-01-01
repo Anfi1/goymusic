@@ -203,6 +203,7 @@ impl LikedCountsCache {
 struct LikedDates {
     youtube: HashMap<String, u64>,
     soundcloud: HashMap<String, u64>,
+    yandex: HashMap<String, u64>,
 }
 
 enum ConfirmedYoutubeRating {
@@ -815,18 +816,51 @@ impl EntityState {
         self.liked_source_availability = Some([true, soundcloud, yandex]);
     }
 
-    pub(crate) fn set_yandex_likes(&mut self, rows: &[EntityTrack]) {
+    pub(crate) fn set_yandex_likes(&mut self, rows: &[EntityTrack], dates: &HashMap<String, u64>) {
+        let dates_changed = *dates != self.liked_dates.yandex;
+        if dates_changed {
+            self.liked_dates.yandex = dates.clone();
+        }
         let (snapshot, online) = self.liked_projection();
-        if snapshot.as_ref().map_or_else(|| rows.is_empty(), |page| {
+        let rows_same = snapshot.as_ref().map_or_else(|| rows.is_empty(), |page| {
             page.tracks.iter().filter(|row| LikedSource::from_track_id(&row.track.id) == LikedSource::Yandex)
                 .eq(rows)
-        }) { return; }
+        });
+        if rows_same {
+            if dates_changed {
+                for view in &mut self.views {
+                    if let Data::LikedSongs { page: Some(page), filter, sort, reversed, sources, order, .. } = &mut view.data {
+                        *order = compute_liked_order_with_dates(&page.tracks, filter, *sort, *reversed, *sources, &self.liked_dates);
+                    }
+                }
+            }
+            return;
+        }
         let mut page = snapshot.unwrap_or_else(|| Arc::new(empty_liked_page()));
         let tracks = &mut Arc::make_mut(&mut page).tracks;
         tracks.retain(|row| LikedSource::from_track_id(&row.track.id) != LikedSource::Yandex);
         tracks.extend_from_slice(rows);
         self.liked_projection = Some((page, online));
         self.restore_liked_projection();
+    }
+
+    pub(crate) fn merge_yandex_like_dates(&mut self, dates: &HashMap<String, u64>) {
+        let mut changed = false;
+        for (id, &ms) in dates {
+            if ms > 0 {
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.liked_dates.yandex.entry(id.clone()) {
+                    slot.insert(ms);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            for view in &mut self.views {
+                if let Data::LikedSongs { page: Some(page), filter, sort, reversed, sources, order, .. } = &mut view.data {
+                    *order = compute_liked_order_with_dates(&page.tracks, filter, *sort, *reversed, *sources, &self.liked_dates);
+                }
+            }
+        }
     }
 
     pub fn set_sc_import_visible(&mut self, visible: bool) {
@@ -2674,40 +2708,50 @@ impl LikedDates {
     }
 
     fn chronological_order(&self, tracks: &[EntityTrack]) -> Option<Vec<usize>> {
-        if self.soundcloud.is_empty() {
+        if self.soundcloud.is_empty() && self.yandex.is_empty() {
             return None;
         }
-        let (mut soundcloud, others): (Vec<_>, Vec<_>) = (0..tracks.len()).partition(|&index| {
-            LikedSource::from_track_id(&tracks[index].track.id) == LikedSource::SoundCloud
+        let (mut other, youtube): (Vec<_>, Vec<_>) = (0..tracks.len()).partition(|&index| {
+            matches!(
+                LikedSource::from_track_id(&tracks[index].track.id),
+                LikedSource::SoundCloud | LikedSource::Yandex
+            )
         });
-        if soundcloud.is_empty() {
-            return Some(others);
+        if other.is_empty() {
+            return Some(youtube);
         }
-        let sc_date = |index: usize| self.soundcloud.get(&tracks[index].track.id).copied().unwrap_or(0);
-        soundcloud.sort_by_key(|&index| std::cmp::Reverse(sc_date(index)));
-        let mut soundcloud = soundcloud.into_iter().peekable();
+        let other_date = |index: usize| {
+            let id = &tracks[index].track.id;
+            match LikedSource::from_track_id(id) {
+                LikedSource::SoundCloud => self.soundcloud.get(id).copied().unwrap_or(0),
+                LikedSource::Yandex => self.yandex.get(id).copied().unwrap_or(0),
+                LikedSource::YouTube => 0,
+            }
+        };
+        other.sort_by(|&a, &b| other_date(b).cmp(&other_date(a)));
+        let mut other = other.into_iter().peekable();
         let mut order = Vec::with_capacity(tracks.len());
         let mut first_unplaced = 0;
         let mut previous_date = u64::MAX;
 
         // Локальные даты YouTube задают границы вставки, но не меняют порядок строк YouTube.
-        for (index, &row) in others.iter().enumerate() {
+        for (index, &row) in youtube.iter().enumerate() {
             let Some(&date) = self.youtube.get(&tracks[row].track.id).filter(|&&date| date < previous_date) else {
                 continue;
             };
-            order.extend_from_slice(&others[first_unplaced..index]);
-            while let Some(row) = soundcloud.next_if(|&row| sc_date(row) > date) {
+            order.extend_from_slice(&youtube[first_unplaced..index]);
+            while let Some(row) = other.next_if(|&row| other_date(row) > date) {
                 order.push(row);
             }
             order.push(row);
             first_unplaced = index + 1;
             previous_date = date;
         }
-        while let Some(row) = soundcloud.next_if(|&row| sc_date(row) > 0) {
+        while let Some(row) = other.next_if(|&row| other_date(row) > 0) {
             order.push(row);
         }
-        order.extend_from_slice(&others[first_unplaced..]);
-        order.extend(soundcloud);
+        order.extend_from_slice(&youtube[first_unplaced..]);
+        order.extend(other);
         Some(order)
     }
 }
@@ -4078,6 +4122,7 @@ mod tests {
         let dates = LikedDates {
             youtube: [("yt1".into(), 300), ("yt2".into(), 300), ("yt3".into(), 400), ("yt4".into(), 150)].into(),
             soundcloud: [("sc:1".into(), 100), ("sc:2".into(), 200), ("sc:3".into(), 300), ("sc:4".into(), 350)].into(),
+            yandex: HashMap::new(),
         };
         let order = |filter, reversed, sources| {
             compute_liked_order_with_dates(&tracks, filter, LikedSort::Default, reversed, sources, &dates)
@@ -4088,6 +4133,29 @@ mod tests {
         assert_eq!(order("", true, [true; 3]), expected.into_iter().rev().collect::<Vec<_>>());
         assert_eq!(order("sc:", false, [true; 3]), ["sc:4", "sc:3", "sc:2", "sc:1", "sc:5"]);
         assert_eq!(order("", false, [true, false, false]), ["yt0", "yt1", "yt2", "yt3", "yt4", "yt5"]);
+    }
+
+    #[test]
+    fn chronological_order_interleaves_youtube_soundcloud_and_yandex_by_date() {
+        let tracks = ["yt0", "yt1", "yt2", "sc:1", "yandex:10", "yandex:20", "yandex:30"]
+            .map(|id| entity_track(id, id, "Artist", None));
+        let dates = LikedDates {
+            youtube: [("yt0".into(), 300), ("yt1".into(), 150)].into(),
+            soundcloud: [("sc:1".into(), 200)].into(),
+            yandex: [("yandex:10".into(), 350), ("yandex:20".into(), 180)].into(),
+        };
+        let order: Vec<_> = compute_liked_order_with_dates(&tracks, "", LikedSort::Default, false, [true; 3], &dates)
+            .into_iter().map(|i| tracks[i].track.id.as_str()).collect();
+        assert_eq!(order, ["yandex:10", "yt0", "sc:1", "yandex:20", "yt1", "yt2", "yandex:30"]);
+
+        let yt_ya_only = LikedDates {
+            youtube: [("yt0".into(), 300), ("yt1".into(), 150)].into(),
+            soundcloud: HashMap::new(),
+            yandex: [("yandex:10".into(), 350), ("yandex:20".into(), 180)].into(),
+        };
+        let order2: Vec<_> = compute_liked_order_with_dates(&tracks, "", LikedSort::Default, false, [true; 3], &yt_ya_only)
+            .into_iter().map(|i| tracks[i].track.id.as_str()).collect();
+        assert_eq!(order2, ["yandex:10", "yt0", "yandex:20", "yt1", "yt2", "sc:1", "yandex:30"]);
     }
 
     #[test]

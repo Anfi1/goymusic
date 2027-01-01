@@ -13,6 +13,7 @@ const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Default)]
 pub(super) struct State {
     rows: Vec<EntityTrack>,
+    dates: HashMap<String, u64>,
     loaded: bool,
     complete: bool,
     read: Option<CatalogCall>,
@@ -27,6 +28,7 @@ pub(super) struct State {
 #[derive(Clone, Debug)]
 pub(super) struct CachedLikes {
     rows: Vec<EntityTrack>,
+    dates: HashMap<String, u64>,
     complete: bool,
 }
 
@@ -51,6 +53,8 @@ struct CachedTrack {
     artwork: Option<String>,
     duration: Option<String>,
     available: Option<bool>,
+    #[serde(default)]
+    liked_at_ms: Option<u64>,
 }
 
 fn cache_artwork(value: &str) -> Option<String> {
@@ -71,7 +75,7 @@ fn cache_entity_id(id: &str) -> Option<String> {
 }
 
 impl CachedTrack {
-    fn from_row(row: &EntityTrack) -> Option<Self> {
+    fn from_row(row: &EntityTrack, liked_at_ms: Option<u64>) -> Option<Self> {
         let track = &row.track;
         Some(Self {
             id: yandex_collection::track_id(&track.id)?.to_owned(),
@@ -80,6 +84,7 @@ impl CachedTrack {
             artist_ids: row.artist_ids.iter().map(|id| id.as_deref().and_then(cache_entity_id)).collect(),
             artwork: track.artwork.as_deref().and_then(cache_artwork),
             duration: row.duration.clone(), available: row.is_available,
+            liked_at_ms: liked_at_ms.filter(|&ms| ms > 0),
         })
     }
 
@@ -118,9 +123,26 @@ fn open(root: &Path) -> io::Result<Connection> {
             artwork TEXT,
             duration TEXT,
             available INTEGER CHECK (available IN (0, 1)),
+            liked_at_ms INTEGER,
             PRIMARY KEY (account, position)
         ) WITHOUT ROWID;
     ").map_err(library_db::err)?;
+    let has_liked_at = {
+        let mut stmt = db.prepare("PRAGMA table_info(ya_likes)").map_err(library_db::err)?;
+        let mut cols = stmt.query([]).map_err(library_db::err)?;
+        let mut found = false;
+        while let Some(col) = cols.next().map_err(library_db::err)? {
+            if col.get::<_, String>(1).map_err(library_db::err)? == "liked_at_ms" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_liked_at {
+        db.execute("ALTER TABLE ya_likes ADD COLUMN liked_at_ms INTEGER", [])
+            .map_err(library_db::err)?;
+    }
     Ok(db)
 }
 
@@ -135,14 +157,15 @@ fn replace_snapshot(db: &Transaction<'_>, snapshot: &CacheFile) -> io::Result<()
         .map_err(library_db::err)?;
     db.execute("DELETE FROM ya_likes WHERE account = ?1", [&snapshot.account]).map_err(library_db::err)?;
     let mut insert = db.prepare("INSERT INTO ya_likes
-        (account, position, track_id, title, artist, album, album_id, artists, artist_ids, artwork, duration, available)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)").map_err(library_db::err)?;
+        (account, position, track_id, title, artist, album, album_id, artists, artist_ids, artwork, duration, available, liked_at_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)").map_err(library_db::err)?;
     for (position, track) in snapshot.tracks.iter().enumerate() {
         let artists = serde_json::to_string(&track.artists).map_err(library_db::err)?;
         let artist_ids = serde_json::to_string(&track.artist_ids).map_err(library_db::err)?;
         let position = i64::try_from(position).map_err(library_db::err)?;
+        let liked_at_ms = track.liked_at_ms.filter(|&ms| ms > 0).and_then(|ms| i64::try_from(ms).ok());
         insert.execute(params![snapshot.account, position, track.id, track.title, track.artist, track.album,
-            track.album_id, artists, artist_ids, track.artwork, track.duration, track.available]).map_err(library_db::err)?;
+            track.album_id, artists, artist_ids, track.artwork, track.duration, track.available, liked_at_ms]).map_err(library_db::err)?;
     }
     Ok(())
 }
@@ -207,22 +230,28 @@ fn read_cache(root: &Path, account: &str) -> io::Result<Option<CachedLikes>> {
     let tx = db.transaction().map_err(library_db::err)?;
     let Some(complete) = completeness(&tx, account)? else { return Ok(None); };
     let mut select = tx.prepare("SELECT track_id, title, artist, album, album_id, artists, artist_ids,
-        artwork, duration, available FROM ya_likes WHERE account = ?1 ORDER BY position").map_err(library_db::err)?;
+        artwork, duration, available, liked_at_ms FROM ya_likes WHERE account = ?1 ORDER BY position").map_err(library_db::err)?;
     let mut rows = Vec::new();
+    let mut dates = HashMap::new();
     let mut query = select.query([account]).map_err(library_db::err)?;
     while let Some(row) = query.next().map_err(library_db::err)? {
         let read = || -> rusqlite::Result<_> {
+            let liked_at_ms = row.get::<_, Option<i64>>(10)?.and_then(|ms| u64::try_from(ms).ok()).filter(|&ms| ms > 0);
             Ok((CachedTrack {
                 id: row.get(0)?, title: row.get(1)?, artist: row.get(2)?, album: row.get(3)?, album_id: row.get(4)?,
                 artists: Vec::new(), artist_ids: Vec::new(), artwork: row.get(7)?, duration: row.get(8)?, available: row.get(9)?,
+                liked_at_ms,
             }, row.get::<_, String>(5)?, row.get::<_, String>(6)?))
         };
         let (mut track, artists, artist_ids) = read().map_err(library_db::err)?;
         track.artists = serde_json::from_str(&artists)?;
         track.artist_ids = serde_json::from_str(&artist_ids)?;
+        if let Some(ms) = track.liked_at_ms {
+            dates.insert(format!("yandex:{}", track.id), ms);
+        }
         rows.push(track.into_row().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid Yandex likes row"))?);
     }
-    Ok(Some(CachedLikes { rows, complete }))
+    Ok(Some(CachedLikes { rows, dates, complete }))
 }
 
 fn write_cache(root: &Path, snapshot: &CacheFile, current: &AtomicU64, revision: u64) -> io::Result<()> {
@@ -253,6 +282,16 @@ impl State {
         let mut ids = HashSet::new();
         self.rows = snapshot.tracks.into_iter().filter(|row| yandex_collection::track_id(&row.track.id)
             .is_some_and(|id| ids.insert(id.to_owned()))).collect();
+        let mut merged = HashMap::with_capacity(self.rows.len());
+        for row in &self.rows {
+            if let Some(num) = yandex_collection::track_id(&row.track.id) {
+                let key = format!("yandex:{num}");
+                if let Some(&ms) = snapshot.dates.get(&key).or_else(|| self.dates.get(&key)).filter(|&&ms| ms > 0) {
+                    merged.insert(key, ms);
+                }
+            }
+        }
+        self.dates = merged;
         self.complete = snapshot.complete;
         true
     }
@@ -267,10 +306,31 @@ impl Deck {
     }
 
     pub(super) fn sync_yandex_likes(&mut self) {
-        let rows = if self.yandex_ready() { self.yandex_likes.rows.as_slice() } else { &[] };
+        let empty = HashMap::new();
+        let (rows, dates) = if self.yandex_ready() {
+            (self.yandex_likes.rows.as_slice(), &self.yandex_likes.dates)
+        } else {
+            (&[][..], &empty)
+        };
         self.liked_index.hydrate_yandex(rows);
-        self.entity.set_yandex_likes(rows);
+        self.entity.set_yandex_likes(rows, dates);
         self.entity.sync_artist_likes(&self.liked_index);
+    }
+
+    pub(super) fn merge_electron_yandex_like_dates(&mut self, dates: &HashMap<String, u64>) {
+        let mut changed = false;
+        for (id, &ms) in dates {
+            if ms > 0 {
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.yandex_likes.dates.entry(id.clone()) {
+                    slot.insert(ms);
+                    changed = true;
+                }
+            }
+        }
+        self.entity.merge_yandex_like_dates(dates);
+        if changed && self.yandex_ready() {
+            self.sync_yandex_likes();
+        }
     }
 
     pub(super) fn reset_yandex_likes(&mut self) {
@@ -278,6 +338,7 @@ impl Deck {
         if let Some(call) = self.yandex_likes.read.take() { call.cancel(); }
         for (_, call) in self.yandex_likes.pending.drain() { call.cancel(); }
         self.yandex_likes.rows = Vec::new();
+        self.yandex_likes.dates.clear();
         self.yandex_likes.loaded = false;
         self.yandex_likes.complete = false;
         self.yandex_likes.cache_opened = false;
@@ -316,6 +377,7 @@ impl Deck {
         self.yandex_likes.cache_reading = false;
         let artwork = if let Some(cache) = cache {
             self.yandex_likes.rows = cache.rows;
+            self.yandex_likes.dates = cache.dates;
             self.yandex_likes.complete = cache.complete;
             self.sync_yandex_likes();
             self.fetch_pictures()
@@ -327,12 +389,17 @@ impl Deck {
         let state = &self.yandex_likes;
         let Some((account, path)) = state.cache_location() else { return Task::none(); };
         let rows = state.rows.clone();
+        let dates = state.dates.clone();
         let complete = state.complete;
         let current = state.write_revision.clone();
         let revision = current.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         Task::perform(async move {
             let _ = tokio::task::spawn_blocking(move || {
-                let tracks = rows.iter().map(CachedTrack::from_row).collect::<Option<Vec<_>>>();
+                let tracks = rows.iter().map(|row| {
+                    let ms = yandex_collection::track_id(&row.track.id)
+                        .and_then(|num| dates.get(&format!("yandex:{num}")).copied());
+                    CachedTrack::from_row(row, ms)
+                }).collect::<Option<Vec<_>>>();
                 if let Some(tracks) = tracks {
                     let _ = write_cache(&path, &CacheFile { account, complete, tracks }, &current, revision);
                 }
@@ -392,11 +459,19 @@ impl Deck {
         let can_save = !liked || row.is_some();
         if can_save {
             self.yandex_likes.rows.retain(|row| yandex_collection::track_id(&row.track.id) != Some(id.as_str()));
+            self.yandex_likes.dates.remove(&format!("yandex:{id}"));
         }
         if liked {
             if let Some(mut row) = row {
                 if !row.track.id.starts_with("yandex:") { row.track.id = format!("yandex:{id}"); }
                 self.yandex_likes.rows.insert(0, row);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                if now_ms > 0 {
+                    self.yandex_likes.dates.insert(format!("yandex:{id}"), now_ms);
+                }
             } else {
                 self.yandex_likes.loaded = false;
             }
@@ -418,7 +493,7 @@ mod tests {
             album: Some("An album".into()), album_id: Some("yandex:42".into()),
             artists: vec![Some("An artist".into())], artist_ids: vec![Some("yandex:3".into())],
             artwork: Some("https://avatars.yandex.net/get-music-content/42/400x400?remove=1".into()),
-            duration: Some("2:35".into()), available: Some(true),
+            duration: Some("2:35".into()), available: Some(true), liked_at_ms: None,
         }
     }
 
@@ -486,6 +561,7 @@ mod tests {
         let snapshot = |account: &str, complete, ids: &[&str]| catalog::YandexLikes {
             account_id: Some(account.into()), complete,
             tracks: ids.iter().map(|id| track(id).into_row().unwrap()).collect(),
+            dates: HashMap::new(),
         };
         assert!(state.apply_remote(snapshot("10", true, &["11", "12"])));
         assert!(!state.apply_remote(snapshot("20", true, &["15"])));
@@ -501,11 +577,43 @@ mod tests {
         let mut row = track("17").into_row().unwrap();
         row.track.local = Some(PathBuf::from("private-directory/audio.wav"));
         row.track.artwork = Some("https://audio.example.invalid/play?token=private-value".into());
-        let data = serde_json::to_string(&CachedTrack::from_row(&row).unwrap()).unwrap();
+        let data = serde_json::to_string(&CachedTrack::from_row(&row, Some(1_700_000_000_000)).unwrap()).unwrap();
         assert!(!data.contains("private-directory"));
         assert!(!data.contains("private-value"));
         let restored = serde_json::from_str::<CachedTrack>(&data).unwrap().into_row().unwrap();
         assert!(restored.track.needs_catalog());
         assert!(restored.track.artwork.is_none());
+    }
+
+    #[test]
+    fn sqlite_migrates_missing_liked_at_ms_and_round_trips_dates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        {
+            let db = library_db::open(root).unwrap();
+            db.execute_batch("
+                CREATE TABLE ya_likes_meta (account TEXT PRIMARY KEY NOT NULL, complete INTEGER NOT NULL CHECK (complete IN (0, 1)));
+                CREATE TABLE ya_likes (
+                    account TEXT NOT NULL REFERENCES ya_likes_meta(account) ON DELETE CASCADE,
+                    position INTEGER NOT NULL CHECK (position >= 0),
+                    track_id TEXT NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL,
+                    album TEXT, album_id TEXT, artists TEXT NOT NULL, artist_ids TEXT NOT NULL,
+                    artwork TEXT, duration TEXT, available INTEGER CHECK (available IN (0, 1)),
+                    PRIMARY KEY (account, position)
+                ) WITHOUT ROWID;
+                INSERT INTO ya_likes_meta (account, complete) VALUES ('10', 1);
+                INSERT INTO ya_likes (account, position, track_id, title, artist, artists, artist_ids)
+                VALUES ('10', 0, '11', 'Old', 'Artist', '[]', '[]');
+            ").unwrap();
+        }
+        let migrated = read_cache(root, "10").unwrap().unwrap();
+        assert!(migrated.dates.is_empty());
+
+        let mut dated = track("12");
+        dated.liked_at_ms = Some(1_750_000_000_000);
+        let current = AtomicU64::new(1);
+        write_cache(root, &CacheFile { account: "10".into(), complete: true, tracks: vec![dated] }, &current, 1).unwrap();
+        let loaded = read_cache(root, "10").unwrap().unwrap();
+        assert_eq!(loaded.dates.get("yandex:12"), Some(&1_750_000_000_000));
     }
 }

@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use super::{check_call, CatalogCall, Reply, RpcResult};
 use timestamp::timestamp;
+pub(crate) use timestamp::parse_iso8601_ms;
 use transport::Client;
 
 mod account;

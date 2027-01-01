@@ -12146,6 +12146,20 @@ impl Deck {
                         if import {
                             let before = self.entity.youtube_liked_dates().len();
                             let mut rows = data.liked_tracks;
+                            let mut ya_dates = HashMap::new();
+                            for row in &rows {
+                                if !row.youtube_liked {
+                                    if let (Some(num), Some(ms)) = (
+                                        yandex_collection::track_id(&row.id),
+                                        row.liked_at_ms.filter(|&ms| ms > 0),
+                                    ) {
+                                        ya_dates.insert(format!("yandex:{num}"), ms);
+                                    }
+                                }
+                            }
+                            if !ya_dates.is_empty() {
+                                self.merge_electron_yandex_like_dates(&ya_dates);
+                            }
                             if self.liked_hydration.canonical_complete {
                                 rows.retain(|row| self.liked_ids_cache.contains(&row.id));
                             }

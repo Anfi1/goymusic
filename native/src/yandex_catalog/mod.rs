@@ -89,12 +89,25 @@ fn likes(api: &dyn Api, uid: &str) -> Result<super::YandexLikes, String> {
         }
     }
     let shorts = array(&lib["tracks"])?;
+    let mut dates = HashMap::new();
+    for item in shorts {
+        if let (Some(track_id), Some(ts)) = (
+            id(&item["id"]),
+            item["timestamp"]
+                .as_str()
+                .and_then(super::parse_iso8601_ms)
+                .filter(|&ms| ms > 0),
+        ) {
+            dates.insert(format!("yandex:{track_id}"), ts);
+        }
+    }
     // Сразу освобождаем JSON текущей порции, даже если в библиотеке тысячи лайков.
     let rows = tracks(api, shorts)?;
     Ok(super::YandexLikes {
         account_id: Some(uid.to_owned()),
         complete: rows.len() == shorts.len(),
         tracks: rows,
+        dates,
     })
 }
 

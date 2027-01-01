@@ -3035,17 +3035,15 @@ fn history_row<'a>(
     pictures: &impl Fn(&str) -> Option<&'a Picture>,
 ) -> Element<'a, Message> {
     let cover = artwork(entry.track.track.id.as_str(), ROW_COVER, false, 4.0, palette, pictures);
-    let cover = if crate::entity_view::LikedSource::from_track_id(&entry.track.track.id)
-        == crate::entity_view::LikedSource::SoundCloud
-    {
-        stack![
+    let cover = match crate::entity_view::LikedSource::from_track_id(&entry.track.track.id) {
+        crate::entity_view::LikedSource::SoundCloud => stack![
             cover,
             container(
-                container(d_icon(DIcon::CloudOutline, palette.brand_soundcloud, 11.0))
+                container(d_icon(DIcon::CloudOutline, palette.brand_soundcloud, 12.0))
                     .padding([1, 2])
                     .style(|_| container::Style {
-                        background: Some(with_alpha(Color::BLACK, 0.60).into()),
-                        border: border::rounded(3.0),
+                        background: Some(with_alpha(Color::BLACK, 0.55).into()),
+                        border: border::rounded(4.0),
                         ..Default::default()
                     }),
             )
@@ -3054,9 +3052,25 @@ fn history_row<'a>(
             .padding(2)
             .align_x(alignment::Horizontal::Right)
             .align_y(alignment::Vertical::Bottom),
-        ].width(ROW_COVER).height(ROW_COVER).into()
-    } else {
-        cover
+        ].width(ROW_COVER).height(ROW_COVER).into(),
+        crate::entity_view::LikedSource::Yandex => stack![
+            cover,
+            container(
+                container(d_icon(DIcon::Yandex, palette.brand_yandex, 12.0))
+                    .padding([1, 2])
+                    .style(|_| container::Style {
+                        background: Some(with_alpha(Color::BLACK, 0.55).into()),
+                        border: border::rounded(4.0),
+                        ..Default::default()
+                    }),
+            )
+            .width(ROW_COVER)
+            .height(ROW_COVER)
+            .padding(2)
+            .align_x(alignment::Horizontal::Right)
+            .align_y(alignment::Vertical::Bottom),
+        ].width(ROW_COVER).height(ROW_COVER).into(),
+        crate::entity_view::LikedSource::YouTube => cover,
     };
     let title_color = if active { palette.accent } else { palette.text_main };
     let artist_text = if entry.track.track.artist.trim().is_empty() {
@@ -5296,20 +5310,7 @@ impl canvas::Program<Message> for DGlyph {
                     f.fill(&tri, fg);
                 }
                 DIcon::Yandex => {
-                    let bg = Color::from_rgba(0x14 as f32 / 255.0, 0x10 as f32 / 255.0, 0x0c as f32 / 255.0, c.a);
-                    let fg = Color::from_rgba(1.0, 0xee as f32 / 255.0, 0.0, c.a);
-                    f.fill(&Path::rounded_rectangle(Point::new(1.5, 1.5), Size::new(21.0, 21.0), 6.0.into()), bg);
-                    let center = Point::new(12.0, 12.0);
-                    let star = Path::new(|b| {
-                        for i in 0..18 {
-                            let angle = -std::f32::consts::FRAC_PI_2 + (i as f32 * std::f32::consts::PI / 9.0);
-                            let radius = if i % 2 == 0 { if i % 4 == 0 { 8.6 } else { 7.2 } } else { 2.4 };
-                            let pt = Point::new(center.x + angle.cos() * radius, center.y + angle.sin() * radius);
-                            if i == 0 { b.move_to(pt); } else { b.line_to(pt); }
-                        }
-                        b.close();
-                    });
-                    f.fill(&star, fg);
+                    crate::glyph::draw_yandex_icon(f, c.a);
                 }
                 DIcon::SoundCloud => {
                     for (x, y, h) in [(1.8, 13.0, 4.2), (3.9, 11.6, 5.6), (6.0, 10.0, 7.2), (8.1, 10.4, 6.8)] {

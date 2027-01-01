@@ -3,6 +3,32 @@ use iced::{mouse, Color, Element, Point, Radians, Rectangle, Renderer, Size, The
 use iced::widget::canvas::{self, fill, path::Arc, Cache, Fill, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
 use crate::Message;
 
+/// Официальная иконка Яндекс Музыки (совпадает с YandexMusicIcon.tsx в Electron).
+pub fn draw_yandex_icon(f: &mut Frame, alpha: f32) {
+    const STAR: [(f32, f32); 36] = [
+        (21.811, 9.623), (21.733, 9.235), (18.435, 8.659), (20.351, 6.066),
+        (20.128, 5.823), (17.309, 7.174), (17.666, 3.584), (17.376, 3.418),
+        (15.66, 6.321), (13.732, 2.0), (13.398, 2.0), (13.855, 6.177),
+        (9.008, 2.299), (8.596, 2.421), (12.329, 7.108), (4.941, 4.648),
+        (4.607, 5.025), (11.203, 8.781), (2.1, 9.534), (2.0, 10.1),
+        (11.459, 11.13), (3.571, 17.656), (3.905, 18.111), (13.298, 13.003),
+        (11.437, 22.0), (12.006, 22.0), (15.604, 13.534), (17.799, 20.16),
+        (18.189, 19.861), (17.287, 13.125), (20.707, 17.003), (20.93, 16.648),
+        (18.312, 11.839), (21.966, 13.191), (22.0, 12.781), (18.724, 10.366),
+    ];
+    let bg = Color::from_rgba(0x11 as f32 / 255.0, 0x05 as f32 / 255.0, 0x03 as f32 / 255.0, alpha);
+    let fg = Color::from_rgba(1.0, 0xee as f32 / 255.0, 0.0, alpha);
+    f.fill(&Path::rounded_rectangle(Point::new(0.0, 0.0), Size::new(24.0, 24.0), (41.0_f32 / 6.0).into()), bg);
+    let star = Path::new(|b| {
+        for (i, &(x, y)) in STAR.iter().enumerate() {
+            let pt = Point::new(x, y);
+            if i == 0 { b.move_to(pt); } else { b.line_to(pt); }
+        }
+        b.close();
+    });
+    f.fill(&star, fg);
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Shape {
     // Парные иконки бокового меню (DeckIcons.tsx)
@@ -1289,35 +1315,7 @@ impl canvas::Program<Message> for Glyph {
                     f.fill(&cloud, c);
                 }
                 Shape::Yandex => {
-                    // Чистая гладкая 10-лучевая звезда Яндекс Музыки без темного квадратного фона.
-                    let star_color = match self.1 {
-                        Ink::Light | Ink::White => Color::from_rgb8(0xff, 0xee, 0x00),
-                        other => other.color(),
-                    };
-                    let center = Point::new(12.0, 12.0);
-                    let rays = 10;
-                    let star = Path::new(|b| {
-                        for i in 0..(rays * 2) {
-                            let angle = -std::f32::consts::FRAC_PI_2
-                                + (i as f32 * std::f32::consts::PI / rays as f32);
-                            let radius = if i % 2 == 0 {
-                                if i % 4 == 0 { 10.4 } else { 8.3 }
-                            } else {
-                                3.1
-                            };
-                            let pt = Point::new(
-                                center.x + angle.cos() * radius,
-                                center.y + angle.sin() * radius,
-                            );
-                            if i == 0 {
-                                b.move_to(pt);
-                            } else {
-                                b.line_to(pt);
-                            }
-                        }
-                        b.close();
-                    });
-                    f.fill(&star, star_color);
+                    draw_yandex_icon(f, c.a);
                 }
 
                 // --- Статус и действия ---

@@ -647,12 +647,16 @@ impl State {
                 return Err("The local SoundCloud likes list is full".into());
             }
             let fallback = id.rsplit('/').next().unwrap_or(&id).replace('-', " ");
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
             let mut row = make_track(
                 id.clone(), id,
                 known.filter(|track| !track.title.is_empty()).map_or(fallback, |track| track.title.clone()),
                 known.map_or_else(String::new, |track| track.artist.clone()),
                 known.and_then(|track| track.artwork.as_deref()).and_then(cache_artwork),
-                None,
+                (now_ms > 0).then_some(now_ms),
             )?;
             row.row.duration = known.and_then(|track| track.duration.clone());
             row.row.track.duration = row.row.duration.clone();

@@ -1,16 +1,15 @@
 pub(super) fn timestamp(raw: &str) -> u64 {
-    parse_utc_ms(raw).unwrap_or(0)
+    parse_iso8601_ms(raw).unwrap_or(0)
 }
 
-fn parse_utc_ms(raw: &str) -> Option<u64> {
+pub(crate) fn parse_iso8601_ms(raw: &str) -> Option<u64> {
     let b = raw.as_bytes();
-    if b.len() != 20
+    if b.len() < 20
         || b[4] != b'-'
         || b[7] != b'-'
         || b[10] != b'T'
         || b[13] != b':'
         || b[16] != b':'
-        || b[19] != b'Z'
     {
         return None;
     }
@@ -31,9 +30,51 @@ fn parse_utc_ms(raw: &str) -> Option<u64> {
         return None;
     }
 
+    let mut pos = 19;
+    let mut millis = 0u64;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        let mut scale = 100u64;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            if scale > 0 {
+                millis += u64::from(b[pos] - b'0') * scale;
+                scale /= 10;
+            }
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+
+    let tz = &b[pos..];
+    let offset_secs: i64 = match tz {
+        [b'Z'] | [b'z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2]
+        | [sign @ (b'+' | b'-'), h1, h2, m1, m2] => {
+            let hh = parse_u32(&[*h1, *h2])?;
+            let mm = parse_u32(&[*m1, *m2])?;
+            if hh > 23 || mm > 59 {
+                return None;
+            }
+            let total = i64::from(hh) * 3_600 + i64::from(mm) * 60;
+            if *sign == b'+' { total } else { -total }
+        }
+        _ => return None,
+    };
+
     let days = days_since_epoch(year, month, day);
-    let secs = days * 86_400 + u64::from(hour) * 3_600 + u64::from(minute) * 60 + u64::from(second);
-    Some(secs * 1_000)
+    let secs = i128::from(days) * 86_400
+        + i128::from(hour) * 3_600
+        + i128::from(minute) * 60
+        + i128::from(second)
+        - i128::from(offset_secs);
+    if secs < 0 {
+        return None;
+    }
+    let secs = u64::try_from(secs).ok()?;
+    secs.checked_mul(1_000)?.checked_add(millis)
 }
 
 fn parse_u32(bytes: &[u8]) -> Option<u32> {
@@ -125,14 +166,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_iso8601_offsets_and_fractional_seconds() {
+        assert_eq!(timestamp("2026-06-27T14:09:54.250Z"), 1_782_569_394_250);
+        assert_eq!(timestamp("2026-06-27T14:09:54+00:00"), 1_782_569_394_000);
+        assert_eq!(timestamp("2026-06-27T17:09:54+03:00"), 1_782_569_394_000);
+        assert_eq!(timestamp("2026-06-27T14:09:54.123456+0000"), 1_782_569_394_123);
+        assert_eq!(timestamp("1970-01-01T00:00:00+03:00"), 0);
+    }
+
+    #[test]
     fn rejects_malformed_and_multibyte_inputs() {
         for invalid in [
             "",
             "2026-06-27T14:09:5Z",
-            "2026-06-27T14:09:54.000Z",
+            "2026-06-27T14:09:54.Z",
+            "2026-06-27T14:09:54+24:00",
             "2026-06-27 14:09:54Z",
             "2026-06-27t14:09:54z",
-            "2026-06-27T14:09:54+00:00",
             " 2026-06-27T14:09:54Z",
             "+026-06-27T14:09:54Z",
             "2026-06-27\u{0422}14:09:5Z",

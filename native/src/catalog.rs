@@ -2443,11 +2443,14 @@ fn yandex_row(row: serde_json::Value) -> Option<EntityTrack> {
     serde_json::from_value::<YandexCollectionTrack>(row).ok()?.into_entity_track()
 }
 
+pub(crate) use sc_catalog::parse_iso8601_ms;
+
 #[derive(Clone, Debug)]
 pub(crate) struct YandexLikes {
     pub account_id: Option<String>,
     pub complete: bool,
     pub tracks: Vec<EntityTrack>,
+    pub dates: HashMap<String, u64>,
 }
 
 pub(crate) fn yandex_liked_tracks(call: CatalogCall) -> Result<YandexLikes, String> {

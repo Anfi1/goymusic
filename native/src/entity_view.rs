@@ -2266,11 +2266,11 @@ where
         LikedSource::SoundCloud => stack![
             base_art,
             container(
-                container(glyph(Icon::SoundCloud, Ink::Custom(Color::from_rgb8(0xff, 0x55, 0x00)), 10.0))
+                container(glyph(Icon::SoundCloud, Ink::Custom(palette.brand_soundcloud), 12.0))
                     .padding([1, 2])
                     .style(|_| container::Style {
-                        background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.58).into()),
-                        border: border::rounded(3),
+                        background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.55).into()),
+                        border: border::rounded(4),
                         ..Default::default()
                     }),
             )
@@ -2286,11 +2286,11 @@ where
         LikedSource::Yandex => stack![
             base_art,
             container(
-                container(glyph(Icon::Yandex, Ink::Custom(Color::from_rgb8(0xfc, 0x3f, 0x1d)), 10.0))
+                container(glyph(Icon::Yandex, Ink::Custom(palette.brand_yandex), 12.0))
                     .padding([1, 2])
                     .style(|_| container::Style {
-                        background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.58).into()),
-                        border: border::rounded(3),
+                        background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.55).into()),
+                        border: border::rounded(4),
                         ..Default::default()
                     }),
             )
@@ -4374,14 +4374,7 @@ impl canvas::Program<Message> for EntityGlyph {
                     f.fill(&cloud, c);
                 }
                 Icon::Yandex => {
-                    f.fill(&Path::circle(Point::new(12.0, 12.0), 9.6), c);
-                    let star = Stroke::default()
-                        .with_width(1.5)
-                        .with_color(Color::from_rgb8(0x18, 0x18, 0x18))
-                        .with_line_cap(LineCap::Round);
-                    f.stroke(&polyline(&[(12.0, 6.4), (12.0, 12.0)], false), star);
-                    f.stroke(&polyline(&[(12.0, 12.0), (7.4, 15.8)], false), star);
-                    f.stroke(&polyline(&[(12.0, 12.0), (16.6, 15.8)], false), star);
+                    crate::glyph::draw_yandex_icon(f, c.a);
                 }
                 Icon::Clock => {
                     f.stroke(&Path::circle(Point::new(12.0, 12.0), 9.0), stroke);

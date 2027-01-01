@@ -479,9 +479,9 @@ fn hydrate_with_budget(
             if name == "yt_liked" {
                 entry.youtube = true;
                 entry.index = row["originalIndex"].as_i64();
-                if let Some(date) = number(&row["likedAt"], 1.0, JS_MAX_INT) {
-                    entry.date = Some(date as u64);
-                }
+            }
+            if let Some(date) = number(&row["likedAt"], 1.0, JS_MAX_INT) {
+                entry.date = Some(date as u64);
             }
         }
     }

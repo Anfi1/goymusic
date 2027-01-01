@@ -1285,7 +1285,7 @@ fn track_source_badge(track: &Track, p: DeckPalette) -> Option<Element<'static, 
         return None;
     };
     let label = if shape == Shape::SoundCloud { "SoundCloud" } else { "Yandex Music" };
-    let badge = container(icon(shape, Ink::Custom(color), 10.0))
+    let badge = container(icon(shape, Ink::Custom(color), 12.0))
         .padding([1, 2])
         .style(|_| container::Style {
             background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
