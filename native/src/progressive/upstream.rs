@@ -247,6 +247,8 @@ fn open(
             continue;
         }
         if !matches!(status, 200 | 206) {
+            let host = current.host_str().unwrap_or("unknown");
+            crate::diag_log::warn("proxy", &format!("upstream status {status} host={host}"));
             return Err(if (400..600).contains(&status) {
                 status
             } else {

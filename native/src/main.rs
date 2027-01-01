@@ -7,6 +7,7 @@ mod audio;
 mod catalog;
 mod direct_network;
 mod deck_tooltip;
+mod diag_log;
 mod discovery_view;
 mod entity_state;
 mod entity_view;
@@ -607,6 +608,16 @@ fn main() -> iced::Result {
     if let Some(code) = sync_local_library::maybe_run() { std::process::exit(code); }
     // Expose auto-detected runtime binaries (including downloaded ones) before spawning threads.
     let status = runtime_deps::inspect();
+    diag_log::info(
+        "startup",
+        &format!(
+            "goymusic-native version={} mode={} ffmpeg={} ca_bundle={}",
+            env!("CARGO_PKG_VERSION"),
+            if cfg!(feature = "standalone") { "standalone" } else { "default" },
+            status.ffmpeg.is_some(),
+            status.ca_bundle.is_some(),
+        ),
+    );
     if std::env::var_os("GOYMUSIC_FFMPEG").is_none() {
         if let Some(ff) = status.ffmpeg {
             std::env::set_var("GOYMUSIC_FFMPEG", ff);
@@ -5484,6 +5495,10 @@ impl Deck {
         }
         if self.stream_retried == Some(gen) { return None; }
         // Отказавший адрес больше не используем. Предзагрузка могла уже сохранить новый.
+        diag_log::warn(
+            "playback",
+            &format!("retry_stream gen={gen} id={track_id} pos={:.2}", self.position),
+        );
         self.stream_retried = Some(gen);
         let skip_fast = true;
         if self.phase != Phase::Loading { self.retry_paused = self.phase == Phase::Paused; }
@@ -6348,6 +6363,11 @@ impl Deck {
     fn fail_track(&mut self, error: String) -> Task<Message> {
         let active = self.phase == Phase::Playing || (self.phase == Phase::Loading && !self.retry_paused);
         let blocked = stream_resolve::blocks_advance(&error);
+        let track_id = self.track().map(|t| t.id.as_str()).unwrap_or("-");
+        diag_log::error(
+            "playback",
+            &format!("fail_track id={track_id} pos={:.2} blocked={blocked} err={error}", self.position),
+        );
         let lang = self.prefs.appearance.language;
         let error = if error == "rate_limited" {
             match lang {
@@ -10392,6 +10412,7 @@ impl Deck {
                         return self.update(Message::AuthChecked(next, Ok(false)));
                     }
                     Err(err) if err != catalog::CANCELLED => {
+                        diag_log::warn("catalog", &format!("playlists load failed: {err}"));
                         self.notice = Some(err);
                     }
                     Err(_) => {}
@@ -11204,6 +11225,8 @@ impl Deck {
                             self.load_stream(id, source);
                         }
                         Err(e) => {
+                            let track_id = self.track().map(|t| t.id.as_str()).unwrap_or("-");
+                            diag_log::warn("resolve", &format!("resolve failed gen={id} id={track_id} remote={remote} err={e}"));
                             // Пока ссылки нет, не сигнализируем Python об отказе CDN через skipFast.
                             if remote && !self.resolve_retried && self.stream_retried != Some(id)
                                 && stream_resolve::retryable_failure(&e)
@@ -11409,6 +11432,13 @@ impl Deck {
                 return suggestions;
             }
             Message::Audio(Audio::Error(id, e)) if self.generation == id && self.phase != Phase::Failed => {
+                diag_log::warn(
+                    "playback",
+                    &format!(
+                        "audio error gen={id} pos={:.2} dur={:?} retry={} err={}",
+                        self.position, self.duration, e.retry_stream, e.message
+                    ),
+                );
                 self.buffered = None;
                 if self.override_playback == Some((id, OverridePlayback::Loaded)) {
                     self.override_playback = Some((id, OverridePlayback::Unavailable));

@@ -112,6 +112,53 @@ fn native_ca_bundle(explicit: Option<PathBuf>, exe: Option<&Path>, root: &Path) 
         .filter(|p| p.is_file())
         .or_else(|| exe?.parent().map(|dir| dir.join("cacert.pem")).filter(|p| p.is_file()))
         .or_else(|| Some(root.join("cacert.pem")).filter(|p| p.is_file()))
+        .or_else(|| {
+            #[cfg(not(feature = "standalone"))]
+            {
+                bundled_nsis_ca(exe?)
+            }
+            #[cfg(feature = "standalone")]
+            {
+                let _ = exe;
+                None
+            }
+        })
+}
+
+#[cfg(not(feature = "standalone"))]
+fn bundled_nsis_ca(exe: &Path) -> Option<PathBuf> {
+    let candidate = exe
+        .parent()?
+        .parent()?
+        .join("python")
+        .join("bin")
+        .join("Lib")
+        .join("site-packages")
+        .join("certifi")
+        .join("cacert.pem");
+    candidate.is_file().then_some(candidate)
+}
+
+#[cfg(not(feature = "standalone"))]
+fn bundled_nsis_ffmpeg(exe: &Path) -> Option<PathBuf> {
+    let dir = exe
+        .parent()?
+        .parent()?
+        .join("python")
+        .join("bin")
+        .join("Lib")
+        .join("site-packages")
+        .join("imageio_ffmpeg")
+        .join("binaries");
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(OsStr::to_str).unwrap_or("");
+        if name.starts_with("ffmpeg-win-x86_64-") && name.ends_with(".exe") && path.is_file() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Inspects the current machine for FFmpeg and the CA bundle.
@@ -189,6 +236,11 @@ fn find_ffmpeg_with(
     let managed = runtime_root.join("ffmpeg").join(bin_exe);
     if managed.is_file() {
         return Some(managed);
+    }
+
+    #[cfg(not(feature = "standalone"))]
+    if let Some(nsis_ff) = cur_exe.and_then(bundled_nsis_ffmpeg) {
+        return Some(nsis_ff);
     }
 
     let path_names: &[&str] = if cfg!(windows) {
@@ -689,5 +741,34 @@ mod tests {
         touch(&loose);
         touch(&nested);
         assert_eq!(find_ffmpeg_in_extracted(tmp.path()), Some(nested));
+    }
+
+    #[cfg(all(windows, not(feature = "standalone")))]
+    #[test]
+    fn finds_nsis_bundled_ca_and_ffmpeg_in_default_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resources = tmp.path().join("resources");
+        let exe = resources.join("native").join("goymusic-native.exe");
+        let ca = resources
+            .join("python")
+            .join("bin")
+            .join("Lib")
+            .join("site-packages")
+            .join("certifi")
+            .join("cacert.pem");
+        let ff = resources
+            .join("python")
+            .join("bin")
+            .join("Lib")
+            .join("site-packages")
+            .join("imageio_ffmpeg")
+            .join("binaries")
+            .join("ffmpeg-win-x86_64-v9.0.2.exe");
+        touch(&exe);
+        touch(&ca);
+        touch(&ff);
+        let rt_root = tmp.path().join("empty-runtime");
+        assert_eq!(native_ca_bundle(None, Some(&exe), &rt_root), Some(ca));
+        assert_eq!(find_ffmpeg_with(None, &rt_root, Some(&exe), None), Some(ff));
     }
 }

@@ -1629,6 +1629,7 @@ fn rate_raw(
         cached.as_ref().map(|(_, ua)| ua.as_str()),
     );
     if outcome == ApiV2LikeOutcome::Forbidden {
+        crate::diag_log::warn("sc_likes", "api-v2 like returned 403 (non-datadome), refreshing client_id");
         if let Ok(fresh_id) = crate::catalog::sc_refresh_client_id() {
             if fresh_id != client_id {
                 client_id = fresh_id;
@@ -1645,10 +1646,23 @@ fn rate_raw(
         }
     }
     match outcome {
-        ApiV2LikeOutcome::Ok => Ok(track),
-        ApiV2LikeOutcome::Unauthorized => Err(crate::sc_auth::UNAUTHORIZED.into()),
-        ApiV2LikeOutcome::RateLimited => Err("SoundCloud rate limit reached. Try again later.".into()),
+        ApiV2LikeOutcome::Ok => {
+            crate::diag_log::info("sc_likes", &format!("api-v2 like ok track_id={track_id} liked={liked}"));
+            Ok(track)
+        }
+        ApiV2LikeOutcome::Unauthorized => {
+            crate::diag_log::warn("sc_likes", "api-v2 like unauthorized (401)");
+            Err(crate::sc_auth::UNAUTHORIZED.into())
+        }
+        ApiV2LikeOutcome::RateLimited => {
+            crate::diag_log::warn("sc_likes", "api-v2 like rate limited (429)");
+            Err("SoundCloud rate limit reached. Try again later.".into())
+        }
         ApiV2LikeOutcome::DataDomeChallenge | ApiV2LikeOutcome::Forbidden if allow_browser => {
+            crate::diag_log::warn(
+                "sc_likes",
+                &format!("api-v2 like blocked ({outcome:?}), opening browser verification track_id={track_id} liked={liked}"),
+            );
             crate::cdp_login::soundcloud_verify_like(
                 token,
                 &uid,
@@ -1662,9 +1676,13 @@ fn rate_raw(
             Ok(track)
         }
         ApiV2LikeOutcome::DataDomeChallenge | ApiV2LikeOutcome::Forbidden => {
+            crate::diag_log::warn("sc_likes", &format!("api-v2 like blocked ({outcome:?}), browser disabled"));
             Err("SoundCloud declined access. Check the connected account.".into())
         }
-        ApiV2LikeOutcome::Error(err) => Err(err),
+        ApiV2LikeOutcome::Error(err) => {
+            crate::diag_log::warn("sc_likes", &format!("api-v2 like error: {err}"));
+            Err(err)
+        }
     }
 }
 

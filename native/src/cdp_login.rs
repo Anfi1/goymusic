@@ -798,8 +798,18 @@ pub(crate) fn soundcloud_verify_like(
     browser_path: Option<&Path>,
     window_bounds: Option<[i32; 4]>,
 ) -> Result<(), String> {
-    let exe = resolve_chromium(browser_path.map(Path::to_path_buf))
-        .map_err(|_| "No compatible Chromium browser found for SoundCloud verification".to_owned())?;
+    let exe = resolve_chromium(browser_path.map(Path::to_path_buf)).map_err(|_| {
+        crate::diag_log::warn("cdp", "sc verify: no compatible Chromium browser found");
+        "No compatible Chromium browser found for SoundCloud verification".to_owned()
+    })?;
+    let exe_name = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("chromium");
+    crate::diag_log::info(
+        "cdp",
+        &format!("sc verify start browser={exe_name} track_id={track_id} liked={liked}"),
+    );
     let target_url = if track_url.starts_with("https://soundcloud.com/") {
         track_url
     } else {
@@ -882,8 +892,10 @@ pub(crate) fn soundcloud_verify_like(
     loop {
         sleep_cancellable(VERIFY_POLL_INTERVAL, deadline, &mut is_cancelled).map_err(|e| {
             if e == "cancelled" {
+                crate::diag_log::info("cdp", "sc verify cancelled by user");
                 "Verification cancelled".to_owned()
             } else {
+                crate::diag_log::warn("cdp", "sc verify timed out");
                 "SoundCloud verification timed out".to_owned()
             }
         })?;
@@ -917,10 +929,12 @@ pub(crate) fn soundcloud_verify_like(
                     Some(&user_agent),
                 ) {
                     crate::sc_likes::ApiV2LikeOutcome::Ok => {
+                        crate::diag_log::info("cdp", "sc verify ok via rotated datadome");
                         save_sc_datadome(dd, &user_agent);
                         return Ok(());
                     }
                     crate::sc_likes::ApiV2LikeOutcome::Unauthorized => {
+                        crate::diag_log::warn("cdp", "sc verify unauthorized (401)");
                         return Err(crate::sc_auth::UNAUTHORIZED.into());
                     }
                     _ => {
@@ -938,6 +952,7 @@ pub(crate) fn soundcloud_verify_like(
                     was_initially_liked && !ids.contains(&track_id)
                 };
                 if done {
+                    crate::diag_log::info("cdp", "sc verify ok via recent likes poll");
                     if let Some(ref dd) = current_dd {
                         save_sc_datadome(dd, &user_agent);
                     }

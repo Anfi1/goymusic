@@ -258,6 +258,7 @@ struct Status {
     retry_stream: AtomicBool,
     rate_limited: AtomicBool,
     meter_unavailable: AtomicBool,
+    last_stderr_error: Mutex<Option<String>>,
     error: Mutex<Option<PlaybackError>>,
 }
 
@@ -285,9 +286,25 @@ fn duration_from_header(line: &[u8]) -> Option<f64> {
 }
 
 fn stream_error_can_retry(line: &[u8]) -> bool {
-    if line.starts_with(b"[http @ ") || line.starts_with(b"[https @ ") {
-        return [b"HTTP error 401", b"HTTP error 403", b"HTTP error 404", b"HTTP error 410"]
-            .iter().any(|status| line.windows(status.len()).any(|part| part == status.as_slice()));
+    const NET_PREFIXES: &[&[u8]] = &[b"[http @ ", b"[https @ ", b"[hls @ ", b"[tls @ ", b"[tcp @ "];
+    if NET_PREFIXES.iter().any(|p| line.starts_with(p)) {
+        return [
+            b"HTTP error 401".as_slice(),
+            b"HTTP error 403",
+            b"HTTP error 404",
+            b"HTTP error 410",
+            b"HTTP error 502",
+            b"HTTP error 503",
+            b"Failed to open segment",
+            b"Error when loading",
+            b"Connection reset",
+            b"End of file",
+            b"Server returned 4",
+            b"Server returned 5",
+            b"I/O error",
+        ]
+        .iter()
+        .any(|needle| line.windows(needle.len()).any(|part| part == *needle));
     }
     line.starts_with(b"[in#") && line.ends_with(b"Invalid data found when processing input")
 }
@@ -304,7 +321,7 @@ fn ffmpeg_http_exit_status(code: Option<i32>) -> Option<u16> {
     }
 }
 
-fn ffmpeg_exit_failure(exit: ExitStatus, remote: bool, samples: u64, stderr_can_retry: bool) -> PlaybackError {
+fn ffmpeg_exit_failure(exit: ExitStatus, remote: bool, _samples: u64, stderr_can_retry: bool) -> PlaybackError {
     #[cfg(windows)]
     let http_status = ffmpeg_http_exit_status(exit.code());
     #[cfg(not(windows))]
@@ -316,8 +333,17 @@ fn ffmpeg_exit_failure(exit: ExitStatus, remote: bool, samples: u64, stderr_can_
     };
     PlaybackError {
         message,
-        retry_stream: remote && samples == 0 && (http_status.is_some() || stderr_can_retry),
+        // Повтор в середине трека разрешен (main.rs ограничивает его 1 попыткой с текущей позиции).
+        retry_stream: remote && (http_status.is_some() || stderr_can_retry),
     }
+}
+
+fn is_stderr_error_line(line: &[u8]) -> bool {
+    let prefixes: &[&[u8]] = &[b"[http @ ", b"[https @ ", b"[hls @ ", b"[tls @ ", b"[tcp @ ", b"[in#"];
+    prefixes.iter().any(|p| line.starts_with(p))
+        && [b"error".as_slice(), b"Error", b"Failed", b"Invalid", b"403", b"410", b"404"]
+            .iter()
+            .any(|needle| line.windows(needle.len()).any(|w| w == *needle))
 }
 
 // Из stderr берем только длительность, результат замера и признак ошибки, без URL и тегов.
@@ -350,12 +376,19 @@ fn read_header(mut stderr: impl Read, status: &Status) {
                         last_update = elapsed;
                     }
                 }
-                if (line[..len].starts_with(b"[http @ ") || line[..len].starts_with(b"[https @ "))
-                    && line[..len].windows(b"HTTP error 429".len()).any(|s| s == b"HTTP error 429")
-                {
+                let is_429 = (line[..len].starts_with(b"[http @ ") || line[..len].starts_with(b"[https @ "))
+                    && line[..len].windows(b"HTTP error 429".len()).any(|s| s == b"HTTP error 429");
+                let is_retryable = !is_429 && stream_error_can_retry(&line[..len]);
+                if is_429 {
                     status.rate_limited.store(true, Ordering::Relaxed);
-                } else if stream_error_can_retry(&line[..len]) {
+                } else if is_retryable {
                     status.retry_stream.store(true, Ordering::Relaxed);
+                }
+                if is_429 || is_retryable || is_stderr_error_line(&line[..len]) {
+                    if let Ok(text) = std::str::from_utf8(&line[..len]) {
+                        *status.last_stderr_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(crate::diag_log::sanitize(text));
+                    }
                 }
                 len = 0;
             } else if len < line.len() {
@@ -598,7 +631,23 @@ impl Decoder {
                     status.eof.store(true, Ordering::Release);
                     return;
                 }
-                (Ok(samples), Ok(s)) => ffmpeg_exit_failure(s, remote, samples, status.retry_stream.load(Ordering::Relaxed)),
+                (Ok(samples), Ok(s)) => {
+                    let failure = ffmpeg_exit_failure(s, remote, samples, status.retry_stream.load(Ordering::Relaxed));
+                    let detail = status
+                        .last_stderr_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_default();
+                    crate::diag_log::warn(
+                        "audio",
+                        &format!(
+                            "ffmpeg exited status={s} remote={remote} samples={samples} retry={} stderr={detail}",
+                            failure.retry_stream
+                        ),
+                    );
+                    failure
+                }
             };
             *status.error.lock().unwrap() = Some(error);
             status.failed.store(true, Ordering::Release);
@@ -1838,7 +1887,7 @@ pub(crate) mod tests {
             assert!(stream_error_can_retry(format!("[http @ 0x1234] HTTP error {code}").as_bytes()));
         }
         assert!(stream_error_can_retry(b"[in#0 @ 0x1234] Error opening input: Invalid data found when processing input"));
-        for line in [b"[http @ 0x1234] HTTP error 502".as_slice(), b"[tcp @ 0x1234] Connection timed out"] {
+        for line in [b"[http @ 0x1234] HTTP error 429".as_slice(), b"[tcp @ 0x1234] Connection timed out"] {
             assert!(!stream_error_can_retry(line));
         }
     }
@@ -1868,11 +1917,23 @@ pub(crate) mod tests {
         assert!(failure.retry_stream);
         assert!(failure.message.contains("Stream access denied (HTTP 403)"));
         assert!(!ffmpeg_exit_failure(forbidden, false, 0, false).retry_stream);
-        assert!(!ffmpeg_exit_failure(forbidden, true, 1, false).retry_stream);
+        assert!(ffmpeg_exit_failure(forbidden, true, 1, false).retry_stream);
 
         let other = ExitStatus::from_raw(1);
         assert!(!ffmpeg_exit_failure(other, true, 0, false).retry_stream);
+        assert!(!ffmpeg_exit_failure(other, true, 1, false).retry_stream);
         assert!(ffmpeg_exit_failure(other, true, 0, true).retry_stream);
+        assert!(ffmpeg_exit_failure(other, true, 1, true).retry_stream);
+    }
+
+    #[test]
+    fn stream_error_can_retry_matches_hls_and_midstream_errors() {
+        assert!(stream_error_can_retry(b"[hls @ 00001] Failed to open segment 12 of playlist 0"));
+        assert!(stream_error_can_retry(b"[https @ 00001] HTTP error 410 Gone"));
+        assert!(stream_error_can_retry(b"[tls @ 00001] End of file"));
+        assert!(stream_error_can_retry(b"[http @ 00001] HTTP error 503 Service Unavailable"));
+        assert!(!stream_error_can_retry(b"[http @ 00001] HTTP error 429 Too Many Requests"));
+        assert!(!stream_error_can_retry(b"frame=123 fps=30"));
     }
 
     #[test]
