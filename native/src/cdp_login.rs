@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -17,8 +18,14 @@ use crate::sc_auth::{Session, SignInIssue};
 
 const CDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const VERIFY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SC_REFRESH_GRACE: Duration = Duration::from_secs(3);
+const SC_DATADOME_FILE: &str = "sc-datadome.dpapi";
+const SC_DATADOME_ENTROPY: &[u8] = b"GoyMusic-SC-DataDome/1";
+const DEFAULT_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+static SC_DATADOME: Mutex<Option<(String, String)>> = Mutex::new(None);
 const MAX_WS_FRAME: usize = 8 * 1024 * 1024;
 const MAX_HTTP_HEADERS: usize = 16 * 1024;
 const YT_ORIGIN: &str = "https://music.youtube.com";
@@ -39,6 +46,7 @@ impl BrowserProcess {
         prefix: &str,
         url: &str,
         bounds: Option<[i32; 4]>,
+        mute_audio: bool,
     ) -> io::Result<(Self, PathBuf)> {
         let profile = tempfile::Builder::new().prefix(prefix).tempdir()?;
         let data_dir = profile.path().to_path_buf();
@@ -49,6 +57,9 @@ impl BrowserProcess {
             .arg("--no-default-browser-check")
             .arg("--disable-blink-features=AutomationControlled")
             .arg("--new-window");
+        if mute_audio {
+            cmd.arg("--mute-audio");
+        }
         if let Some([x, y, w, h]) = bounds {
             if w > 100 && h > 100 {
                 cmd.arg(format!("--window-position={x},{y}"))
@@ -616,6 +627,120 @@ fn write_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> 
     Ok(())
 }
 
+fn valid_datadome(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 2048 && !value.chars().any(|c| c.is_control() || c == ';')
+}
+
+fn valid_user_agent(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+}
+
+fn normalize_ua(raw: &str) -> String {
+    let cleaned = raw.replace("HeadlessChrome/", "Chrome/");
+    let trimmed = cleaned.trim();
+    if valid_user_agent(trimmed) {
+        trimmed.to_owned()
+    } else {
+        DEFAULT_CHROME_UA.to_owned()
+    }
+}
+
+fn extract_datadome_cookie(cookies: &[Value]) -> Option<String> {
+    for cookie in cookies {
+        let Some(domain) = cookie["domain"].as_str() else {
+            continue;
+        };
+        if !cookie_domain_matches(domain, "soundcloud.com") {
+            continue;
+        }
+        if cookie["name"].as_str() == Some("datadome") {
+            if let Some(val) = cookie["value"].as_str().map(str::trim) {
+                if valid_datadome(val) {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScWebSession {
+    datadome: String,
+    user_agent: String,
+}
+
+pub(crate) fn load_sc_datadome() -> Option<(String, String)> {
+    {
+        let guard = SC_DATADOME.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            return Some(cached.clone());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let dir = crate::catalog::resolve_user_data_dir().ok()?;
+        let path = dir.join(SC_DATADOME_FILE);
+        let encrypted = std::fs::read(&path).ok()?;
+        if encrypted.is_empty() || encrypted.len() > 16 * 1024 {
+            return None;
+        }
+        let plain = crate::protected_data::apply(&encrypted, Some(SC_DATADOME_ENTROPY), false)?;
+        let stored: ScWebSession = serde_json::from_slice(&plain).ok()?;
+        if !valid_datadome(&stored.datadome) || !valid_user_agent(&stored.user_agent) {
+            return None;
+        }
+        let pair = (stored.datadome, stored.user_agent);
+        *SC_DATADOME.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair.clone());
+        Some(pair)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub(crate) fn save_sc_datadome(datadome: &str, user_agent: &str) {
+    let dd = datadome.trim();
+    if !valid_datadome(dd) {
+        return;
+    }
+    let ua = normalize_ua(user_agent);
+    *SC_DATADOME.lock().unwrap_or_else(|e| e.into_inner()) = Some((dd.to_owned(), ua.clone()));
+    #[cfg(windows)]
+    {
+        let Ok(dir) = crate::catalog::resolve_user_data_dir() else {
+            return;
+        };
+        let payload = ScWebSession {
+            datadome: dd.to_owned(),
+            user_agent: ua,
+        };
+        let Ok(plain) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        let Some(encrypted) = crate::protected_data::apply(&plain, Some(SC_DATADOME_ENTROPY), true)
+        else {
+            return;
+        };
+        let _ = write_atomic(&dir, SC_DATADOME_FILE, &encrypted);
+    }
+}
+
+pub(crate) fn browser_user_agent(ws: &mut WsClient, deadline: Instant, cancelled: &mut dyn FnMut() -> bool) -> String {
+    if let Ok(ver) = ws.call(
+        "Browser.getVersion",
+        json!({}),
+        deadline.min(Instant::now() + Duration::from_secs(5)),
+        cancelled,
+    ) {
+        if let Some(ua) = ver["userAgent"].as_str() {
+            return normalize_ua(ua);
+        }
+    }
+    DEFAULT_CHROME_UA.to_owned()
+}
+
 pub fn soundcloud_login(
     browser_path: Option<PathBuf>,
     window_bounds: Option<[i32; 4]>,
@@ -626,7 +751,7 @@ pub fn soundcloud_login(
     }
     let exe = resolve_chromium(browser_path).map_err(|_| SignInIssue::Browser)?;
     let (mut process, data_dir) =
-        BrowserProcess::launch(&exe, "goymusic-sc-cdp-", SC_SIGNIN_URL, window_bounds)
+        BrowserProcess::launch(&exe, "goymusic-sc-cdp-", SC_SIGNIN_URL, window_bounds, false)
             .map_err(|_| SignInIssue::Browser)?;
     let (port, ws_path) = wait_for_cdp_port(&data_dir, &mut process, call)
         .map_err(|e| SignInIssue::from_browser(&e))?;
@@ -634,6 +759,7 @@ pub fn soundcloud_login(
         .map_err(|_| SignInIssue::Browser)?;
     let deadline = Instant::now() + LOGIN_TIMEOUT;
     let mut is_cancelled = || call.is_cancelled() || process.exited();
+    let ua = browser_user_agent(&mut ws, deadline, &mut is_cancelled);
     let (token, refresh) =
         poll_soundcloud_cookies(&mut ws, deadline, &mut is_cancelled).map_err(|e| {
             if call.is_cancelled() || e == "cancelled" {
@@ -642,7 +768,190 @@ pub fn soundcloud_login(
                 SignInIssue::from_browser(&e)
             }
         })?;
+    if let Ok(result) = ws.call(
+        "Storage.getCookies",
+        json!({}),
+        deadline.min(Instant::now() + Duration::from_secs(5)),
+        &mut is_cancelled,
+    ) {
+        if let Some(dd) = result["cookies"].as_array().and_then(|c| extract_datadome_cookie(c)) {
+            save_sc_datadome(&dd, &ua);
+        }
+    }
     Session::new(token, refresh).map_err(|_| SignInIssue::Invalid)
+}
+
+/// Открывает видимый Chromium со страницей трека SoundCloud, чтобы пользователь прошел проверку DataDome
+/// или поставил/снял лайк вручную. После прохождения сохраняет свежую куку datadome.
+pub(crate) fn soundcloud_verify_like(
+    token: &str,
+    uid: &str,
+    track_id: u64,
+    track_url: &str,
+    liked: bool,
+    client_id: &str,
+    browser_path: Option<&Path>,
+    window_bounds: Option<[i32; 4]>,
+) -> Result<(), String> {
+    let exe = resolve_chromium(browser_path.map(Path::to_path_buf))
+        .map_err(|_| "No compatible Chromium browser found for SoundCloud verification".to_owned())?;
+    let target_url = if track_url.starts_with("https://soundcloud.com/") {
+        track_url
+    } else {
+        "https://soundcloud.com/"
+    };
+    let (mut process, data_dir) =
+        BrowserProcess::launch(&exe, "goymusic-sc-dd-", "about:blank", window_bounds, true)
+            .map_err(|e| format!("Could not launch browser: {e}"))?;
+    let call = CatalogCall::new();
+    let (port, ws_path) = wait_for_cdp_port(&data_dir, &mut process, &call).map_err(|e| {
+        if e == "cancelled" {
+            "Verification cancelled".to_owned()
+        } else {
+            "Could not connect to browser".to_owned()
+        }
+    })?;
+    let mut ws = WsClient::connect(port, &ws_path, Duration::from_secs(5))
+        .map_err(|e| format!("Could not connect to browser: {e}"))?;
+    let deadline = Instant::now() + VERIFY_TIMEOUT;
+    let mut is_cancelled = || process.exited();
+    let user_agent = browser_user_agent(&mut ws, deadline, &mut is_cancelled);
+
+    let mut initial_cookies = vec![json!({
+        "name": "oauth_token",
+        "value": token,
+        "url": "https://soundcloud.com/",
+        "domain": ".soundcloud.com",
+        "path": "/",
+        "secure": true,
+    })];
+    let saved_dd = load_sc_datadome().map(|(dd, _)| dd);
+    if let Some(ref dd) = saved_dd {
+        initial_cookies.push(json!({
+            "name": "datadome",
+            "value": dd,
+            "url": "https://soundcloud.com/",
+            "domain": ".soundcloud.com",
+            "path": "/",
+            "secure": true,
+        }));
+    }
+    let _ = ws.call(
+        "Storage.setCookies",
+        json!({ "cookies": initial_cookies }),
+        deadline.min(Instant::now() + Duration::from_secs(5)),
+        &mut is_cancelled,
+    );
+
+    let initial_targets = ws
+        .call(
+            "Target.getTargets",
+            json!({}),
+            deadline.min(Instant::now() + Duration::from_secs(5)),
+            &mut is_cancelled,
+        )
+        .ok();
+    let _ = ws.call(
+        "Target.createTarget",
+        json!({ "url": target_url }),
+        deadline.min(Instant::now() + Duration::from_secs(5)),
+        &mut is_cancelled,
+    );
+    if let Some(infos) = initial_targets
+        .as_ref()
+        .and_then(|v| v["targetInfos"].as_array())
+    {
+        for info in infos {
+            if info["type"].as_str() == Some("page") && info["url"].as_str() == Some("about:blank") {
+                if let Some(tid) = info["targetId"].as_str() {
+                    let _ = ws.call(
+                        "Target.closeTarget",
+                        json!({ "targetId": tid }),
+                        deadline.min(Instant::now() + Duration::from_secs(3)),
+                        &mut is_cancelled,
+                    );
+                }
+            }
+        }
+    }
+
+    let was_initially_liked = if !liked {
+        crate::catalog::sc_recent_like_ids(token, uid)
+            .ok()
+            .is_some_and(|ids| ids.contains(&track_id))
+    } else {
+        false
+    };
+    let mut last_tried_datadome = saved_dd;
+    let mut tick: u32 = 0;
+
+    loop {
+        sleep_cancellable(VERIFY_POLL_INTERVAL, deadline, &mut is_cancelled).map_err(|e| {
+            if e == "cancelled" {
+                "Verification cancelled".to_owned()
+            } else {
+                "SoundCloud verification timed out".to_owned()
+            }
+        })?;
+        if Instant::now() >= deadline {
+            return Err("SoundCloud verification timed out".into());
+        }
+        tick = tick.wrapping_add(1);
+        let result = ws
+            .call(
+                "Storage.getCookies",
+                json!({}),
+                deadline.min(Instant::now() + Duration::from_secs(5)),
+                &mut is_cancelled,
+            )
+            .map_err(|_| "Verification cancelled".to_owned())?;
+        let empty = Vec::new();
+        let cookies = result["cookies"].as_array().unwrap_or(&empty);
+        let current_dd = extract_datadome_cookie(cookies);
+        let (sc_tok, _) = extract_sc_cookies(cookies);
+        let live_token = sc_tok.as_deref().unwrap_or(token);
+
+        if let Some(ref dd) = current_dd {
+            if last_tried_datadome.as_deref() != Some(dd.as_str()) {
+                match crate::sc_likes::try_api_v2_like(
+                    uid,
+                    track_id,
+                    client_id,
+                    live_token,
+                    liked,
+                    Some(dd),
+                    Some(&user_agent),
+                ) {
+                    crate::sc_likes::ApiV2LikeOutcome::Ok => {
+                        save_sc_datadome(dd, &user_agent);
+                        return Ok(());
+                    }
+                    crate::sc_likes::ApiV2LikeOutcome::Unauthorized => {
+                        return Err(crate::sc_auth::UNAUTHORIZED.into());
+                    }
+                    _ => {
+                        last_tried_datadome = Some(dd.clone());
+                    }
+                }
+            }
+        }
+
+        if tick.is_multiple_of(3) {
+            if let Ok(ids) = crate::catalog::sc_recent_like_ids(live_token, uid) {
+                let done = if liked {
+                    ids.contains(&track_id)
+                } else {
+                    was_initially_liked && !ids.contains(&track_id)
+                };
+                if done {
+                    if let Some(ref dd) = current_dd {
+                        save_sc_datadome(dd, &user_agent);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
 }
 
 pub fn youtube_login(
@@ -657,7 +966,7 @@ pub fn youtube_login(
     let exe = resolve_chromium(browser_path)
         .map_err(|_| "No compatible Chromium browser found for YouTube sign-in".to_owned())?;
     let (mut process, data_dir) =
-        BrowserProcess::launch(&exe, "goymusic-yt-cdp-", YT_ORIGIN, window_bounds)
+        BrowserProcess::launch(&exe, "goymusic-yt-cdp-", YT_ORIGIN, window_bounds, false)
             .map_err(|e| format!("Could not launch browser: {e}"))?;
     let (port, ws_path) = wait_for_cdp_port(&data_dir, &mut process, call).map_err(|e| match e.as_str() {
         "cancelled" => CANCELLED.to_owned(),
@@ -912,5 +1221,18 @@ mod tests {
         assert!(build_youtube_profile(&only_papisid, "Chrome/134").is_none());
         let only_sid = vec![json!({"domain": ".youtube.com", "name": "SID", "value": "y"})];
         assert!(build_youtube_profile(&only_sid, "Chrome/134").is_none());
+    }
+
+    #[test]
+    fn datadome_cookie_validation_and_domain_scoping() {
+        assert!(valid_datadome("abc123_~-XYZ"));
+        assert!(!valid_datadome(""));
+        assert!(!valid_datadome("bad;cookie"));
+        assert!(!valid_datadome("bad\r\ncookie"));
+        let cookies = vec![
+            json!({"domain": "evil.example", "name": "datadome", "value": "wrong"}),
+            json!({"domain": ".soundcloud.com", "name": "datadome", "value": "good_dd_token"}),
+        ];
+        assert_eq!(extract_datadome_cookie(&cookies).as_deref(), Some("good_dd_token"));
     }
 }

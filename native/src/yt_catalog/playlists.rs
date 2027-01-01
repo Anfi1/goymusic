@@ -277,11 +277,16 @@ impl Pager {
             };
             data
         };
-        let items = data["items"]
-            .as_array()
-            .or_else(|| data["contents"].as_array())
-            .or_else(|| data["continuationItems"].as_array())
-            .ok_or(Failure::Format)?;
+        let raw_items = data
+            .get("items")
+            .or_else(|| data.get("contents"))
+            .or_else(|| data.get("continuationItems"));
+        let items: &[Value] = match raw_items {
+            Some(value) => value.as_array().ok_or(Failure::Format)?.as_slice(),
+            // На последней странице FEmusic_liked_playlists YouTube возвращает gridContinuation без items.
+            None if self.pending.is_some() => &[],
+            None => return Err(Failure::Format),
+        };
         let more = accept(items)?;
         self.pending = None;
         if more {
@@ -595,5 +600,34 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.playlists.unwrap().len(), 101);
+    }
+
+    #[test]
+    fn empty_terminal_grid_continuation_without_items_preserves_first_page() {
+        let result = fetch(&Reply::default(), |_, cursor| {
+            if cursor.is_none() {
+                Ok(first_grid(
+                    vec![
+                        item("PLfixture1", "First", "Other", "UC-other", false),
+                        item("PLfixture2", "Second", "Other", "UC-other", false),
+                    ],
+                    Some("end-cursor"),
+                    false,
+                ))
+            } else {
+                Ok(json!({"continuationContents":{"gridContinuation":{
+                    "itemSize":"GRID_ITEM_SIZE_LARGE",
+                    "trackingParams":"abc"
+                }}}))
+            }
+        })
+        .unwrap();
+        let ids: Vec<_> = result
+            .playlists
+            .unwrap()
+            .into_iter()
+            .filter_map(|p| p.id)
+            .collect();
+        assert_eq!(ids, vec!["PLfixture1", "PLfixture2"]);
     }
 }

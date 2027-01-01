@@ -74,7 +74,15 @@ jobs:
           node -e "const p=require('./package.json');p.version='$NEW_VERSION';require('fs').writeFileSync('./package.json',JSON.stringify(p,null,2)+'\n')"
 
       # --- Python embedded environment ---
+      - name: Cache Python 3.13 embedded
+        id: cache-python
+        uses: actions/cache@v4
+        with:
+          path: python/bin
+          key: python-embed-${{ runner.os }}-3.13.2-${{ hashFiles('python/requirements.txt') }}
+
       - name: Setup Python 3.13 embedded
+        if: steps.cache-python.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $pyVer = "3.13.2"
@@ -117,6 +125,11 @@ jobs:
           if ($LASTEXITCODE) { throw "Cannot install Rust toolchain" }
           rustup override set 1.100.1
           if ($LASTEXITCODE) { throw "Cannot select Rust toolchain" }
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target/verified
 
       - name: Build and verify optional Rust player
         shell: pwsh
@@ -217,7 +230,7 @@ jobs:
           ./native/packaging/verify-standalone.ps1 `
             -Version $env:VERSION `
             -OutputDirectory "release/standalone" `
-            -TargetDir "native/target/standalone"
+            -TargetDir "native/target/verified"
           if ($LASTEXITCODE) { throw "Standalone package verification failed" }
 
       # --- Push version bump & tag ---

@@ -85,6 +85,14 @@ impl<'a> Client<'a> {
         }
     }
 
+    pub(super) fn public_client_id(&self) -> Result<String, String> {
+        let agent = AGENT.get_or_init(crate::sc_likes::agent);
+        self.public_id(&CLIENT_ID, None, |_| {
+            super::bootstrap::load(agent, || self.remaining())
+        })
+        .map(|id| id.to_string())
+    }
+
     fn request(&self, url: Url) -> Result<Value, String> {
         let agent = AGENT.get_or_init(crate::sc_likes::agent);
         self.request_with(

@@ -2273,6 +2273,18 @@ pub fn sc_liked_meta(token: &str, call: CatalogCall) -> Result<(usize, Vec<Strin
     sc_catalog::head(token, &call).map_err(|error| sc_liked_error(error).into())
 }
 
+pub(crate) fn sc_client_id() -> Result<String, String> {
+    sc_catalog::client_id(&CatalogCall::new())
+}
+
+pub(crate) fn sc_resolve_track_v2(token: &str, id: &str) -> Result<(String, u64, serde_json::Value), String> {
+    sc_catalog::resolve_track_v2(token, id, &CatalogCall::new())
+}
+
+pub(crate) fn sc_recent_like_ids(token: &str, uid: &str) -> Result<Vec<u64>, String> {
+    sc_catalog::user_recent_like_ids(token, uid, &CatalogCall::new())
+}
+
 fn sc_liked_error(error: String) -> &'static str {
     match error.as_str() {
         crate::sc_auth::UNAUTHORIZED => crate::sc_auth::UNAUTHORIZED,
@@ -3369,7 +3381,7 @@ type RpcResult = Result<Reply, String>;
 
 const CATALOG_EXITED: &str = "Catalog disconnected unexpectedly";
 
-fn resolve_user_data_dir() -> Result<PathBuf, String> {
+pub(crate) fn resolve_user_data_dir() -> Result<PathBuf, String> {
     let base = env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .or_else(|| env::var_os("APPDATA").filter(|v| !v.is_empty()))

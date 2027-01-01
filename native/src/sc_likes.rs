@@ -1414,8 +1414,154 @@ pub(crate) fn soundcloud_cdn(url: &Url) -> bool {
         })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ApiV2LikeOutcome {
+    Ok,
+    Unauthorized,
+    DataDomeChallenge,
+    RateLimited,
+    Error(String),
+}
+
+fn is_datadome_challenge(status: u16, headers: &ureq::http::HeaderMap, body: &str) -> bool {
+    if status != 403 {
+        return false;
+    }
+    if headers.contains_key("x-datadome") || headers.contains_key("x-dd-b") {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("datadome") || lower.contains("captcha-delivery")
+}
+
+fn extract_set_cookie_datadome(headers: &ureq::http::HeaderMap) -> Option<String> {
+    for raw in headers.get_all("set-cookie").iter() {
+        let Ok(text) = raw.to_str() else { continue };
+        let Some((pair, _)) = text.split_once(';').or(Some((text, ""))) else {
+            continue;
+        };
+        let Some(val) = pair.trim().strip_prefix("datadome=") else {
+            continue;
+        };
+        let val = val.trim();
+        if !val.is_empty() && val.len() <= 2048 && !val.chars().any(|c| c.is_control() || c == ';') {
+            return Some(val.to_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn try_api_v2_like(
+    uid: &str,
+    track_id: u64,
+    client_id: &str,
+    token: &str,
+    liked: bool,
+    datadome: Option<&str>,
+    user_agent: Option<&str>,
+) -> ApiV2LikeOutcome {
+    let Ok(auth) = authorization(token) else {
+        return ApiV2LikeOutcome::Unauthorized;
+    };
+    let mut url = match Url::parse(&format!(
+        "https://api-v2.soundcloud.com/users/{uid}/track_likes/{track_id}"
+    )) {
+        Ok(u) => u,
+        Err(_) => return ApiV2LikeOutcome::Error("Invalid SoundCloud like URL".into()),
+    };
+    url.query_pairs_mut().append_pair("client_id", client_id);
+    let ua = user_agent.unwrap_or("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36");
+    let cookie_val = match datadome.filter(|s| !s.is_empty()) {
+        Some(dd) => format!("oauth_token={token}; datadome={dd}"),
+        None => format!("oauth_token={token}"),
+    };
+    let Ok(mut cookie_hdr) = ureq::http::HeaderValue::from_str(&cookie_val) else {
+        return ApiV2LikeOutcome::Error("Invalid SoundCloud session".into());
+    };
+    cookie_hdr.set_sensitive(true);
+    let Ok(mut auth_hdr) = ureq::http::HeaderValue::from_str(&auth) else {
+        return ApiV2LikeOutcome::Unauthorized;
+    };
+    auth_hdr.set_sensitive(true);
+    let agent = agent();
+    let result = if liked {
+        agent
+            .put(url.as_str())
+            .header("Authorization", auth_hdr)
+            .header("Cookie", cookie_hdr)
+            .header("Origin", "https://soundcloud.com")
+            .header("Referer", "https://soundcloud.com/")
+            .header("Accept", "application/json, text/javascript, */*; q=0.01")
+            .header("User-Agent", ua)
+            .send_empty()
+    } else {
+        agent
+            .delete(url.as_str())
+            .header("Authorization", auth_hdr)
+            .header("Cookie", cookie_hdr)
+            .header("Origin", "https://soundcloud.com")
+            .header("Referer", "https://soundcloud.com/")
+            .header("Accept", "application/json, text/javascript, */*; q=0.01")
+            .header("User-Agent", ua)
+            .call()
+    };
+    let mut response = match result {
+        Ok(resp) => resp,
+        Err(_) => return ApiV2LikeOutcome::Error("Could not update the SoundCloud like".into()),
+    };
+    let status = response.status().as_u16();
+    if let Some(fresh_dd) = extract_set_cookie_datadome(response.headers()) {
+        crate::cdp_login::save_sc_datadome(&fresh_dd, ua);
+    }
+    if (200..=299).contains(&status) || (!liked && status == 404) {
+        return ApiV2LikeOutcome::Ok;
+    }
+    if status == 401 {
+        return ApiV2LikeOutcome::Unauthorized;
+    }
+    if status == 429 {
+        return ApiV2LikeOutcome::RateLimited;
+    }
+    if status == 403 {
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024)
+            .read_to_string()
+            .unwrap_or_default();
+        if is_datadome_challenge(status, response.headers(), &body) {
+            return ApiV2LikeOutcome::DataDomeChallenge;
+        }
+        return ApiV2LikeOutcome::DataDomeChallenge;
+    }
+    ApiV2LikeOutcome::Error(format!("SoundCloud returned HTTP {status}"))
+}
+
 pub fn rate(token: &str, id: &str, liked: bool) -> Result<LikedTrack, String> {
-    crate::sc_auth::with_session(token, |token| rate_raw(token, id, liked))
+    rate_with_browser(token, id, liked, None, None, false)
+}
+
+pub fn rate_interactive(
+    token: &str,
+    id: &str,
+    liked: bool,
+    browser_path: Option<PathBuf>,
+    bounds: Option<[i32; 4]>,
+) -> Result<LikedTrack, String> {
+    rate_with_browser(token, id, liked, browser_path, bounds, true)
+}
+
+fn rate_with_browser(
+    token: &str,
+    id: &str,
+    liked: bool,
+    browser_path: Option<PathBuf>,
+    bounds: Option<[i32; 4]>,
+    allow_browser: bool,
+) -> Result<LikedTrack, String> {
+    crate::sc_auth::with_session(token, |token| {
+        rate_raw(token, id, liked, browser_path.as_deref(), bounds, allow_browser)
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1439,22 +1585,70 @@ pub fn rate_local_like(token: &str, id: &str) -> Result<LikedTrack, LocalSyncErr
     rate(token, id, true).map_err(|error| local_sync_error(&error))
 }
 
-fn rate_raw(token: &str, id: &str, liked: bool) -> Result<LikedTrack, String> {
-    let agent = agent();
-    let auth = authorization(token)?;
-    let track = entity(resolve_track(&agent, &auth, id)?)?;
-    let route = format!("{API_ORIGIN}/likes/tracks/{}", track.urn);
-    let response = if liked {
-        agent
-            .post(&route)
-            .header("Authorization", &auth)
-            .send_empty()
-    } else {
-        agent.delete(&route).header("Authorization", &auth).call()
+fn rate_raw(
+    token: &str,
+    id: &str,
+    liked: bool,
+    browser_path: Option<&Path>,
+    bounds: Option<[i32; 4]>,
+    allow_browser: bool,
+) -> Result<LikedTrack, String> {
+    if crate::sc_auth::is_oauth() {
+        let agent = agent();
+        let auth = authorization(token)?;
+        let track = entity(resolve_track(&agent, &auth, id)?)?;
+        let route = format!("{API_ORIGIN}/likes/tracks/{}", track.urn);
+        let response = if liked {
+            agent
+                .post(&route)
+                .header("Authorization", &auth)
+                .send_empty()
+        } else {
+            agent.delete(&route).header("Authorization", &auth).call()
+        }
+        .map_err(|_| "Could not update the SoundCloud like")?;
+        check_status(response.status().as_u16())?;
+        return Ok(track);
     }
-    .map_err(|_| "Could not update the SoundCloud like")?;
-    check_status(response.status().as_u16())?;
-    Ok(track)
+
+    let (uid, track_id, raw_track) = crate::catalog::sc_resolve_track_v2(token, id)?;
+    let remote: RemoteTrack =
+        serde_json::from_value(raw_track).map_err(|_| "Invalid SoundCloud track response")?;
+    let track_url = remote.permalink_url.clone();
+    let track = entity(remote)?;
+    let client_id = crate::catalog::sc_client_id()?;
+    let cached = crate::cdp_login::load_sc_datadome();
+    let outcome = try_api_v2_like(
+        &uid,
+        track_id,
+        &client_id,
+        token,
+        liked,
+        cached.as_ref().map(|(dd, _)| dd.as_str()),
+        cached.as_ref().map(|(_, ua)| ua.as_str()),
+    );
+    match outcome {
+        ApiV2LikeOutcome::Ok => Ok(track),
+        ApiV2LikeOutcome::Unauthorized => Err(crate::sc_auth::UNAUTHORIZED.into()),
+        ApiV2LikeOutcome::RateLimited => Err("SoundCloud rate limit reached. Try again later.".into()),
+        ApiV2LikeOutcome::DataDomeChallenge if allow_browser => {
+            crate::cdp_login::soundcloud_verify_like(
+                token,
+                &uid,
+                track_id,
+                &track_url,
+                liked,
+                &client_id,
+                browser_path,
+                bounds,
+            )?;
+            Ok(track)
+        }
+        ApiV2LikeOutcome::DataDomeChallenge => {
+            Err("SoundCloud declined access. Check the connected account.".into())
+        }
+        ApiV2LikeOutcome::Error(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -1994,6 +2188,29 @@ mod tests {
         })
         .unwrap();
         assert_eq!(snapshot.tracks.len(), 1);
+    }
+
+    #[test]
+    fn detects_datadome_challenges_and_extracts_cookie() {
+        let mut headers = ureq::http::HeaderMap::new();
+        assert!(!is_datadome_challenge(403, &headers, "forbidden"));
+        assert!(is_datadome_challenge(403, &headers, "https://geo.captcha-delivery.com/captcha"));
+        headers.insert("x-datadome", "protected".parse().unwrap());
+        assert!(is_datadome_challenge(403, &headers, ""));
+        assert!(!is_datadome_challenge(200, &headers, "datadome"));
+
+        headers.append(
+            "set-cookie",
+            "other=1; Path=/".parse().unwrap(),
+        );
+        headers.append(
+            "set-cookie",
+            "datadome=dd_fresh_token_123; Domain=.soundcloud.com; Secure; Path=/".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_set_cookie_datadome(&headers).as_deref(),
+            Some("dd_fresh_token_123")
+        );
     }
 }
 

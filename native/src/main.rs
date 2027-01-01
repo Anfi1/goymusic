@@ -7277,10 +7277,18 @@ impl Deck {
     fn start_sc_rating(&self, token: String, request: sc_likes::RatingRequest) -> Task<Message> {
         let account_epoch = self.sc_likes.account_epoch;
         let work = request.clone();
+        let browser = self.prefs.sc_browser.clone();
+        #[cfg(windows)]
+        let bounds = windows::soundcloud_login_bounds(self.native_hwnd);
+        #[cfg(not(windows))]
+        let bounds = None;
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || sc_likes::rate(&token, &work.id, work.liked))
-                    .await.map_err(|_| "Could not update the SoundCloud like".to_owned())?
+                tokio::task::spawn_blocking(move || {
+                    sc_likes::rate_interactive(&token, &work.id, work.liked, browser, bounds)
+                })
+                .await
+                .map_err(|_| "Could not update the SoundCloud like".to_owned())?
             },
             move |result| Message::SoundCloudTrackRated(account_epoch, request.clone(), result),
         )

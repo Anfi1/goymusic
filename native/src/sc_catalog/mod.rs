@@ -201,6 +201,68 @@ pub(super) fn head(token: &str, call: &CatalogCall) -> Result<(usize, Vec<String
     with_client(Some(token), 30, call, account::head)
 }
 
+pub(super) fn client_id(call: &CatalogCall) -> Result<String, String> {
+    let client = Client::new(None, Duration::from_secs(15), call);
+    check_call(call)?;
+    let _permit = Permit::acquire()?;
+    let id = client.public_client_id()?;
+    check_call(call)?;
+    Ok(id)
+}
+
+pub(super) fn resolve_track_v2(
+    token: &str,
+    track_ref: &str,
+    call: &CatalogCall,
+) -> Result<(String, u64, Value), String> {
+    with_client(Some(token), 20, call, |api| {
+        if !api.authorized() {
+            return Err(crate::sc_auth::UNAUTHORIZED.into());
+        }
+        let uid = match crate::sc_auth::account_id().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+            Some(id) => id,
+            None => {
+                let me = api.get("/me", &[])?;
+                id(&me["id"]).ok_or("SoundCloud account unavailable")?
+            }
+        };
+        let track = if let Some(urn) = crate::sc_likes::track_urn(track_ref) {
+            let numeric = urn
+                .strip_prefix("soundcloud:tracks:")
+                .ok_or("Invalid SoundCloud track")?;
+            api.get(&format!("/tracks/{numeric}"), &[])?
+        } else {
+            let link = crate::sc_likes::url_key(track_ref).ok_or("Invalid SoundCloud track URL")?;
+            api.get("/resolve", &[("url", link)])?
+        };
+        let numeric_id = track["id"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .ok_or("Invalid SoundCloud track response")?;
+        Ok((uid, numeric_id, track))
+    })
+}
+
+pub(super) fn user_recent_like_ids(
+    token: &str,
+    uid: &str,
+    call: &CatalogCall,
+) -> Result<Vec<u64>, String> {
+    if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid SoundCloud account".into());
+    }
+    with_client(Some(token), 15, call, |api| {
+        let page = api.get(&format!("/users/{uid}/track_likes"), &[("limit", "15".into())])?;
+        let ids = page["collection"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["track"]["id"].as_u64())
+            .collect();
+        Ok(ids)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

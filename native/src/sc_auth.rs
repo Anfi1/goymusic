@@ -490,6 +490,14 @@ pub fn account_id() -> Option<String> {
     broker().state().session.as_ref()?.account_id.clone()
 }
 
+pub(crate) fn is_oauth() -> bool {
+    broker()
+        .state()
+        .session
+        .as_ref()
+        .is_some_and(|s| s.oauth.is_some())
+}
+
 pub fn confirm_account(account: &str) -> Result<(), String> {
     let mut state = broker().state();
     let session = state.session.as_mut().ok_or(CANCELLED)?;

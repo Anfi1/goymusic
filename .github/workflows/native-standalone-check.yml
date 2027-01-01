@@ -25,6 +25,10 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup override set 1.100.1
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
       - name: Build, test and update a temporary installation
         shell: pwsh
         env:
