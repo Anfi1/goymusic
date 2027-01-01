@@ -347,11 +347,21 @@ fn ffmpeg_http_exit_status(code: Option<i32>) -> Option<u16> {
     }
 }
 
-fn ffmpeg_exit_failure(exit: ExitStatus, remote: bool, _samples: u64, stderr_can_retry: bool) -> PlaybackError {
+#[cfg(any(windows, test))]
+fn ffmpeg_midstream_retry_code(code: Option<i32>) -> bool {
+    // Windows сохраняет 32-битные коды FFmpeg: AVERROR_INVALIDDATA и AVERROR_EOF.
+    matches!(code.map(|value| value as u32), Some(0xbebb_b1b7 | 0xdfb9_b0bb))
+}
+
+fn ffmpeg_exit_failure(exit: ExitStatus, remote: bool, samples: u64, stderr_can_retry: bool) -> PlaybackError {
     #[cfg(windows)]
     let http_status = ffmpeg_http_exit_status(exit.code());
     #[cfg(not(windows))]
     let http_status: Option<u16> = None;
+    #[cfg(windows)]
+    let midstream_retry = samples > 0 && ffmpeg_midstream_retry_code(exit.code());
+    #[cfg(not(windows))]
+    let midstream_retry = false;
     let message = if http_status == Some(403) {
         format!("FFmpeg stopped ({exit}). Stream access denied (HTTP 403)")
     } else {
@@ -360,16 +370,41 @@ fn ffmpeg_exit_failure(exit: ExitStatus, remote: bool, _samples: u64, stderr_can
     PlaybackError {
         message,
         // Повтор в середине трека разрешен (main.rs ограничивает его 1 попыткой с текущей позиции).
-        retry_stream: remote && (http_status.is_some() || stderr_can_retry),
+        retry_stream: remote && (http_status.is_some() || stderr_can_retry || midstream_retry),
     }
 }
 
 fn is_stderr_error_line(line: &[u8]) -> bool {
-    let prefixes: &[&[u8]] = &[b"[http @ ", b"[https @ ", b"[hls @ ", b"[tls @ ", b"[tcp @ ", b"[in#"];
+    let prefixes: &[&[u8]] = &[
+        b"[http @ ",
+        b"[https @ ",
+        b"[hls @ ",
+        b"[tls @ ",
+        b"[tcp @ ",
+        b"[in#",
+        b"[aac @ ",
+        b"[mp3 @ ",
+        b"[opus @ ",
+        b"[mpegts @ ",
+        b"[mov,",
+        b"[matroska",
+        b"[aist#",
+        b"[out#",
+    ];
     prefixes.iter().any(|p| line.starts_with(p))
-        && [b"error".as_slice(), b"Error", b"Failed", b"Invalid", b"403", b"410", b"404"]
-            .iter()
-            .any(|needle| line.windows(needle.len()).any(|w| w == *needle))
+        && [
+            b"error".as_slice(),
+            b"Error",
+            b"Failed",
+            b"Invalid",
+            b"corrupt",
+            b"Corrupt",
+            b"403",
+            b"410",
+            b"404",
+        ]
+        .iter()
+        .any(|needle| line.windows(needle.len()).any(|w| w == *needle))
 }
 
 fn is_stderr_anomaly_line(line: &[u8]) -> bool {
@@ -584,7 +619,7 @@ impl Decoder {
         };
         let loopback = is_loopback_proxy_url(source);
         let mut cmd = ffmpeg_command(exe, loopback);
-        cmd.args(["-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-xerror",
+        cmd.args(["-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
                   "-threads", "1", "-filter_threads", "1"]);
         if offset > 0.0 { cmd.arg("-ss").arg(offset.to_string()); }
         let https = source.starts_with("https://");
@@ -2012,6 +2047,19 @@ pub(crate) mod tests {
         assert!(!ffmpeg_exit_failure(other, true, 1, false).retry_stream);
         assert!(ffmpeg_exit_failure(other, true, 0, true).retry_stream);
         assert!(ffmpeg_exit_failure(other, true, 1, true).retry_stream);
+
+        for code in [0xbebb_b1b7, 0xdfb9_b0bb] {
+            let status = ExitStatus::from_raw(code);
+            assert!(ffmpeg_exit_failure(status, true, 1, false).retry_stream);
+            assert!(!ffmpeg_exit_failure(status, true, 0, false).retry_stream);
+            assert!(!ffmpeg_exit_failure(status, false, 1, false).retry_stream);
+        }
+    }
+
+    #[test]
+    fn stderr_error_line_matches_codec_and_demuxer_prefixes() {
+        assert!(is_stderr_error_line(b"[aac @ 0x1] Invalid data found"));
+        assert!(is_stderr_error_line(b"[mpegts @ 0x1] Packet corrupt"));
     }
 
     #[test]

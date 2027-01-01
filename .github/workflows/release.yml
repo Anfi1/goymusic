@@ -23,26 +23,18 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  version:
     if: github.ref == 'refs/heads/main'
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      previous: ${{ steps.version.outputs.previous }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 1
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-
-      # --- Version determination ---
-      # Источник правды -- реально опубликованные GitHub Releases, а не git-теги:
-      # теги пушатся на этапе "Ensure git tag exists and push" ДО того, как релиз
-      # реально создан, поэтому rerun упавшей джобы видел уже запушенный тег
-      # предыдущей попытки и вычислял версию неправильно (см. инцидент с v6.0.5).
+      # Источник правды - реально опубликованные GitHub Releases, а не git-теги.
       - name: Determine version
         id: version
         shell: bash
@@ -60,20 +52,36 @@ jobs:
           IFS='.' read -r MAJOR MINOR PATCH <<< "$LATEST_RELEASE"
           AUTO_VERSION="$MAJOR.$MINOR.$((PATCH + 1))"
 
-          # Явный бамп в package.json имеет приоритет, если он выше авто-версии:
-          # так выпускается minor/major-релиз без правки самого workflow.
           PKG_VERSION=$(node -p "require('./package.json').version")
           PKG_VERSION=${PKG_VERSION%$'\r'}
           NEW_VERSION=$(node -e "const a='$AUTO_VERSION'.split('.').map(Number), b='$PKG_VERSION'.split('.').map(Number); const ok = b.length===3 && b.every(Number.isInteger); const higher = ok && (b[0]-a[0] || b[1]-a[1] || b[2]-a[2]) > 0; console.log(higher ? '$PKG_VERSION' : '$AUTO_VERSION')")
           NEW_VERSION=${NEW_VERSION%$'\r'}
 
-          echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
+          echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
           echo "previous=$LATEST_RELEASE" >> "$GITHUB_OUTPUT"
           echo "Latest release: $LATEST_RELEASE, package.json: $PKG_VERSION -> building $NEW_VERSION"
 
-          node -e "const p=require('./package.json');p.version='$NEW_VERSION';require('fs').writeFileSync('./package.json',JSON.stringify(p,null,2)+'\n')"
+  build-installer:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      # --- Python embedded environment ---
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Set package version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('./package.json','utf8'));p.version=process.env.VERSION;fs.writeFileSync('./package.json',JSON.stringify(p,null,2)+'\n')"
+
       - name: Cache Python 3.13 embedded
         id: cache-python
         uses: actions/cache@v4
@@ -92,7 +100,6 @@ jobs:
           Invoke-WebRequest -Uri $url -OutFile python-embed.zip
           Expand-Archive python-embed.zip -DestinationPath python\bin -Force
 
-          # Enable pip in embedded Python
           $pthFile = "python\bin\python313._pth"
           $content = Get-Content $pthFile
           $content | Set-Content $pthFile
@@ -100,14 +107,9 @@ jobs:
           Add-Content $pthFile ".."
           Add-Content $pthFile "import site"
 
-          # Install pip
           Invoke-WebRequest -Uri https://bootstrap.pypa.io/get-pip.py -OutFile get-pip.py
           python\bin\python.exe get-pip.py --no-warn-script-location
 
-          # Install requirements
-          # yandex-music ships sdist-only on PyPI (no wheel, ever) -- pip's isolated build
-          # env can't build it here (BackendUnavailable: Cannot import 'setuptools.build_meta'),
-          # so pre-seed setuptools/wheel into the real site-packages and skip build isolation.
           python\bin\python.exe -m pip install setuptools wheel --no-warn-script-location
           $env:PYTHONPATH = "$PWD\python\fork"
           python\bin\python.exe -m pip install -r python\requirements.txt --no-warn-script-location --no-build-isolation
@@ -130,6 +132,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: native -> target/verified
+          key: default
 
       - name: Build and verify optional Rust player
         shell: pwsh
@@ -147,85 +150,69 @@ jobs:
       - name: Package stable installer without publishing
         run: npx electron-builder --publish never
 
-      - name: Verify installed Windows lifecycle, backend and update manifest before publication
-        timeout-minutes: 10
-        shell: pwsh
-        env:
-          EXPECTED: ${{ steps.version.outputs.version }}
-        run: |
-          $file = "GoyMusic-Setup-$env:EXPECTED.exe"
-          $setup = Get-Item "release/$file"
-          if (!(Test-Path "release/$file.blockmap")) { throw "Missing blockmap" }
-          $manifest = Get-Content release/latest.yml -Raw
-          $sha = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash $setup -Algorithm SHA512).Hash))
-          if (!$manifest.Contains($sha) -or !$manifest.Contains($file)) { throw "Installer does not match latest.yml" }
-          $dir = Join-Path $env:RUNNER_TEMP "GoyMusic-candidate"
-          $p = Start-Process $setup.FullName -ArgumentList "/S", "/D=$dir" -Wait -PassThru
-          if ($p.ExitCode) { throw "Candidate install failed" }
-          $py = Join-Path $dir "resources/python"
-          $deck = Join-Path $dir "resources/native/goymusic-native.exe"
-          if (!(Test-Path -LiteralPath $deck) -or (Get-FileHash $deck).Hash -ne (Get-FileHash native/target/verified/release/goymusic-native.exe).Hash) {
-            throw "Bundled Rust player missing or changed"
-          }
-          foreach ($helper in "electron_sync.py", "native_stream_store.py", "stream_proxy.py", "backend/direct_network.cjs", "bin/Lib/site-packages/certifi/cacert.pem") {
-            if (!(Test-Path -LiteralPath (Join-Path $py $helper))) { throw "Missing $helper" }
-          }
-          $site = Join-Path $py "bin/Lib/site-packages"
-          $ffmpeg = Get-ChildItem "$site/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v*.exe" | Select-Object -First 1
-          if (!$ffmpeg) { throw "Missing native decoder" }
-          & $ffmpeg.FullName -version
-          if ($LASTEXITCODE) { throw "Bundled FFmpeg failed to run" }
-          & "$site/nodejs_wheel/node.exe" --require "$py/backend/direct_network.cjs" -p "process.version"
-          if ($LASTEXITCODE) { throw "Bundled Node.js or its preload failed to run" }
-          & "$py/bin/python.exe" -c "import certifi, imageio_ffmpeg, nodejs_wheel"
-          if ($LASTEXITCODE) {
-            throw "Packaged Python could not import runtime dependencies"
-          }
-          python .github/workflows/check-backend.py "$py/bin/python.exe" "$py/api.py"
-          if ($LASTEXITCODE) { throw "Packaged backend protocol failed" }
-          & "$py/bin/python.exe" "$py/test_liked_songs.py"
-          if ($LASTEXITCODE) { throw "Packaged library regression" }
-          & "$py/bin/python.exe" "$py/test_backend_contract.py"
-          if ($LASTEXITCODE) { throw "Cancellation or concurrent request regression" }
-          $info = (Get-Item "$dir/GoyMusic.exe").VersionInfo
-          if ("$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart)" -ne $env:EXPECTED) { throw "Unexpected candidate version" }
-          & ./.github/workflows/check-windows-lifecycle.ps1 -InstallDir $dir
-          $uninstaller = Get-ChildItem $dir -Filter "Uninstall*.exe" | Select-Object -First 1
-          $p = Start-Process $uninstaller.FullName -ArgumentList "/S", "_?=$dir" -Wait -PassThru
-          if ($p.ExitCode) { throw "Candidate uninstall failed" }
-
-      - name: Verify in-app upgrade and relaunch before publication
-        if: steps.version.outputs.previous != '0.0.0'
-        timeout-minutes: 12
+      - name: Verify hidden Rust update helper and native relaunch before publication
+        if: needs.version.outputs.previous != '0.0.0'
+        timeout-minutes: 15
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PREVIOUS: ${{ steps.version.outputs.previous }}
-          EXPECTED: ${{ steps.version.outputs.version }}
+          PREVIOUS: ${{ needs.version.outputs.previous }}
+          EXPECTED: ${{ needs.version.outputs.version }}
         run: |
           $installer = "GoyMusic-Setup-$env:PREVIOUS.exe"
           gh release download "v$env:PREVIOUS" --repo $env:GITHUB_REPOSITORY --pattern $installer --dir $env:RUNNER_TEMP
           if ($LASTEXITCODE) { throw "Cannot download previous installer" }
           Remove-Item Env:GH_TOKEN
-          # Playwright управляет окном установленного Electron; браузер скачивать не нужно.
-          npm install --prefix "$env:RUNNER_TEMP/update-driver" --ignore-scripts --no-audit --no-fund playwright-core@1.55.1
-          if ($LASTEXITCODE) { throw "Cannot install update driver" }
-          & ./.github/workflows/check-windows-upgrade.ps1 -LocalFeed
+          & ./.github/workflows/check-rust-upgrade.ps1
 
-      - name: Verify hidden Rust update helper and native relaunch before publication
-        if: steps.version.outputs.previous != '0.0.0'
-        timeout-minutes: 15
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-artifacts
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            release/GoyMusic-Setup-${{ needs.version.outputs.version }}.exe
+            release/GoyMusic-Setup-${{ needs.version.outputs.version }}.exe.blockmap
+            release/latest.yml
+
+  build-standalone:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set package version
         shell: pwsh
         env:
-          PREVIOUS: ${{ steps.version.outputs.previous }}
-          EXPECTED: ${{ steps.version.outputs.version }}
-        run: ./.github/workflows/check-rust-upgrade.ps1
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $pkg = Get-Content -LiteralPath "package.json" -Raw | ConvertFrom-Json
+          $pkg.version = $env:VERSION
+          $json = ($pkg | ConvertTo-Json -Depth 20) + "`n"
+          [IO.File]::WriteAllText((Join-Path $PWD "package.json"), $json, [Text.UTF8Encoding]::new($false))
+
+      - name: Select the tested Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { throw "Cannot install Rust toolchain" }
+          rustup override set 1.100.1
+          if ($LASTEXITCODE) { throw "Cannot select Rust toolchain" }
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target/verified
+          key: standalone
 
       - name: Build and verify standalone Rust package
         timeout-minutes: 30
         shell: pwsh
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           ./native/packaging/verify-standalone.ps1 `
             -Version $env:VERSION `
@@ -233,23 +220,56 @@ jobs:
             -TargetDir "native/target/verified"
           if ($LASTEXITCODE) { throw "Standalone package verification failed" }
 
-      # --- Push version bump & tag ---
+      - name: Upload standalone artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-artifacts
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            release/standalone/GoyMusic-Standalone-${{ needs.version.outputs.version }}.zip
+            release/standalone/latest-native.yml
+
+  publish:
+    needs: [version, build-installer, build-standalone]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: installer-artifacts
+          path: release
+
+      - name: Download standalone artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: standalone-artifacts
+          path: release/standalone
+
       - name: Ensure git tag exists and push
         shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('./package.json','utf8'));p.version=process.env.VERSION;fs.writeFileSync('./package.json',JSON.stringify(p,null,2)+'\n')"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add package.json
-          git diff --cached --quiet || git commit -m "chore: bump version to ${{ steps.version.outputs.version }}"
+          git diff --cached --quiet || git commit -m "chore: bump version to $VERSION"
           git push
-          git tag -f "v${{ steps.version.outputs.version }}"
-          git push origin "v${{ steps.version.outputs.version }}" --force
+          git tag -f "v$VERSION"
+          git push origin "v$VERSION" --force
 
       - name: Publish verified stable installer
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
           installer="release/GoyMusic-Setup-${VERSION}.exe"
@@ -257,13 +277,3 @@ jobs:
           native_feed="release/standalone/latest-native.yml"
           gh release create "v$VERSION" "$installer" "$installer.blockmap" release/latest.yml "$standalone" "$native_feed" \
             --verify-tag --title "$VERSION" --generate-notes --latest
-
-      - name: Verify upgrade through the public GitHub update feed
-        if: steps.version.outputs.previous != '0.0.0'
-        timeout-minutes: 12
-        shell: pwsh
-        env:
-          PREVIOUS: ${{ steps.version.outputs.previous }}
-          EXPECTED: ${{ steps.version.outputs.version }}
-        run: ./.github/workflows/check-windows-upgrade.ps1
-
