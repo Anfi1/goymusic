@@ -106,6 +106,7 @@ struct Mixer {
     filters: dsp::FilterChain,
     normalization: dsp::GainRamp,
     spectrum: Option<HeapProd<f32>>,
+    underrun_callbacks: Arc<AtomicU64>,
 }
 
 impl Mixer {
@@ -115,6 +116,7 @@ impl Mixer {
             offset: 0.0, playing: false, volume: 1.0, pending_until: None,
             filters: dsp::FilterChain::new(rate, usize::from(channels), &[]).unwrap(),
             normalization: dsp::GainRamp::new(rate), spectrum: None,
+            underrun_callbacks: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -222,6 +224,9 @@ impl Mixer {
             if feed.pcm.vacant_len() >= feed.pcm.capacity().get() / 2 {
                 feed.producer.unpark();
             }
+        } else if self.frames > 0 && self.pending_until.is_none() {
+            // Буфер опустел в середине воспроизведения (не ожидание первого кадра и не хвост EOF).
+            self.underrun_callbacks.fetch_add(1, Ordering::Relaxed);
         } else if time.is_some_and(|t| self.pending_until.is_some_and(|end| t.callback >= end)) {
             self.pending_until = None;
         }
@@ -229,9 +234,26 @@ impl Mixer {
     }
 }
 
-fn render<T: Sample + FromSample<f32>>(mixer: &Mutex<Mixer>, out: &mut [T], time: Option<cpal::OutputStreamTimestamp>) {
-    let count = mixer.try_lock().map_or(0, |mut m| m.render(out, time));
+fn render_counted<T: Sample + FromSample<f32>>(
+    mixer: &Mutex<Mixer>,
+    lock_misses: Option<&AtomicU64>,
+    out: &mut [T],
+    time: Option<cpal::OutputStreamTimestamp>,
+) {
+    let count = match mixer.try_lock() {
+        Ok(mut m) => m.render(out, time),
+        Err(_) => {
+            if let Some(counter) = lock_misses {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            0
+        }
+    };
     out[count..].fill(T::EQUILIBRIUM);
+}
+
+fn render<T: Sample + FromSample<f32>>(mixer: &Mutex<Mixer>, out: &mut [T], time: Option<cpal::OutputStreamTimestamp>) {
+    render_counted(mixer, None, out, time);
 }
 
 fn output_stream<T: SizedSample + FromSample<f32>>(
@@ -239,11 +261,15 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
     config: &cpal::StreamConfig,
     mixer: Arc<Mutex<Mixer>>,
     failure: Arc<Mutex<Option<String>>>,
+    lock_misses: Arc<AtomicU64>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
     device.build_output_stream(
         config,
-        move |data: &mut [T], info| render(&mixer, data, Some(info.timestamp())),
-        move |err| *failure.lock().unwrap() = Some(format!("Audio output: {err}")),
+        move |data: &mut [T], info| render_counted(&mixer, Some(&lock_misses), data, Some(info.timestamp())),
+        move |err| {
+            crate::diag_log::error("audio", &format!("output stream error: {err}"));
+            *failure.lock().unwrap() = Some(format!("Audio output: {err}"));
+        },
         None,
     )
 }
@@ -346,6 +372,21 @@ fn is_stderr_error_line(line: &[u8]) -> bool {
             .any(|needle| line.windows(needle.len()).any(|w| w == *needle))
 }
 
+fn is_stderr_anomaly_line(line: &[u8]) -> bool {
+    const NEEDLES: &[&[u8]] = &[
+        b"Will reconnect",
+        b"Reconnecting",
+        b"Failed to open segment",
+        b"skipping",
+        b"Invalid data",
+        b"Error while decoding",
+        b"corrupt",
+    ];
+    is_stderr_error_line(line)
+        || stream_error_can_retry(line)
+        || NEEDLES.iter().any(|needle| line.windows(needle.len()).any(|w| w == *needle))
+}
+
 // Из stderr берем только длительность, результат замера и признак ошибки, без URL и тегов.
 fn read_header(mut stderr: impl Read, status: &Status) {
     let mut buf = [0; 4096];
@@ -353,6 +394,7 @@ fn read_header(mut stderr: impl Read, status: &Status) {
     let mut first_t = None;
     let mut last_update = 0.0;
     let mut len = 0;
+    let mut logged_warnings = 0u8;
     loop {
         let n = match stderr.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -384,10 +426,14 @@ fn read_header(mut stderr: impl Read, status: &Status) {
                 } else if is_retryable {
                     status.retry_stream.store(true, Ordering::Relaxed);
                 }
-                if is_429 || is_retryable || is_stderr_error_line(&line[..len]) {
+                if is_429 || is_retryable || is_stderr_anomaly_line(&line[..len]) {
                     if let Ok(text) = std::str::from_utf8(&line[..len]) {
                         *status.last_stderr_error.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(crate::diag_log::sanitize(text));
+                        if logged_warnings < 10 {
+                            logged_warnings += 1;
+                            crate::diag_log::warn("ffmpeg", text);
+                        }
                     }
                 }
                 len = 0;
@@ -555,11 +601,16 @@ impl Decoder {
             cmd.args([
                 "-protocol_whitelist", "http,tcp",
                 "-reconnect", "1",
-                "-reconnect_streamed", "1",
+                "-reconnect_on_network_error", "1",
+                "-reconnect_max_retries", "3",
                 "-reconnect_delay_max", "2",
                 "-rw_timeout", "15000000",
-                "-i", source,
             ]);
+            if source.ends_with(".m3u8") {
+                // Не даем FFmpeg молча пропускать сегмент при временной ошибке прокси.
+                cmd.args(["-seg_max_retry", "2", "-http_persistent", "0"]);
+            }
+            cmd.args(["-i", source]);
         } else if https {
             let ca = resolve_ca_bundle(exe)
                 .ok_or("Missing Deck CA bundle; re-extract the portable archive")?;
@@ -627,7 +678,17 @@ impl Decoder {
                     PlaybackError::terminal("Source contains no audio samples"),
                 (Ok(samples), Ok(s)) if s.success() && samples < discard as u64 =>
                     PlaybackError::terminal("Audio source ended during seek"),
-                (Ok(_), Ok(s)) if s.success() => {
+                (Ok(samples), Ok(s)) if s.success() => {
+                    let dur = f64::from_bits(status.duration_bits.load(Ordering::Relaxed));
+                    let decoded_end = offset + (samples as f64 / (channels as f64 * f64::from(rate)));
+                    if dur > 10.0 && decoded_end + 3.0 < dur {
+                        crate::diag_log::warn(
+                            "audio",
+                            &format!(
+                                "premature clean eof offset={offset:.2} decoded_end={decoded_end:.2} dur={dur:.2} remote={remote}"
+                            ),
+                        );
+                    }
                     status.eof.store(true, Ordering::Release);
                     return;
                 }
@@ -957,6 +1018,8 @@ fn bundled_ffmpeg() -> Result<PathBuf, String> {
 
 pub struct Player {
     mixer: Arc<Mutex<Mixer>>,
+    underrun_callbacks: Arc<AtomicU64>,
+    lock_miss_callbacks: Arc<AtomicU64>,
     spectrum: spectrum::Spectrum,
     device: Option<(cpal::Device, cpal::SupportedStreamConfig)>,
     stream: Option<cpal::Stream>,
@@ -977,8 +1040,11 @@ impl Player {
 
     fn open(device: cpal::Device, exe: PathBuf) -> Result<Self, String> {
         let config = device.default_output_config().map_err(|e| format!("Audio format: {e}"))?;
-        let mixer = Arc::new(Mutex::new(Mixer::new(config.channels(), config.sample_rate().0)));
-        Ok(Self { mixer, device: Some((device, config)), stream: None,
+        let raw_mixer = Mixer::new(config.channels(), config.sample_rate().0);
+        let underrun_callbacks = Arc::clone(&raw_mixer.underrun_callbacks);
+        let lock_miss_callbacks = Arc::new(AtomicU64::new(0));
+        let mixer = Arc::new(Mutex::new(raw_mixer));
+        Ok(Self { mixer, underrun_callbacks, lock_miss_callbacks, device: Some((device, config)), stream: None,
             output_failure: Arc::new(Mutex::new(None)), decoder: None,
             exe, source: None, transport_error: None, meter: loudness::TrackMeter::Off,
             spectrum: spectrum::Spectrum::new(), seek_cache: seek_pcm::Cache::default() })
@@ -987,7 +1053,15 @@ impl Player {
     fn build_stream(&self, device: &cpal::Device, supported: &cpal::SupportedStreamConfig) -> Result<cpal::Stream, String> {
         let config = supported.config();
         macro_rules! stream {
-            ($ty:ty) => { output_stream::<$ty>(device, &config, self.mixer.clone(), self.output_failure.clone()) };
+            ($ty:ty) => {
+                output_stream::<$ty>(
+                    device,
+                    &config,
+                    self.mixer.clone(),
+                    self.output_failure.clone(),
+                    self.lock_miss_callbacks.clone(),
+                )
+            };
         }
         match supported.sample_format() {
             SampleFormat::F32 => stream!(f32), SampleFormat::F64 => stream!(f64),
@@ -1266,6 +1340,10 @@ impl Player {
             let mixer = self.mixer.lock().unwrap();
             (mixer.position(), mixer.playing)
         };
+        crate::diag_log::warn(
+            "audio",
+            &format!("retry_without_meter pos={position:.2} playing={playing}"),
+        );
         self.meter = loudness::TrackMeter::Off;
         self.seek_cache = seek_pcm::Cache::default();
         self.replace(source, position, playing, duration, None).is_ok()
@@ -1354,6 +1432,13 @@ impl Player {
         m.pending_until.is_none() && m.feed.as_ref().is_some_and(|f| f.available() == 0)
             && !m.repeat.as_ref().is_some_and(|next| next.switched
                 || !next.decoder.status.failed.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn take_audio_glitches(&self) -> (u64, u64) {
+        (
+            self.underrun_callbacks.swap(0, Ordering::Relaxed),
+            self.lock_miss_callbacks.swap(0, Ordering::Relaxed),
+        )
     }
 
     pub(crate) fn error(&self) -> Option<PlaybackError> {
@@ -1625,7 +1710,10 @@ pub(crate) mod tests {
     }
 
     fn headless_player(exe: PathBuf) -> Player {
-        Player { mixer: Arc::new(Mutex::new(Mixer::new(2, 48000))), device: None, stream: None,
+        let raw_mixer = Mixer::new(2, 48000);
+        let underrun_callbacks = Arc::clone(&raw_mixer.underrun_callbacks);
+        Player { mixer: Arc::new(Mutex::new(raw_mixer)), underrun_callbacks,
+            lock_miss_callbacks: Arc::new(AtomicU64::new(0)), device: None, stream: None,
             output_failure: Arc::new(Mutex::new(None)), decoder: None, exe,
             source: None, transport_error: None, meter: loudness::TrackMeter::Off,
             spectrum: spectrum::Spectrum::new(), seek_cache: seek_pcm::Cache::default() }
@@ -1934,6 +2022,42 @@ pub(crate) mod tests {
         assert!(stream_error_can_retry(b"[http @ 00001] HTTP error 503 Service Unavailable"));
         assert!(!stream_error_can_retry(b"[http @ 00001] HTTP error 429 Too Many Requests"));
         assert!(!stream_error_can_retry(b"frame=123 fps=30"));
+    }
+
+    #[test]
+    fn stderr_anomaly_matches_reconnect_skip_and_decode_warnings() {
+        assert!(is_stderr_anomaly_line(b"[http @ 00001] Will reconnect at 1024 in 1 second(s)."));
+        assert!(is_stderr_anomaly_line(b"[https @ 00001] Reconnecting to host"));
+        assert!(is_stderr_anomaly_line(b"[hls @ 00001] Failed to open segment 3 of playlist 0"));
+        assert!(is_stderr_anomaly_line(b"[hls @ 00001] skipping 1 segments ahead"));
+        assert!(is_stderr_anomaly_line(b"[aac @ 00001] Error while decoding stream #0:0: Invalid data found"));
+        assert!(is_stderr_anomaly_line(b"[mp3 @ 00001] Packet corrupt"));
+        assert!(!is_stderr_anomaly_line(b"[Parsed_ebur128_0 @ 0] t: 2.1 I: -14.2 LUFS TPK: -1.1 dBFS"));
+        assert!(!is_stderr_anomaly_line(b"  Duration: 00:03:21.50, start: 0.000000, bitrate: 128 kb/s"));
+    }
+
+    #[test]
+    fn take_audio_glitches_counts_midstream_underruns_and_resets() {
+        let player = headless_player(PathBuf::new());
+        let (mut prod, pcm) = HeapRb::<f32>::new(8).split();
+        {
+            let mut mixer = player.mixer.lock().unwrap();
+            mixer.playing = true;
+            mixer.feed = Some(Feed::new(pcm, thread::current(), 0));
+            // Пока не было первого кадра (frames == 0), ожидание не считается underrun.
+            assert_eq!(mixer.render(&mut [0.0_f32; 4], None), 0);
+        }
+        assert_eq!(player.take_audio_glitches(), (0, 0));
+
+        assert_eq!(prod.push_slice(&[0.1, -0.1]), 2);
+        {
+            let mut mixer = player.mixer.lock().unwrap();
+            assert_eq!(mixer.render(&mut [0.0_f32; 2], None), 2);
+            // После первого кадра опустевший буфер при активном воспроизведении (pending_until=None) считается underrun.
+            assert_eq!(mixer.render(&mut [0.0_f32; 4], None), 0);
+        }
+        assert_eq!(player.take_audio_glitches(), (1, 0));
+        assert_eq!(player.take_audio_glitches(), (0, 0));
     }
 
     #[test]

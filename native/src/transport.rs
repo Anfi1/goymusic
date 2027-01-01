@@ -100,6 +100,7 @@ mod buffer_tests {
         let transport = Transport {
             tx, thread: None, spectrum: Default::default(), latest_generation: Default::default(),
             selection_epoch: Default::default(), measured_db: Default::default(),
+            live_position: Default::default(),
         };
         let source = crate::progressive::register_cached("https://fixture.googlevideo.com/test.webm".to_owned(), None, 0).unwrap();
         let stream = ResolvedStream::new(source, Some(-2.0));
@@ -164,6 +165,27 @@ mod buffer_tests {
                 assert!(!end.unwrap().retry_stream);
             }
         }
+    }
+
+    #[test]
+    fn live_position_matches_only_current_generation_and_seek_nonce() {
+        let (tx, _rx) = mpsc::channel();
+        let transport = Transport {
+            tx,
+            thread: None,
+            spectrum: Default::default(),
+            latest_generation: Default::default(),
+            selection_epoch: Default::default(),
+            measured_db: Default::default(),
+            live_position: Arc::new(Mutex::new((7, 3, 42.5))),
+        };
+        assert_eq!(transport.live_position(7, 3), Some(42.5));
+        assert_eq!(transport.live_position(6, 3), None);
+        assert_eq!(transport.live_position(7, 2), None);
+        *transport.live_position.lock().unwrap() = (7, 3, f64::NAN);
+        assert_eq!(transport.live_position(7, 3), None);
+        *transport.live_position.lock().unwrap() = (7, 3, -1.0);
+        assert_eq!(transport.live_position(7, 3), None);
     }
 
     #[test]
@@ -335,6 +357,12 @@ pub enum Event {
     Error(u64, PlaybackError),
 }
 
+fn record_pos(slot: &Mutex<(u64, u64, f64)>, generation: u64, seek: u64, position: f64) {
+    if position.is_finite() && position >= 0.0 {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = (generation, seek, position);
+    }
+}
+
 pub struct Transport {
     tx: Sender<Command>,
     thread: Option<JoinHandle<()>>,
@@ -342,6 +370,7 @@ pub struct Transport {
     latest_generation: Arc<AtomicU64>,
     selection_epoch: Arc<AtomicU64>,
     measured_db: Arc<Mutex<Option<f64>>>,
+    live_position: Arc<Mutex<(u64, u64, f64)>>,
 }
 
 impl Transport {
@@ -356,6 +385,8 @@ impl Transport {
         let current_epoch = selection_epoch.clone();
         let measured_db = Arc::new(Mutex::new(None));
         let meter = Arc::clone(&measured_db);
+        let live_position = Arc::new(Mutex::new((0, 0, 0.0)));
+        let live_pos = Arc::clone(&live_position);
         let thread = std::thread::spawn(move || {
             // CPAL streams are thread-affine. Do not even open the device until a song is selected.
             let mut player: Option<Player> = None;
@@ -383,6 +414,9 @@ impl Transport {
             let mut buffer_updates = BufferUpdates::default();
             let mut stream_progress = StreamProgress::default();
             let mut pending = None;
+            let mut glitch_underruns = 0u64;
+            let mut glitch_lock_misses = 0u64;
+            let mut last_glitch_log = Instant::now() - Duration::from_secs(2);
             loop {
                 if parked.as_ref().is_some_and(|(until, _)| Instant::now() >= *until) {
                     parked = None;
@@ -550,6 +584,7 @@ impl Transport {
                         measured = None;
                         *meter.lock().unwrap() = None;
                         reported_second = None;
+                        record_pos(&live_pos, id, seek_nonce, 0.0);
                         acknowledge_seek(&shared, seek);
                         continue;
                     }
@@ -613,6 +648,7 @@ impl Transport {
                             continue;
                         }
                         playing = autoplay;
+                        record_pos(&live_pos, id, seek_nonce, offset);
                         spectrum_rate = sync_spectrum(&mut player, playing && visible && spectrum_enabled);
                     }
                     Some(Command::Load(..)) => continue,
@@ -637,6 +673,7 @@ impl Transport {
                         reported_second = None;
                         buffer_updates = BufferUpdates::default();
                         stream_progress = StreamProgress::default();
+                        record_pos(&live_pos, id, seek_nonce, seconds);
                         acknowledge_seek(&shared, seek);
                         if let Some(p) = &mut player {
                             p.seek(seconds);
@@ -707,6 +744,23 @@ impl Transport {
                 if !changed && last_status.elapsed() < status_interval { continue; }
                 last_status = Instant::now();
                 let (position, presented, looped) = p.transport_progress(!repeat_one);
+                record_pos(&live_pos, id, seek_nonce, if looped { 0.0 } else { position });
+                let (underruns, lock_misses) = p.take_audio_glitches();
+                glitch_underruns = glitch_underruns.saturating_add(underruns);
+                glitch_lock_misses = glitch_lock_misses.saturating_add(lock_misses);
+                if (glitch_underruns > 0 || glitch_lock_misses > 0)
+                    && last_glitch_log.elapsed() >= Duration::from_secs(2)
+                {
+                    crate::diag_log::warn(
+                        "audio",
+                        &format!(
+                            "output glitches underruns={glitch_underruns} lock_misses={glitch_lock_misses} pos={position:.2}"
+                        ),
+                    );
+                    glitch_underruns = 0;
+                    glitch_lock_misses = 0;
+                    last_glitch_log = Instant::now();
+                }
                 if !repeat_one { repeat_armed = false; }
                 if looped {
                     repeat_armed = false;
@@ -751,6 +805,7 @@ impl Transport {
                     playing = false;
                     buffer_updates = BufferUpdates::default();
                     invalidate_spectrum(&shared);
+                    record_pos(&live_pos, id, seek_nonce, position);
                     let _ = out.unbounded_send(Event::Error(id, error));
                 } else if finished && repeat_one && id == requested_generation.load(Ordering::Acquire) {
                     // При отказе резервного декодера оставляем источник и выход открытыми.
@@ -759,6 +814,7 @@ impl Transport {
                     reported_second = None;
                     stream_progress.reset_clock();
                     buffer_updates = BufferUpdates::default();
+                    record_pos(&live_pos, id, seek_nonce, 0.0);
                     let _ = out.unbounded_send(Event::Looped { generation: id, seek: seek_nonce, seamless: false });
                 } else if finished && (reported_second.is_some() || !presented) {
                     // До подтверждения от интерфейса возможна перемотка с последнего кадра.
@@ -786,7 +842,12 @@ impl Transport {
                 }
             }
         });
-        (Self { tx, thread: Some(thread), spectrum, latest_generation, selection_epoch, measured_db }, events)
+        (Self { tx, thread: Some(thread), spectrum, latest_generation, selection_epoch, measured_db, live_position }, events)
+    }
+
+    pub(crate) fn live_position(&self, generation: u64, seek_nonce: u64) -> Option<f64> {
+        let (g, s, pos) = *self.live_position.lock().unwrap_or_else(|e| e.into_inner());
+        (g == generation && s == seek_nonce && pos.is_finite() && pos >= 0.0).then_some(pos)
     }
 
     /// Контракт canvas: ключ свежести `(generation, revision)`, а `seek` подтверждает

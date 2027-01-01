@@ -36,9 +36,21 @@ impl Session {
                 E::Next => Message::Next,
                 E::Previous => Message::Previous,
                 E::Stop => Message::Stop,
-                E::Seek(direction) => Message::SeekBy(if direction == SeekDirection::Forward { 5.0 } else { -5.0 }),
-                E::SeekBy(direction, amount) => Message::SeekBy(amount.as_secs_f64() * if direction == SeekDirection::Forward { 1.0 } else { -1.0 }),
-                E::SetPosition(position) => Message::Seek(position.0.as_secs_f64()),
+                E::Seek(direction) => {
+                    let delta = if direction == SeekDirection::Forward { 5.0 } else { -5.0 };
+                    crate::diag_log::info("smtc", &format!("seek delta={delta:.1}"));
+                    Message::SeekBy(delta)
+                }
+                E::SeekBy(direction, amount) => {
+                    let delta = amount.as_secs_f64() * if direction == SeekDirection::Forward { 1.0 } else { -1.0 };
+                    crate::diag_log::info("smtc", &format!("seek_by delta={delta:.2}"));
+                    Message::SeekBy(delta)
+                }
+                E::SetPosition(position) => {
+                    let target = position.0.as_secs_f64();
+                    crate::diag_log::info("smtc", &format!("set_position target={target:.2}"));
+                    Message::Seek(target)
+                }
                 _ => return,
             };
             let _ = tx.unbounded_send(message);

@@ -246,10 +246,12 @@ impl Buffer {
             }
             result => result?,
         };
-        let extent = source.extent;
+        let mut extent = source.extent;
         if extent.total > MAX_TRACK || range.end.is_some_and(|end| extent.end > end) {
             return Err(502);
         }
+        let expected_validator = source.validator.clone();
+        let expected_mime = source.mime.clone();
         {
             let Some(buf) = weak.upgrade() else {
                 return Ok(());
@@ -264,6 +266,15 @@ impl Buffer {
                     || meta.validator != source.validator
                     || meta.mime != source.mime
                 {
+                    crate::diag_log::warn(
+                        "proxy",
+                        &format!(
+                            "upstream meta mismatch total_eq={} validator_eq={} mime_eq={}",
+                            meta.total == extent.total,
+                            meta.validator == source.validator,
+                            meta.mime == source.mime
+                        ),
+                    );
                     return Err(502);
                 }
             } else {
@@ -279,11 +290,68 @@ impl Buffer {
         }
         let mut data = [0u8; 16384];
         let mut pos = extent.start;
+        let mut mid_retries = 0u8;
         while pos < extent.end {
-            let count = source.body.read(&mut data).map_err(|_| 502u16)?;
-            if count == 0 || count as u64 > extent.end - pos {
-                return Err(502);
-            }
+            let count = match source.body.read(&mut data) {
+                Ok(n) if n > 0 && (n as u64) <= extent.end - pos => n,
+                _ if pos > extent.start && mid_retries < 2 => {
+                    mid_retries += 1;
+                    crate::diag_log::warn(
+                        "proxy",
+                        &format!(
+                            "mid-body read interrupted pos={pos}/{} retry={mid_retries}",
+                            extent.end
+                        ),
+                    );
+                    let boundary = {
+                        let Some(buf) = weak.upgrade() else {
+                            return Ok(());
+                        };
+                        let state = buf.state.lock().unwrap();
+                        if state.limit == 0 || !state.jobs.iter().any(|job| job.id == id) {
+                            return Ok(());
+                        }
+                        state
+                            .disk
+                            .next_start(pos)
+                            .unwrap_or(extent.end)
+                            .min(extent.end)
+                    };
+                    if pos >= boundary {
+                        return Ok(());
+                    }
+                    #[cfg(not(test))]
+                    std::thread::sleep(Duration::from_millis(if mid_retries == 1 { 150 } else { 400 }));
+                    let next = fetch(
+                        url,
+                        Range {
+                            start: pos,
+                            end: range.end,
+                        },
+                    )
+                    .map_err(|_| 502u16)?;
+                    if next.extent.start != pos
+                        || next.extent.total != extent.total
+                        || next.extent.end <= pos
+                        || next.validator != expected_validator
+                        || next.mime != expected_mime
+                    {
+                        return Err(502);
+                    }
+                    if next.extent.end < extent.end {
+                        extent.end = next.extent.end.min(boundary);
+                        if let Some(buf) = weak.upgrade() {
+                            let mut state = buf.state.lock().unwrap();
+                            if let Some(job) = state.jobs.iter_mut().find(|job| job.id == id) {
+                                job.end = extent.end;
+                            }
+                        }
+                    }
+                    source = next;
+                    continue;
+                }
+                _ => return Err(502),
+            };
             let Some(buf) = weak.upgrade() else {
                 return Ok(());
             };
@@ -335,6 +403,12 @@ impl Buffer {
             }
             let now = Instant::now();
             if now >= deadline {
+                if state.limit != STANDBY {
+                    crate::diag_log::warn(
+                        "proxy",
+                        &format!("buffer read timeout pos={pos} standby=false"),
+                    );
+                }
                 return Err(if state.limit == STANDBY { 409 } else { 504 });
             }
             let mut wake = deadline;
@@ -395,5 +469,71 @@ mod tests {
         drop(state);
         buffer.activate();
         assert_eq!(buffer.read(0, &mut [0u8; 1]), Err(503));
+    }
+
+    #[test]
+    fn mid_body_disconnect_resumes_seamlessly_from_last_byte() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropAfterFour {
+            bytes: &'static [u8],
+            pos: usize,
+        }
+        impl Read for DropAfterFour {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= 4 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "simulated drop",
+                    ));
+                }
+                let take = out.len().min(4 - self.pos);
+                out[..take].copy_from_slice(&self.bytes[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn fetch(_: &str, range: Range) -> Result<super::super::upstream::Source, u16> {
+            const DATA: &[u8] = b"0123456789";
+            let call = CALLS.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                assert_eq!(range.start, 0);
+                Ok(super::super::upstream::Source {
+                    extent: super::super::ranges::Extent {
+                        start: 0,
+                        end: DATA.len() as u64,
+                        total: DATA.len() as u64,
+                    },
+                    mime: "audio/mp4".into(),
+                    validator: Some("\"v1\"".into()),
+                    body: Box::new(DropAfterFour { bytes: DATA, pos: 0 }),
+                })
+            } else {
+                assert_eq!(range.start, 4);
+                let tail = DATA[4..].to_vec();
+                Ok(super::super::upstream::Source {
+                    extent: super::super::ranges::Extent {
+                        start: 4,
+                        end: DATA.len() as u64,
+                        total: DATA.len() as u64,
+                    },
+                    mime: "audio/mp4".into(),
+                    validator: Some("\"v1\"".into()),
+                    body: Box::new(io::Cursor::new(tail)),
+                })
+            }
+        }
+
+        let buffer = Buffer::new("resume-test".into(), fetch, None).unwrap();
+        let mut collected = Vec::new();
+        let mut chunk = [0u8; 4];
+        while collected.len() < 10 {
+            let n = buffer.read(collected.len() as u64, &mut chunk).unwrap();
+            collected.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(&collected, b"0123456789");
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
     }
 }

@@ -612,7 +612,7 @@ fn main() -> iced::Result {
         "startup",
         &format!(
             "goymusic-native version={} mode={} ffmpeg={} ca_bundle={}",
-            env!("CARGO_PKG_VERSION"),
+            release_check::VERSION,
             if cfg!(feature = "standalone") { "standalone" } else { "default" },
             status.ffmpeg.is_some(),
             status.ca_bundle.is_some(),
@@ -5121,6 +5121,24 @@ impl Deck {
             probe.loopback = Some(stream.url.starts_with("http://127.0.0.1:"));
         }
         let _ = self.finish_wave_start(WaveStartPhase::Playback(generation));
+        let kind = if stream.url.ends_with(".yt.m3u8") {
+            "yt_hls"
+        } else if stream.url.ends_with(".sc.m3u8") {
+            "sc_hls"
+        } else if stream.url.ends_with(".sc.audio") {
+            "sc_audio"
+        } else if audio::is_loopback_proxy_url(&stream.url) {
+            "loopback"
+        } else if stream.url.starts_with("https://") || stream.url.starts_with("http://") {
+            "direct"
+        } else {
+            "local"
+        };
+        let track_id = self.track().map(|t| t.id.as_str()).unwrap_or("-");
+        diag_log::info(
+            "playback",
+            &format!("load gen={generation} id={track_id} kind={kind} pos={:.2}", self.position),
+        );
         self.transport.send(Command::Loudness(generation, stream.loudness));
         self.transport.send(Command::RepeatOne(self.repeat_one_enabled()));
         self.transport.send(Command::Load(generation, stream.url, self.position, !self.retry_paused, self.duration));
@@ -8264,6 +8282,7 @@ impl Deck {
                     let b = (self.position + 10.0).min(duration - 0.3);
                     self.loop_range = Some(((b - 10.0).max(0.0), b));
                 }
+                diag_log::info("playback", &format!("loop_range={:?}", self.loop_range));
             }
             Message::MoveLoopPoint(generation, marker, seconds) => {
                 if generation == self.generation {
@@ -11382,6 +11401,7 @@ impl Deck {
             Message::Audio(Audio::Looped { generation, seek, seamless })
                 if self.generation == generation && self.seek_nonce == seek && self.phase != Phase::Failed =>
             {
+                diag_log::info("playback", &format!("looped gen={generation} seamless={seamless}"));
                 if let Some(qa) = self.qa.as_mut().filter(|_| seamless) {
                     qa.gapless_repeats += 1;
                 }
@@ -11432,6 +11452,9 @@ impl Deck {
                 return suggestions;
             }
             Message::Audio(Audio::Error(id, e)) if self.generation == id && self.phase != Phase::Failed => {
+                if let Some(live) = self.transport.live_position(id, self.seek_nonce) {
+                    self.position = live;
+                }
                 diag_log::warn(
                     "playback",
                     &format!(
@@ -11536,17 +11559,26 @@ impl Deck {
             }
             Message::FocusPlayerRail(kind) => return operation::focus(kind.id()),
             Message::SeekBy(delta) => {
-                let elapsed = if self.phase == Phase::Playing && !self.seeking && self.preview.is_none() {
-                    self.sample_time.elapsed().as_secs_f64().min(1.0)
-                } else { 0.0 };
-                return self.update(Message::Seek(self.position + elapsed + delta));
+                let base = if self.phase == Phase::Playing && !self.seeking && self.preview.is_none() {
+                    self.transport
+                        .live_position(self.generation, self.seek_nonce)
+                        .unwrap_or_else(|| self.position + self.sample_time.elapsed().as_secs_f64().min(1.0))
+                } else {
+                    self.position
+                };
+                return self.update(Message::Seek(base + delta));
             }
             Message::Seek(s) => {
                 self.preview = None;
                 self.seek_hover = None;
                 if self.ready() {
                     if let Some(d) = self.duration {
+                        let from = self.position;
                         self.position = s.clamp(0.0, d);
+                        diag_log::info(
+                            "playback",
+                            &format!("seek gen={} from={from:.2} to={:.2}", self.generation, self.position),
+                        );
                         self.seek_nonce = self.seek_nonce.wrapping_add(1);
                         self.seeking = true;
                         if let Some(qa) = self.qa.as_mut() {

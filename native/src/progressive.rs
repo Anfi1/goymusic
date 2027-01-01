@@ -478,7 +478,16 @@ fn serve(track: &Active, req: Request, socket: &mut TcpStream) -> io::Result<()>
         let size = (limit - pos).min(data.len() as u64) as usize;
         let n = match buffer.read(pos, &mut data[..size]) {
             Ok(n) => n,
-            Err(_) if headers => break,
+            Err(code) if headers => {
+                crate::diag_log::warn(
+                    "proxy",
+                    &format!(
+                        "serve closed mid-body code={code} pos={pos}/{limit} hls={}",
+                        matches!(track.buffer, Media::Hls(_))
+                    ),
+                );
+                break;
+            }
             Err(code @ (429 | 416 | 409)) => return http::error(socket, code),
             Err(_) if !track.slot.fallback.is_empty() => {
                 // Резервный путь проходит через прежний локальный прокси. Переход
@@ -487,7 +496,16 @@ fn serve(track: &Active, req: Request, socket: &mut TcpStream) -> io::Result<()>
             }
             // Локальный адрес с диска больше не пригоден. На 410 декодер
             // запрашивает новый адрес ровно один раз, до первого блока звука.
-            Err(_) => return http::error(socket, 410),
+            Err(code) => {
+                crate::diag_log::warn(
+                    "proxy",
+                    &format!(
+                        "serve returning 410 upstream_code={code} pos={pos} hls={}",
+                        matches!(track.buffer, Media::Hls(_))
+                    ),
+                );
+                return http::error(socket, 410);
+            }
         };
         if !headers {
             let (total, mime) = buffer.metadata();

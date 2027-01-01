@@ -239,7 +239,17 @@ fn open(
                 .header("Referer", "https://music.youtube.com/")
                 .header("Origin", "https://music.youtube.com");
         }
-        let response = request.call().map_err(|_| BAD_GATEWAY)?;
+        let response = match request.call() {
+            Ok(response) => response,
+            Err(err) => {
+                let host = current.host_str().unwrap_or("unknown");
+                crate::diag_log::warn(
+                    "proxy",
+                    &format!("upstream transport error host={host} err={err}"),
+                );
+                return Err(BAD_GATEWAY);
+            }
+        };
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) && hop < MAX_REDIRECTS {
             let location = header(response.headers(), "location")?.ok_or(BAD_GATEWAY)?;
@@ -330,9 +340,27 @@ pub(super) fn manifest(raw: &str) -> Result<(Url, String), u16> {
     Ok((base, text))
 }
 
-pub(super) fn fetch(url: &str, range: Range) -> Result<Source, u16> {
-    // Сегменты YouTube HLS могут содержать index.m3u8 внутри пути до /sq/.../file/seg.ts.
-    let yt_seg = allowed_yt_segment(url);
+fn slice_yt_chunked_segment(buf: Vec<u8>, range: Range) -> Result<(u64, u64, u64, Vec<u8>), u16> {
+    if buf.is_empty() || buf.len() > MAX_YT_SEGMENT {
+        return Err(BAD_GATEWAY);
+    }
+    let len = buf.len() as u64;
+    if range.start >= len {
+        return Err(416);
+    }
+    let end = range.end.map_or(len, |e| e.min(len));
+    if end <= range.start {
+        return Err(416);
+    }
+    let slice = if range.start == 0 && end == len {
+        buf
+    } else {
+        buf[range.start as usize..end as usize].to_vec()
+    };
+    Ok((range.start, end, len, slice))
+}
+
+fn fetch_once(url: &str, range: Range, yt_seg: bool) -> Result<Source, u16> {
     let current = if yt_seg {
         Url::parse(url).map_err(|_| 403_u16)?
     } else {
@@ -349,10 +377,9 @@ pub(super) fn fetch(url: &str, range: Range) -> Result<Source, u16> {
         .or(header(headers, "last-modified")?)
         .map(str::to_owned);
     if status == 200
-        && range.start == 0
         && content_length.is_none()
         && content_range.is_none()
-        && allowed_yt_segment(url)
+        && yt_seg
     {
         // Сегменты YouTube HLS приходят с chunked transfer encoding без Content-Length.
         let mut buf = Vec::new();
@@ -362,19 +389,12 @@ pub(super) fn fetch(url: &str, range: Range) -> Result<Source, u16> {
             .take(MAX_YT_SEGMENT as u64 + 1)
             .read_to_end(&mut buf)
             .map_err(|_| BAD_GATEWAY)?;
-        if buf.is_empty() || buf.len() > MAX_YT_SEGMENT {
-            return Err(BAD_GATEWAY);
-        }
-        let len = buf.len() as u64;
+        let (start, end, total, slice) = slice_yt_chunked_segment(buf, range)?;
         return Ok(Source {
-            extent: Extent {
-                start: 0,
-                end: len,
-                total: len,
-            },
+            extent: Extent { start, end, total },
             mime,
             validator,
-            body: Box::new(std::io::Cursor::new(buf)),
+            body: Box::new(std::io::Cursor::new(slice)),
         });
     }
     let extent = ranges::extent(range, status, content_length, content_range).ok_or(BAD_GATEWAY)?;
@@ -386,6 +406,24 @@ pub(super) fn fetch(url: &str, range: Range) -> Result<Source, u16> {
         validator,
         body: Box::new(body),
     })
+}
+
+pub(super) fn fetch(url: &str, range: Range) -> Result<Source, u16> {
+    // Сегменты YouTube HLS могут содержать index.m3u8 внутри пути до /sq/.../file/seg.ts.
+    let yt_seg = allowed_yt_segment(url);
+    let can_retry = yt_seg || allowed_sc(url) || range.start > 0;
+    match fetch_once(url, range, yt_seg) {
+        Err(code @ (502 | 503 | 504)) if can_retry => {
+            crate::diag_log::warn(
+                "proxy",
+                &format!("upstream transient {code}, retrying start={} yt_seg={yt_seg}", range.start),
+            );
+            #[cfg(not(test))]
+            std::thread::sleep(Duration::from_millis(150));
+            fetch_once(url, range, yt_seg)
+        }
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -554,6 +592,35 @@ mod tests {
                 end: Some(5)
             }),
             Err(416)
+        );
+    }
+
+    #[test]
+    fn slices_yt_chunked_segment_subranges() {
+        let data = b"0123456789".to_vec();
+        assert_eq!(
+            slice_yt_chunked_segment(data.clone(), Range { start: 0, end: None }).unwrap(),
+            (0, 10, 10, b"0123456789".to_vec())
+        );
+        assert_eq!(
+            slice_yt_chunked_segment(data.clone(), Range { start: 4, end: None }).unwrap(),
+            (4, 10, 10, b"456789".to_vec())
+        );
+        assert_eq!(
+            slice_yt_chunked_segment(data.clone(), Range { start: 2, end: Some(7) }).unwrap(),
+            (2, 7, 10, b"23456".to_vec())
+        );
+        assert_eq!(
+            slice_yt_chunked_segment(data.clone(), Range { start: 0, end: Some(4) }).unwrap(),
+            (0, 4, 10, b"0123".to_vec())
+        );
+        assert_eq!(
+            slice_yt_chunked_segment(data, Range { start: 10, end: None }).unwrap_err(),
+            416
+        );
+        assert_eq!(
+            slice_yt_chunked_segment(Vec::new(), Range { start: 0, end: None }).unwrap_err(),
+            BAD_GATEWAY
         );
     }
 }
