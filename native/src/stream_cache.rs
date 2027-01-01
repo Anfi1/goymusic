@@ -11,11 +11,12 @@ pub struct ResolvedStream {
     pub url: String,
     pub loudness: Option<f64>,
     pub expires: Option<u64>,
+    pub(crate) origin: Option<std::sync::Arc<crate::stream_disk::Origin>>,
 }
 
 impl ResolvedStream {
     pub fn new(url: String, loudness: Option<f64>) -> Self {
-        Self { url, loudness: loudness.filter(|value| value.is_finite()), expires: None }
+        Self { url, loudness: loudness.filter(|value| value.is_finite()), expires: None, origin: None }
     }
 }
 
@@ -58,13 +59,18 @@ impl StreamCache {
         }
     }
 
+    fn fresh(&self, id: &str) -> Option<&ResolvedStream> {
+        let entry = self.entries.get(id)?;
+        (entry.expires_at > Instant::now() && crate::progressive::can_reuse(&entry.source.url))
+            .then_some(&entry.source)
+    }
+
     pub fn contains_fresh(&self, id: &str) -> bool {
-        self.entries.get(id).is_some_and(|entry| entry.expires_at > Instant::now())
+        self.fresh(id).is_some()
     }
 
     pub fn get(&self, id: &str) -> Option<ResolvedStream> {
-        let entry = self.entries.get(id)?;
-        (entry.expires_at > Instant::now()).then(|| entry.source.clone())
+        self.fresh(id).cloned()
     }
 
     pub fn put(&mut self, id: String, source: ResolvedStream) {
@@ -111,6 +117,10 @@ impl StreamCache {
     /// Removes a cached stream URL (e.g. before retrying with `skipFast`).
     pub fn invalidate(&mut self, id: &str) {
         self.entries.remove(id);
+    }
+
+    pub fn clear_yandex(&mut self) {
+        self.entries.retain(|id, _| !crate::yandex_collection::is_yandex_id(id));
     }
 
     pub fn clear_soundcloud(&mut self) {
@@ -192,6 +202,18 @@ mod tests {
         cache.put("track".into(), next.clone());
         assert_eq!(cache.get("track"), Some(next));
         assert_eq!(ResolvedStream::new("source".into(), Some(f64::NAN)).loudness, None);
+    }
+
+    #[test]
+    fn yandex_logout_keeps_other_sources() {
+        let mut cache = StreamCache::new();
+        for id in ["yandex:1", "ya:2", "sc:1", "video"] {
+            cache.put(id.into(), ResolvedStream::new("source".into(), None));
+        }
+        cache.clear_yandex();
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_fresh("video"));
+        assert!(cache.contains_fresh("sc:1"));
     }
 
     #[test]

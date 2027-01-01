@@ -77,7 +77,7 @@ GL = 'BY'
 _auth_data = None
 _auth_type = None # 'browser' or 'oauth'
 _auth_profile = None
-_native_signed_out = False
+_native_signed_out = bool(NATIVE_CLIENT) and os.environ.get('GOYMUSIC_NATIVE_YOUTUBE_SIGNED_OUT') == '1'
 ytm_lock = threading.Lock()
 stdout_lock = threading.Lock()
 _catalog_reply_lock = threading.Lock()
@@ -107,7 +107,7 @@ def _google_auth_profiles():
         return
     if NATIVE_CLIENT == 'override' and not os.environ.get('GOYMUSIC_ELECTRON_PROFILE'):
         return
-    from electron_sync import get_electron_data_dir
+    from backend.profile_paths import get_electron_data_dir
     source = get_electron_data_dir()
     if source and os.path.normcase(os.path.abspath(source)) != os.path.normcase(os.path.abspath(USER_DATA_DIR)):
         yield os.path.join(source, 'browser.json'), os.path.join(source, 'oauth.json')
@@ -240,13 +240,18 @@ _SC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, l
 # app_version шлёт веб-клиент SoundCloud вместе с write-запросами (лайк). Может устаревать.
 _SC_APP_VERSION = '1782399945'  # fallback; реальная версия тянется живьём из versions.json
 _sc_client_id = None
+_sc_rejected_catalog_hint = None
 _sc_app_version = None
 
 def get_sc_client_id(force=False):
     """Достаёт client_id из публичных JS-ассетов soundcloud.com (как делает их веб-плеер). Кэшируется."""
     global _sc_client_id
-    if _sc_client_id and not force:
-        return _sc_client_id
+    if not force:
+        if _sc_client_id:
+            return _sc_client_id
+        hint = getattr(thread_local, 'sc_catalog_hint', None)
+        if hint and hint != _sc_rejected_catalog_hint:
+            return hint
     try:
         r = requests.get('https://soundcloud.com/', timeout=10, headers={'User-Agent': _SC_UA})
         scripts = re.findall(r'<script[^>]+src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)"', r.text)
@@ -256,12 +261,14 @@ def get_sc_client_id(force=False):
                 m = re.search(r'client_id\s*[:=]\s*"([a-zA-Z0-9]{20,})"', js)
                 if m:
                     _sc_client_id = m.group(1)
-                    print(f"[soundcloud] resolved client_id", file=sys.stderr)
+                    if not getattr(thread_local, 'quiet_sc_client_id', False):
+                        print(f"[soundcloud] resolved client_id", file=sys.stderr)
                     return _sc_client_id
             except Exception:
                 continue
     except Exception as e:
-        print(f"[soundcloud] client_id resolve failed: {e}", file=sys.stderr)
+        if not getattr(thread_local, 'quiet_sc_client_id', False):
+            print(f"[soundcloud] client_id resolve failed: {e}", file=sys.stderr)
     return _sc_client_id
 
 def get_sc_app_version():
@@ -379,7 +386,7 @@ def _read_yandex_token(path):
 def _legacy_yandex_token(native):
     paths = [YANDEX_FILE]
     if native:
-        from electron_sync import get_electron_data_dir
+        from backend.profile_paths import get_electron_data_dir
         source = get_electron_data_dir()
         if source:
             paths.append(os.path.join(source, 'yandex.json'))
@@ -436,23 +443,24 @@ def _migrate_yandex_session(native):
 def get_yandex_client(force=False):
     global _yandex_client
     with _yandex_lock:
-        if _yandex_client is not None and not force:
+        native = os.environ.get('GOYMUSIC_NATIVE_YANDEX_FILE')
+        if not native and _yandex_client is not None and not force:
             return _yandex_client
-        _yandex_client = None
         try:
-            native = os.environ.get('GOYMUSIC_NATIVE_YANDEX_FILE')
             if native:
-                # Пустой файл означает явный выход только из Deck.
+                # Rust может сменить аккаунт или выйти, пока обработчик аудио продолжает работать.
                 try:
                     token = _read_yandex_token(native)
                 except FileNotFoundError:
                     _yandex_client = _migrate_yandex_session(native)
                     return _yandex_client
+                if token and not force and getattr(_yandex_client, 'token', None) == token:
+                    return _yandex_client
             else:
                 token = _legacy_yandex_token(None)
-            if token:
-                _yandex_client = _new_yandex_client(token)
+            _yandex_client = _new_yandex_client(token) if token else None
         except Exception as e:
+            _yandex_client = None
             print(f"[yandex] client unavailable: {type(e).__name__}", file=sys.stderr)
         return _yandex_client
 
@@ -1141,7 +1149,6 @@ _ptf_state = None  # (visitor_data, js, js_url, signature_timestamp, warmed_at)
 _ptf_pot_cache = {}  # video_id -> (po_token, minted_at)
 _ptf_pot_lock = threading.Lock()
 _ptf_state_lock = threading.Lock()
-_ptf_cipher = None  # (js_url, Cipher) -- живой, вместе со своими node-процессами
 _ptf_dependencies = None
 _ptf_dependencies_lock = threading.Lock()
 
@@ -1159,16 +1166,8 @@ class _LazyCipher:
     def __init__(self, js, js_url):
         self._js = js
         self._js_url = js_url
-        self._ptf = None
-        self._lock = threading.Lock()
         self.runner_sig = _NoopRunner()
         self.runner_nsig = _NoopRunner()
-
-    def _fallback(self):
-        with self._lock:
-            if self._ptf is None:
-                self._ptf = _pytubefix_dependencies()._PtfCipher(js=self._js, js_url=self._js_url)
-            return self._ptf
 
     def _solve(self, kind, challenge):
         global _ejs_failed_js_url
@@ -1178,37 +1177,20 @@ class _LazyCipher:
             except Exception as e:
                 _ejs_failed_js_url = self._js_url
                 print(f"[warn] ejs {kind}: {e}, fallback to pytubefix for this player", file=sys.stderr)
-        ptf = self._fallback()
-        return ptf.get_nsig(challenge) if kind == 'n' else ptf.get_sig(ciphered_signature=challenge)
+        with _ptf_helper.use() as retire:
+            if _ptf_helper.entry is not None and _ptf_helper.entry[1] != self._js_url:
+                retire()
+            if _ptf_helper.entry is None:
+                ptf = _pytubefix_dependencies()._PtfCipher(js=self._js, js_url=self._js_url)
+                _ptf_helper.entry = (ptf, self._js_url)
+            ptf, _ = _ptf_helper.entry
+            return ptf.get_nsig(challenge) if kind == 'n' else ptf.get_sig(ciphered_signature=challenge)
 
     def get_nsig(self, challenge=None, ciphered_signature=None):
         return self._solve('n', challenge or ciphered_signature)
 
     def get_sig(self, challenge=None, ciphered_signature=None):
         return self._solve('sig', challenge or ciphered_signature)
-
-    def close_ptf(self):
-        if self._ptf is not None:
-            for runner in (self._ptf.runner_sig, self._ptf.runner_nsig):
-                try:
-                    _pytubefix_dependencies().original_close(runner)
-                except Exception:
-                    pass
-            self._ptf = None
-
-
-def _cipher_for(js, js_url):
-    """Держим один экземпляр шифра на текущий js_url: yt-dlp-ejs основной,
-    pytubefix Cipher поднимается лениво только при сбое ejs."""
-    global _ptf_cipher
-    if _ptf_cipher and _ptf_cipher[0] == js_url:
-        return _ptf_cipher[1]
-    if _ptf_cipher:
-        _ptf_cipher[1].close_ptf()
-    cipher = _LazyCipher(js=js, js_url=js_url)
-    _ptf_cipher = (js_url, cipher)
-    return cipher
-
 
 _youtube_watch = WatchSession()
 
@@ -1235,13 +1217,10 @@ def _pytubefix_dependencies():
         from pytubefix.botGuard import bot_guard as _ptf_bot_guard
         from pytubefix.cipher import Cipher as _PtfCipher
         from pytubefix.innertube import InnerTube as _PtfInnerTube
-        from pytubefix.sig_nsig.node_runner import NodeRunner as _PtfNodeRunner
 
         from types import SimpleNamespace
-        original_close = _PtfNodeRunner.close
         logging.getLogger('pytubefix').setLevel(logging.ERROR)
-        ptf_extract.Cipher = lambda js, js_url: _cipher_for(js, js_url)
-        _PtfNodeRunner.close = lambda self: None
+        ptf_extract.Cipher = _LazyCipher
 
         # На плеере b485e332 YouTube перенес условие if(...) на новую строку (if((a+7&55)>=\na...)),
         # из-за чего pytubefix падает с SyntaxError в eval(expr) внутри _extract_xor_branch_nsig_params.
@@ -1269,7 +1248,6 @@ def _pytubefix_dependencies():
             _ptf_bot_guard=_ptf_bot_guard,
             _PtfCipher=_PtfCipher,
             _PtfInnerTube=_PtfInnerTube,
-            original_close=original_close,
         )
         return _ptf_dependencies
 
@@ -1417,7 +1395,7 @@ class _IdleNodeHelper:
                     raise _NodeHelperClosed("Node helper is shutting down")
                 try:
                     yield retire
-                    if self.entry is not None:
+                    if self.entry is not None and self._idle_seconds is not None:
                         self._last_use = self._clock()
                         if self._timer is None:
                             self._arm(self._idle_seconds)
@@ -1443,6 +1421,20 @@ def _stream_helper():
     # Нативный плеер не держит оба процесса Node до конца трека. Серия переключений использует их повторно.
     idle = 12.0 if os.environ.get('GOYMUSIC_LAZY_STREAM_HELPERS') == '1' else _NODE_IDLE_SECONDS
     return _IdleNodeHelper(idle_seconds=idle)
+
+
+def _close_ptf_runners(cipher):
+    for runner in (cipher.runner_sig, cipher.runner_nsig):
+        try:
+            runner.close()
+        except Exception:
+            logging.warning("Could not close a pytubefix Node runner")
+
+
+_ptf_helper = _IdleNodeHelper(
+    idle_seconds=12.0 if os.environ.get('GOYMUSIC_LAZY_STREAM_HELPERS') == '1' else None,
+    stop=_close_ptf_runners,
+)
 
 
 _bg_helper = _stream_helper()
@@ -2010,7 +2002,8 @@ def load_auth(request, ctx):
     success = try_load_auth(force=True)
     if previous != _auth_data:
         _invalidate_pytubefix_state()
-    safe_print({'status': 'ok', 'authenticated': success, 'callId': call_id})
+    cache = {'nativeStreamScope': _native_stream_scope()} if _rust_stream_store() else {}
+    safe_print({'status': 'ok', 'authenticated': success, 'callId': call_id, **cache})
 
 
 def get_comments(request, ctx):
@@ -2367,7 +2360,14 @@ _stream_cache_epoch = 0
 _stream_cache_lock = threading.Lock()
 
 
+def _rust_stream_store():
+    return (os.environ.get('GOYMUSIC_RUST_STREAM_STORE') == '1'
+            and os.environ.get('GOYMUSIC_NATIVE_PROGRESSIVE') == '1')
+
+
 def _native_stream_store():
+    if _rust_stream_store():
+        return None
     if os.environ.get('GOYMUSIC_NATIVE_STREAM_CACHE') == '1' and os.environ.get('GOYMUSIC_STREAM_PROXY') == '1':
         from native_stream_store import StreamStore
         return StreamStore(os.path.join(USER_DATA_DIR, 'native-streams.sqlite3'))
@@ -2411,6 +2411,16 @@ def _stream_expiry(url, fallback):
     except (TypeError, ValueError, KeyError, OverflowError, RecursionError):
         return 0
     return max(0, min(deadlines + [now + fallback])) if deadlines else now + min(600, fallback)
+
+
+def _playback_addresses(url, native, skip_fast):
+    proxy = _stream_proxy()
+    result = {'url': proxy.register(url)}
+    # Старый локальный маршрут остается резервом для нестандартных ответов CDN.
+    if (native and not skip_fast and os.environ.get('GOYMUSIC_NATIVE_PROGRESSIVE') == '1'
+            and result['url'] != url and url.startswith('https://')):
+        result['nativeMedia'] = url
+    return result
 
 
 def get_stream_url(request, ctx):
@@ -2473,7 +2483,10 @@ def get_stream_url(request, ctx):
     # процессов. Медленный ответ не должен задерживать запасной путь.
     primary = None
     native = playback and os.environ.get('GOYMUSIC_LAZY_STREAM_HELPERS') == '1' and _is_youtube_video_id(video_id)
-    store = _native_stream_store() if native else None
+    rust_cache = native and _rust_stream_store()
+    cache_retry = rust_cache and skip_fast and os.environ.get('GOYMUSIC_RUST_CACHE_RETRY') == '1'
+    rust_scope = _native_stream_scope() if rust_cache and (not skip_fast or cache_retry) else None
+    store = _native_stream_store() if native and not rust_cache else None
     if store is not None:
         scope = _native_stream_scope()
         epoch = _stream_cache_epoch
@@ -2487,7 +2500,7 @@ def get_stream_url(request, ctx):
                 if (expires > int(time.time()) + (600 if prefetch else 10)
                         and proxy.is_allowed_upstream_url(url) and epoch == _stream_cache_epoch):
                     _check_playback(ctx)
-                    safe_print({'status': 'ok', 'url': proxy.register(url), 'loudness': gain,
+                    safe_print({'status': 'ok', **_playback_addresses(url, native, skip_fast), 'loudness': gain,
                                 'videoId': video_id, 'streamExpires': expires, 'callId': call_id})
                     return
 
@@ -2647,14 +2660,21 @@ def get_stream_url(request, ctx):
     if stream_url:
         if native and not prefetch:
             _last_native_route = (video_id, method)
-        expiry = _stream_expiry(stream_url, 21600) if store is not None else None
+        expiry = _stream_expiry(stream_url, 21600) if store is not None or rust_cache else None
         if (store is not None and not skip_fast and video_id == effective_id
                 and expiry > int(time.time()) + 10 and _stream_proxy().is_allowed_upstream_url(stream_url)):
             with _stream_cache_lock:
                 if epoch == _stream_cache_epoch and scope == _native_stream_scope() and not ctx.is_cancelled():
                     store.put(scope, video_id, stream_url, loudness, expiry)
-        safe_print({'status': 'ok', 'url': _stream_proxy().register(stream_url), 'loudness': loudness,
-                    **({'streamExpires': expiry} if store is not None else {}),
+        addresses = _playback_addresses(stream_url, native, skip_fast)
+        if rust_scope is not None and video_id == effective_id and rust_scope == _native_stream_scope():
+            addresses['nativeStreamScope'] = rust_scope
+            # При повторе текущий поток остается на прокси. Rust получает адрес только для следующего запуска.
+            if (cache_retry and expiry > int(time.time()) + 10 and addresses['url'] != stream_url
+                    and stream_url.startswith('https://') and _stream_proxy().is_allowed_upstream_url(stream_url)):
+                addresses['nativeCacheMedia'] = stream_url
+        safe_print({'status': 'ok', **addresses, 'loudness': loudness,
+                    **({'streamExpires': expiry} if expiry is not None else {}),
                     'watchtimeUrl': watchtime_url, 'playbackUrl': playback_url, 'videoId': effective_id,
                     'callId': call_id})
     elif not watch_limited():
@@ -3254,7 +3274,14 @@ def _measure_local_gain_db(filepath: str, fallback_gain_db: float = 0.0) -> floa
 
 
 def sc_stream(request, ctx):
+    global _sc_rejected_catalog_hint
     _check_playback(ctx)
+    # Используем уже найденную публичную настройку только в рамках текущего запроса.
+    previous = getattr(thread_local, 'sc_catalog_hint', None)
+    hint = request.get('catalogClientId') if NATIVE_CLIENT else None
+    if _sc_client_id or not isinstance(hint, str) or not re.fullmatch(r'[A-Za-z0-9]{20,128}', hint):
+        hint = None
+    thread_local.sc_catalog_hint = hint
     try:
         stream = _soundcloud.get_authorized_stream(request.get('trackId'), request.get('token'), ctx.is_cancelled)
         if not ctx.is_cancelled():
@@ -3262,8 +3289,12 @@ def sc_stream(request, ctx):
                 stream['streamExpires'] = _stream_expiry(stream['url'], 210)
             stream['url'] = _stream_proxy().register_soundcloud(stream['url'], stream['isHls'])
     except ScUnauthorizedError:
+        if hint:
+            _sc_rejected_catalog_hint = hint
         reply = {'status': 'unauthorized'}
     except ScAccessError as error:
+        if hint and error.status == 403:
+            _sc_rejected_catalog_hint = hint
         reply = {'status': 'error', 'message': f'HTTP {error.status}'}
     except ScStreamUnavailableError as error:
         reply = {'status': 'error', 'message': str(error)}
@@ -3271,6 +3302,8 @@ def sc_stream(request, ctx):
         reply = {'status': 'error', 'message': 'SoundCloud request failed'}
     else:
         reply = {'status': 'ok', **stream}
+    finally:
+        thread_local.sc_catalog_hint = previous
     _check_playback(ctx)
     ctx.emit(reply)
 
@@ -4017,6 +4050,30 @@ COMMANDS = {
 }
 
 
+def sc_catalog_bootstrap(request, ctx):
+    if ctx.is_cancelled():
+        return
+    quiet = getattr(thread_local, 'quiet_sc_client_id', False)
+    thread_local.quiet_sc_client_id = True
+    try:
+        client_id = get_sc_client_id(force=request.get('force') is True)
+    except Exception:
+        client_id = None
+    finally:
+        thread_local.quiet_sc_client_id = quiet
+
+    if ctx.is_cancelled():
+        return
+    if not client_id:
+        ctx.emit({'status': 'error', 'message': 'SoundCloud client ID unavailable'})
+    else:
+        ctx.emit({'status': 'ok', 'scClientId': client_id})
+
+
+if NATIVE_CLIENT:
+    COMMANDS['sc_catalog_bootstrap'] = sc_catalog_bootstrap
+
+
 _LARGE_PAYLOAD_COMMANDS = frozenset({
     'get_liked_songs',
     'get_library_confirmed_likes',
@@ -4109,6 +4166,7 @@ _WARMUP_VIDEO_ID = 'dQw4w9WgXcQ'
 
 
 def _shutdown_node_helpers():
+    _ptf_helper.shutdown()
     _bg_helper.shutdown()
     _ejs_helper.shutdown()
 

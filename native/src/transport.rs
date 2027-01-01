@@ -31,13 +31,24 @@ impl StreamProgress {
         self.last = None;
     }
 
-    fn stall_error(&mut self, position: f64, presented: bool, now: Instant) -> Option<PlaybackError> {
+    fn stall_error(&mut self, position: f64, presented: bool, now: Instant, buffered: impl FnOnce() -> Option<bool>) -> Option<PlaybackError> {
         // Сохраненная позиция есть и до того, как на выход поступит первый кадр.
         if presented { self.awaiting_first_audio = false; }
-        let timeout = if self.awaiting_first_audio { FIRST_AUDIO_TIMEOUT } else { STREAM_STALL_TIMEOUT };
         match self.last {
             Some((last_position, last_change)) if position == last_position => {
-                (now.duration_since(last_change) >= timeout).then(|| PlaybackError {
+                let elapsed = now.duration_since(last_change);
+                // Если готов весь файл или первые кадры PCM, смена адреса только
+                // прервет запуск декодера. Оставляем общий предел ожидания.
+                if self.awaiting_first_audio && elapsed >= FIRST_AUDIO_TIMEOUT {
+                    match buffered() {
+                        Some(false) => {}
+                        // Занятый кеш проверим на следующем такте, без ожидания на звуковом потоке.
+                        None if elapsed < STREAM_STALL_TIMEOUT => return None,
+                        _ => self.awaiting_first_audio = false,
+                    }
+                }
+                let timeout = if self.awaiting_first_audio { FIRST_AUDIO_TIMEOUT } else { STREAM_STALL_TIMEOUT };
+                (elapsed >= timeout).then(|| PlaybackError {
                     message: "Audio stream timed out".into(),
                     retry_stream: self.awaiting_first_audio,
                 })
@@ -84,20 +95,74 @@ mod buffer_tests {
     }
 
     #[test]
+    fn selection_is_silent_and_bound_to_the_switch_and_profile() {
+        let (tx, rx) = mpsc::channel();
+        let transport = Transport {
+            tx, thread: None, spectrum: Default::default(), latest_generation: Default::default(),
+            selection_epoch: Default::default(), measured_db: Default::default(),
+        };
+        let source = crate::progressive::register_cached("https://fixture.googlevideo.com/test.webm".to_owned(), None, 0).unwrap();
+        let stream = ResolvedStream::new(source, Some(-2.0));
+        transport.send(Command::Switch(5, 0));
+        let before_logout = transport.selection_primer(5);
+        transport.send(Command::CancelSelection);
+        before_logout(&stream);
+        let before_switch = transport.selection_primer(5);
+        transport.send(Command::Switch(6, 0));
+        before_switch(&stream);
+        transport.selection_primer(6)(&ResolvedStream::new("http://127.0.0.1:12/s/foreign".into(), None));
+        transport.selection_primer(6)(&stream);
+        assert!(matches!(rx.try_recv(), Ok(Command::Switch(5, 0))));
+        assert!(matches!(rx.try_recv(), Ok(Command::CancelSelection)));
+        assert!(matches!(rx.try_recv(), Ok(Command::Switch(6, 0))));
+        assert!(matches!(rx.try_recv(), Ok(Command::PrepareSelection { generation: 6, epoch: 3, .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn first_audio_stall_at_restored_position_retries_before_full_timeout() {
         let start = Instant::now();
         let mut progress = StreamProgress::new_track();
-        assert!(progress.stall_error(42.0, false, start).is_none());
-        assert!(progress.stall_error(42.0, false, start + FIRST_AUDIO_TIMEOUT).unwrap().retry_stream);
+        assert!(progress.stall_error(42.0, false, start, || Some(false)).is_none());
+        assert!(progress.stall_error(42.0, false, start + FIRST_AUDIO_TIMEOUT, || Some(false)).unwrap().retry_stream);
     }
 
     #[test]
     fn playback_and_seek_use_the_regular_deadline_without_refreshing_the_url() {
         let start = Instant::now();
         for (mut progress, presented) in [(StreamProgress::new_track(), true), (StreamProgress::default(), false)] {
-            assert!(progress.stall_error(42.0, presented, start).is_none());
-            assert!(progress.stall_error(42.0, presented, start + FIRST_AUDIO_TIMEOUT).is_none());
-            assert!(!progress.stall_error(42.0, presented, start + STREAM_STALL_TIMEOUT).unwrap().retry_stream);
+            assert!(progress.stall_error(42.0, presented, start, || Some(false)).is_none());
+            assert!(progress.stall_error(42.0, presented, start + FIRST_AUDIO_TIMEOUT, || Some(false)).is_none());
+            assert!(!progress.stall_error(42.0, presented, start + STREAM_STALL_TIMEOUT, || Some(false)).unwrap().retry_stream);
+        }
+    }
+
+    #[test]
+    fn buffered_start_does_not_discard_the_file_or_wait_forever() {
+        let started = Instant::now();
+        let mut progress = StreamProgress::new_track();
+        assert!(progress.stall_error(0.0, false, started, || unreachable!()).is_none());
+        assert!(progress.stall_error(0.0, false, started + FIRST_AUDIO_TIMEOUT, || Some(true)).is_none());
+        let error = progress.stall_error(0.0, false, started + STREAM_STALL_TIMEOUT, || unreachable!()).unwrap();
+        assert!(!error.retry_stream);
+    }
+
+    #[test]
+    fn busy_cache_is_rechecked_without_extending_the_total_deadline() {
+        let started = Instant::now();
+        for ready in [None, Some(false), Some(true)] {
+            let mut progress = StreamProgress::new_track();
+            assert!(progress.stall_error(0.0, false, started, || unreachable!()).is_none());
+            let check = started + FIRST_AUDIO_TIMEOUT;
+            assert!(progress.stall_error(0.0, false, check, || None).is_none());
+            let next = progress.stall_error(0.0, false, check + STARTUP_STATUS_INTERVAL, || ready);
+            if ready == Some(false) {
+                assert!(next.unwrap().retry_stream);
+            } else {
+                assert!(next.is_none());
+                let end = progress.stall_error(0.0, false, started + STREAM_STALL_TIMEOUT, || ready);
+                assert!(!end.unwrap().retry_stream);
+            }
         }
     }
 
@@ -106,11 +171,11 @@ mod buffer_tests {
         let mut progress = StreamProgress::default();
         let started = Instant::now();
         let deadline = started + STREAM_STALL_TIMEOUT;
-        assert!(progress.stall_error(0.0, false, started).is_none());
-        assert!(progress.stall_error(0.0, false, deadline).is_some());
-        assert!(progress.stall_error(0.5, true, deadline).is_none());
-        assert!(progress.stall_error(0.5, true, deadline + STREAM_STALL_TIMEOUT / 2).is_none());
-        assert!(progress.stall_error(0.5, true, deadline + STREAM_STALL_TIMEOUT).is_some());
+        assert!(progress.stall_error(0.0, false, started, || Some(false)).is_none());
+        assert!(progress.stall_error(0.0, false, deadline, || Some(false)).is_some());
+        assert!(progress.stall_error(0.5, true, deadline, || Some(false)).is_none());
+        assert!(progress.stall_error(0.5, true, deadline + STREAM_STALL_TIMEOUT / 2, || Some(false)).is_none());
+        assert!(progress.stall_error(0.5, true, deadline + STREAM_STALL_TIMEOUT, || Some(false)).is_some());
     }
 }
 
@@ -160,7 +225,10 @@ pub enum Command {
     Switch(u64, u64),
     Load(u64, String, f64, bool, Option<f64>),
     Prepare { next: ResolvedStream, early: bool },
+    PrepareSelection { generation: u64, epoch: u64, stream: ResolvedStream },
+    CancelSelection,
     DiscardPrepared,
+    RepeatOne(bool),
     Playing(bool),
     Seek(f64, u64),
     Save(crate::preferences::Preferences),
@@ -262,6 +330,7 @@ pub enum Event {
     State { generation: u64, seek: u64, playing: bool, position: f64, duration: Option<f64> },
     Buffered { generation: u64, seek: u64, range: Option<(f64, f64)> },
     SettingsError(String),
+    Looped { generation: u64, seek: u64, seamless: bool },
     End { generation: u64, seek: u64 },
     Error(u64, PlaybackError),
 }
@@ -271,6 +340,7 @@ pub struct Transport {
     thread: Option<JoinHandle<()>>,
     spectrum: Arc<Mutex<SpectrumFrame>>,
     latest_generation: Arc<AtomicU64>,
+    selection_epoch: Arc<AtomicU64>,
     measured_db: Arc<Mutex<Option<f64>>>,
 }
 
@@ -282,12 +352,15 @@ impl Transport {
         let shared = Arc::clone(&spectrum);
         let latest_generation = Arc::new(AtomicU64::new(0));
         let requested_generation = Arc::clone(&latest_generation);
+        let selection_epoch = Arc::new(AtomicU64::new(0));
+        let current_epoch = selection_epoch.clone();
         let measured_db = Arc::new(Mutex::new(None));
         let meter = Arc::clone(&measured_db);
         let thread = std::thread::spawn(move || {
             // CPAL streams are thread-affine. Do not even open the device until a song is selected.
             let mut player: Option<Player> = None;
             let mut parked: Option<(Instant, Player)> = None;
+            let mut selection: Option<(u64, PreparedDecoder)> = None;
             let mut prepared: Option<PreparedDecoder> = None;
             let mut early = false;
             let mut deferred: Option<ResolvedStream> = None;
@@ -305,12 +378,15 @@ impl Transport {
             let mut last_status = Instant::now();
             let mut seek_nonce = 0;
             let mut ended = false;
+            let mut repeat_one = false;
+            let mut repeat_armed = false;
             let mut buffer_updates = BufferUpdates::default();
             let mut stream_progress = StreamProgress::default();
             let mut pending = None;
             loop {
                 if parked.as_ref().is_some_and(|(until, _)| Instant::now() >= *until) {
                     parked = None;
+                    selection = None;
                 }
                 // Измеритель громкости и подготовка трека делят один фоновый процесс.
                 // Пока занят измеритель, данные следующего трека готовит только прокси.
@@ -346,7 +422,7 @@ impl Transport {
                     }
                     last_spectrum = Instant::now();
                 }
-                let status_interval = if playing && reported_second.is_none() {
+                let status_interval = if playing && (reported_second.is_none() || repeat_armed) {
                     STARTUP_STATUS_INTERVAL
                 } else {
                     STATUS_INTERVAL
@@ -379,6 +455,12 @@ impl Transport {
                     command
                 });
                 let changed = command.is_some();
+                if repeat_armed && matches!(command, Some(Command::Seek(..) | Command::Clear(..)
+                    | Command::Switch(..) | Command::Load(..) | Command::Quit))
+                {
+                    if let Some(p) = &mut player { p.take_repeat(true); }
+                    repeat_armed = false;
+                }
                 match command {
                     Some(Command::Save(prefs)) => {
                         if let Err(e) = prefs.save() {
@@ -387,7 +469,27 @@ impl Transport {
                         continue;
                     }
                     Some(Command::Quit) => break,
+                    Some(Command::PrepareSelection { generation, epoch, stream }) => {
+                        // Декодер может стартовать, пока окно обрабатывает результат. Только Load
+                        // подключает его к выходу после проверки выбора и сессии.
+                        let valid = || generation == id && generation == requested_generation.load(Ordering::Acquire)
+                            && epoch == current_epoch.load(Ordering::Acquire);
+                        if !valid() || prepared.is_some() || head.is_some() || selection.is_some() { continue; }
+                        let Some((_, output)) = parked.as_ref() else { continue; };
+                        if output.output_current() && valid() {
+                            if let Some(decoder) = output.prepare_next(stream.url, stream.loudness) {
+                                if valid() { selection = Some((epoch, decoder)); }
+                            }
+                        }
+                        continue;
+                    }
+                    Some(Command::CancelSelection) => {
+                        selection = None;
+                        continue;
+                    }
                     Some(Command::Prepare { mut next, early: compact }) => {
+                        selection = None;
+                        if repeat_one { continue; }
                         let Some(p) = &player else { continue };
                         early = compact;
                         head = head.filter(|prefix| prefix.for_source(&next.url));
@@ -405,6 +507,15 @@ impl Transport {
                         deferred = Some(next);
                         continue;
                     }
+                    Some(Command::RepeatOne(enabled)) => {
+                        repeat_one = enabled;
+                        if enabled {
+                            deferred = None;
+                            prepared = None;
+                            head = None;
+                            early = false;
+                        }
+                    }
                     Some(Command::DiscardPrepared) => {
                         deferred = None;
                         prepared = None;
@@ -413,7 +524,9 @@ impl Transport {
                         continue;
                     }
                     Some(Command::Clear(next, seek) | Command::Switch(next, seek)) => {
+                        selection = None;
                         deferred = None;
+                        repeat_one = false;
                         ended = false;
                         if cfg!(windows) && matches!(command, Some(Command::Switch(..))) {
                             if let Some(p) = player.take() {
@@ -453,6 +566,18 @@ impl Transport {
                         measured = whole_track_gains.iter().find(|(url, _)| url == &source).map(|(_, db)| *db);
                         prepared = prepared.filter(|p| offset == 0.0 && p.matches(&source, loudness.or(measured)) && !p.expired());
                         head = head.filter(|h| offset == 0.0 && h.for_source(&source));
+                        if let Some((_, decoder)) = selection.take().filter(|(epoch, decoder)| {
+                            autoplay && offset == 0.0 && prepared.is_none() && head.is_none()
+                                && *epoch == current_epoch.load(Ordering::Acquire)
+                                && decoder.matches(&source, loudness.or(measured))
+                        }) {
+                            if let Some(error) = decoder.stream_failure() {
+                                let _ = out.unbounded_send(Event::Error(id, error));
+                                playing = false;
+                                continue;
+                            }
+                            if !decoder.expired() { prepared = Some(decoder); }
+                        }
                         if offset == 0.0 && autoplay && prepared.is_none() && head.is_none() {
                             notify_proxy(&source, ProxyAction::Prime);
                         }
@@ -581,7 +706,15 @@ impl Transport {
                 let Some(p) = &mut player else { continue };
                 if !changed && last_status.elapsed() < status_interval { continue; }
                 last_status = Instant::now();
-                let (position, presented) = p.progress();
+                let (position, presented, looped) = p.transport_progress(!repeat_one);
+                if !repeat_one { repeat_armed = false; }
+                if looped {
+                    repeat_armed = false;
+                    reported_second = None;
+                    stream_progress.reset_clock();
+                    buffer_updates = BufferUpdates::default();
+                    let _ = out.unbounded_send(Event::Looped { generation: id, seek: seek_nonce, seamless: true });
+                }
                 if loudness.is_none() {
                     if let Some(db) = p.measured_loudness(presented && normalization && prepared.is_none()).filter(|v| measured.is_none_or(|old| (old - *v).abs() >= 0.75)) {
                         if let Some(url) = p.completed_measurement_source() {
@@ -593,13 +726,18 @@ impl Transport {
                         if normalization { p.set_normalization(true, measured); }
                     }
                 }
+                if repeat_one && playing && !repeat_armed && id == requested_generation.load(Ordering::Acquire) {
+                    repeat_armed = p.prepare_repeat(position);
+                }
                 let finished = playing && p.finished();
                 let error = p.error().or_else(|| {
                     if playing && !finished && p.is_remote() {
-                        stream_progress.stall_error(position, presented, last_status)
+                        stream_progress.stall_error(position, presented, last_status, || p.startup_buffered())
                     } else { None }
                 });
                 if let Some(error) = error {
+                    repeat_armed = false;
+                    p.take_repeat(true);
                     if p.retry_without_meter() {
                         stream_progress.reset_clock();
                         continue;
@@ -614,6 +752,14 @@ impl Transport {
                     buffer_updates = BufferUpdates::default();
                     invalidate_spectrum(&shared);
                     let _ = out.unbounded_send(Event::Error(id, error));
+                } else if finished && repeat_one && id == requested_generation.load(Ordering::Acquire) {
+                    // При отказе резервного декодера оставляем источник и выход открытыми.
+                    p.seek(0.0);
+                    repeat_armed = false;
+                    reported_second = None;
+                    stream_progress.reset_clock();
+                    buffer_updates = BufferUpdates::default();
+                    let _ = out.unbounded_send(Event::Looped { generation: id, seek: seek_nonce, seamless: false });
                 } else if finished && (reported_second.is_some() || !presented) {
                     // До подтверждения от интерфейса возможна перемотка с последнего кадра.
                     p.pause();
@@ -640,7 +786,7 @@ impl Transport {
                 }
             }
         });
-        (Self { tx, thread: Some(thread), spectrum, latest_generation, measured_db }, events)
+        (Self { tx, thread: Some(thread), spectrum, latest_generation, selection_epoch, measured_db }, events)
     }
 
     /// Контракт canvas: ключ свежести `(generation, revision)`, а `seek` подтверждает
@@ -656,7 +802,24 @@ impl Transport {
         self.spectrum.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn selection_primer(&self, generation: u64) -> impl FnOnce(&ResolvedStream) + Send + 'static {
+        let tx = self.tx.clone();
+        let latest = self.latest_generation.clone();
+        let current = self.selection_epoch.clone();
+        let epoch = current.load(Ordering::Acquire);
+        move |stream| {
+            if latest.load(Ordering::Acquire) == generation && current.load(Ordering::Acquire) == epoch
+                && crate::progressive::owns(&stream.url)
+            {
+                let _ = tx.send(Command::PrepareSelection { generation, epoch, stream: stream.clone() });
+            }
+        }
+    }
+
     pub fn send(&self, command: Command) {
+        if matches!(command, Command::Clear(..) | Command::Switch(..) | Command::CancelSelection) {
+            self.selection_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         if let Command::Clear(generation, _) | Command::Switch(generation, _) = &command {
             self.latest_generation.store(*generation, Ordering::Release);
         }

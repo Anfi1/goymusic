@@ -208,6 +208,18 @@ jobs:
           EXPECTED: ${{ steps.version.outputs.version }}
         run: ./.github/workflows/check-rust-upgrade.ps1
 
+      - name: Build and verify standalone Rust package
+        timeout-minutes: 30
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          ./native/packaging/verify-standalone.ps1 `
+            -Version $env:VERSION `
+            -OutputDirectory "release/standalone" `
+            -TargetDir "native/target/standalone"
+          if ($LASTEXITCODE) { throw "Standalone package verification failed" }
+
       # --- Push version bump & tag ---
       - name: Ensure git tag exists and push
         shell: bash
@@ -228,7 +240,9 @@ jobs:
         run: |
           set -euo pipefail
           installer="release/GoyMusic-Setup-${VERSION}.exe"
-          gh release create "v$VERSION" "$installer" "$installer.blockmap" release/latest.yml \
+          standalone="release/standalone/GoyMusic-Standalone-${VERSION}.zip"
+          native_feed="release/standalone/latest-native.yml"
+          gh release create "v$VERSION" "$installer" "$installer.blockmap" release/latest.yml "$standalone" "$native_feed" \
             --verify-tag --title "$VERSION" --generate-notes --latest
 
       - name: Verify upgrade through the public GitHub update feed

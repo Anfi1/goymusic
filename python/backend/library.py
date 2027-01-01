@@ -15,7 +15,7 @@ def get_playlists(request, ctx):
     playlists = api.get_library_playlists(limit=100)
     formatted = []
     for p in playlists:
-        d = playlist_to_dict(ctx.get_api, p)
+        d = playlist_to_dict(lambda: api, p)
         if d:
             formatted.append(d)
     ctx.emit({'status': 'ok', 'playlists': formatted})

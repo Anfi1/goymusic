@@ -1,14 +1,25 @@
 use std::collections::HashMap;
 use std::env;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+#[cfg(test)]
+use std::io::{self, Read};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+#[path = "yt_catalog/mod.rs"]
+mod yt_catalog;
+pub(crate) use yt_catalog::{AccountMenu, SearchPages};
+#[path = "lyrics_search/mod.rs"]
+mod lyrics_search;
+#[path = "sc_catalog/mod.rs"]
+mod sc_catalog;
+use sc_catalog::Query as ScQuery;
+#[path = "yandex_catalog/mod.rs"]
+mod yandex_catalog;
+use yandex_catalog::Query as YandexQuery;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Track {
@@ -83,7 +94,6 @@ impl Track {
     }
 }
 
-const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_ART: u64 = 4 * 1024 * 1024;
 const MAX_PENDING: usize = 8;
 const CATALOG_BUSY: &str = "Catalog busy; try again shortly";
@@ -283,6 +293,7 @@ pub struct CommentItem {
     pub text: String,
     pub likes: Option<String>,
     pub time: Option<String>,
+    pub timestamp_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -290,16 +301,6 @@ pub struct CommentsPage {
     pub description: Option<String>,
     pub comments: Vec<CommentItem>,
     pub continuation: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
-pub struct ElectronSyncAuth {
-    #[serde(default)]
-    pub youtube: bool,
-    #[serde(default)]
-    pub soundcloud: bool,
-    #[serde(default)]
-    pub yandex: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
@@ -399,7 +400,7 @@ pub struct ElectronSyncData {
     pub local_overrides: Vec<ElectronSyncLocalOverride>,
     pub local_track_metadata: Vec<ElectronLocalTrackMetadata>,
     pub songs_path: Option<String>,
-    pub auth: ElectronSyncAuth,
+    pub yandex_source: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -615,6 +616,7 @@ pub struct ChannelDetail {
     pub subscribers: Option<String>,
     pub videos_preview: Vec<EntityTrack>,
     pub videos_id: Option<String>,
+    pub(crate) video_tail: Option<Box<ArtistSongsPage>>,
 }
 
 #[derive(Clone, Debug)]
@@ -783,307 +785,58 @@ impl SearchPage {
     }
 }
 
-#[derive(Serialize)]
-#[serde(tag = "command")]
-enum Operation {
-    #[serde(rename = "search")]
+enum YtOp {
     Search { query: String },
-    #[serde(rename = "search_alternatives")]
-    SoundCloudSearch { query: String, limit: u8 },
-    #[serde(rename = "search_soundcloud_extra")]
-    SoundCloudSearchExtra { query: String, #[serde(rename = "nativeEnvelope")] native_envelope: bool },
-    #[serde(rename = "get_soundcloud_artist")]
-    SoundCloudArtist { url: String },
-    #[serde(rename = "get_soundcloud_album")]
-    SoundCloudAlbum { url: String },
-    #[serde(rename = "get_soundcloud_playlist")]
-    SoundCloudPlaylist {
-        url: String,
-        #[serde(rename = "includeUnavailable")]
-        include_unavailable: bool,
-    },
-    #[serde(rename = "resolve_sc_track")]
-    SoundCloudTrack {
-        url: String,
-        #[serde(rename = "includeEntity")]
-        include_entity: bool,
-    },
-    #[serde(rename = "get_search_suggestions")]
     Suggestions { query: String },
-    #[serde(rename = "search_more")]
     SearchMore { query: String, offset: usize, filter: SearchFilter },
-    #[serde(rename = "get_album")]
-    Album { #[serde(rename = "albumId")] id: String },
-    #[serde(rename = "get_track_info")]
-    TrackInfo { #[serde(rename = "videoId")] id: String, compact: bool },
-    #[serde(rename = "get_artist")]
-    Artist {
-        #[serde(rename = "artistId")]
-        id: String,
-        #[serde(rename = "portraitOnly", skip_serializing_if = "std::ops::Not::not")]
-        portrait_only: bool,
-    },
-    #[serde(rename = "get_artist_songs")]
+    Album { id: String },
+    TrackInfo { id: String, compact: bool },
+    Artist { id: String, portrait_only: bool },
     ArtistSongs {
-        #[serde(rename = "browseId")]
         browse_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
         params: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         continuation: Option<String>,
-        #[serde(rename = "allReleases", skip_serializing_if = "std::ops::Not::not")]
         all_releases: bool,
     },
-    #[serde(rename = "clear_native_streams")]
-    ClearNativeStreams,
-    #[serde(rename = "get_stream_url")]
-    Stream {
-        playback: bool,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        prefetch: bool,
-        #[serde(rename = "videoId")]
-        id: String,
-        #[serde(rename = "skipFast", skip_serializing_if = "std::ops::Not::not")]
-        skip_fast: bool,
-    },
-    #[serde(rename = "yandex_stream_url")]
-    YandexStream {
-        playback: bool,
-        #[serde(rename = "yandexId")]
-        id: String,
-    },
-    #[serde(rename = "load_auth")]
-    LoadAuth,
-    #[serde(rename = "check_auth")]
-    CheckAuth,
-    #[serde(rename = "get_user_info")]
     GetUserInfo,
-    #[serde(rename = "native_logout")]
-    Logout,
-    #[serde(rename = "get_home_sections")]
-    GetHomeSections {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        continuation: Option<String>,
-    },
-    #[serde(rename = "get_explore_releases")]
-    GetExploreReleases,
-    #[serde(rename = "send_feedback")]
+    GetHomeSections { continuation: Option<String> },
+    GetExploreReleases { page: Option<yt_catalog::discovery::Cursor> },
     SendHomeFeedback { token: HomeFeedbackToken },
-    #[serde(rename = "yandex_auth_status")]
-    YandexAuthStatus,
-    #[serde(rename = "yandex_native_reload")]
-    YandexReload { token: String },
-    #[serde(rename = "yandex_logout")]
-    YandexLogout,
-    #[serde(rename = "sc_setup_profile")]
-    ScSetupProfile {
-        #[serde(rename = "profileDir")]
-        profile_dir: PathBuf,
-        #[serde(rename = "browserPath", skip_serializing_if = "Option::is_none")]
-        browser_path: Option<PathBuf>,
-        #[serde(rename = "windowBounds", skip_serializing_if = "Option::is_none")]
-        window_bounds: Option<[i32; 4]>,
-    },
-    #[serde(rename = "sc_me")]
-    ScMe { token: String },
-    #[serde(rename = "sc_stream")]
-    ScStream {
-        #[serde(rename = "trackId")]
-        track_id: String,
-        token: String,
-        playback: bool,
-    },
-    #[serde(rename = "sc_liked_tracks")]
-    ScLikedTracks { token: String },
-    #[serde(rename = "sc_liked_meta")]
-    ScLikedMeta { token: String },
-    #[serde(rename = "import_electron_data")]
-    ImportElectronData {
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        local_track_ids: Vec<String>,
-    },
-    #[serde(rename = "yandex_new_releases")]
-    YandexNewReleases,
-    #[serde(rename = "yandex_new_playlists")]
-    YandexNewPlaylists,
-    #[serde(rename = "yandex_album_tracks")]
-    YandexAlbumTracks { #[serde(rename = "albumId")] album_id: String },
-    #[serde(rename = "yandex_playlist_tracks")]
-    YandexPlaylistTracks { kind: String, #[serde(rename = "ownerId")] owner_id: String },
-    #[serde(rename = "yandex_recommendations")]
-    QueueYandexRecommendations { #[serde(rename = "yandexId")] yandex_id: String },
-    #[serde(rename = "yandex_search")]
-    QueueYandexSearch { query: String },
-    #[serde(rename = "yandex_home_genres")]
-    YandexHomeGenres,
-    #[serde(rename = "yandex_genre_stations")]
-    YandexGenreStations { genre: String },
-    #[serde(rename = "yandex_liked_tracks")]
-    YandexLikedTracks,
-    #[serde(rename = "yandex_set_liked")]
-    YandexSetLiked { #[serde(rename = "yandexId")] yandex_id: String, liked: bool },
-    #[serde(rename = "yandex_wave_stations")]
-    YandexWaveStations,
-    #[serde(rename = "yandex_wave_tracks")]
-    YandexWaveTracks {
-        station: String,
-        batches: usize,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        queue: Option<String>,
-    },
-    #[serde(rename = "yandex_rotor_feedback")]
-    YandexRotorFeedback {
-        station: String,
-        #[serde(flatten)]
-        feedback: YandexFeedback,
-    },
-    #[serde(rename = "sc_wave_stations")]
-    ScWaveStations {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        token: Option<String>,
-    },
-    #[serde(rename = "sc_station_tracks")]
-    ScStationTracks {
-        id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        token: Option<String>,
-    },
-    #[serde(rename = "get_mixed_for_you")]
-    GetMixedForYou,
-    #[serde(rename = "get_playlists")]
+    GetMixedForYou { page: Option<yt_catalog::discovery::Cursor> },
     GetPlaylists,
-    #[serde(rename = "get_playlist_tracks")]
     GetPlaylistTracks {
-        #[serde(rename = "playlistId")]
         playlist_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         continuation: Option<String>,
     },
-    #[serde(rename = "get_library_confirmed_likes")]
-    LibraryConfirmedLikes {
-        #[serde(rename = "knownIds")]
-        known_ids: Vec<String>,
-    },
-    #[serde(rename = "get_liked_songs")]
-    GetLikedSongs {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        limit: Option<usize>,
-    },
-    #[serde(rename = "get_continuation")]
-    GetContinuation {
-        token: String,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        liked: bool,
-    },
-    #[serde(rename = "get_library")]
-    GetLibrary {
-        tab: LibraryTab,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        limit: Option<usize>,
-    },
-    #[serde(rename = "get_library")]
-    GetLibraryRaw {
-        tab: &'static str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        limit: Option<usize>,
-    },
-    #[serde(rename = "shuffle_library_songs")]
+    LibraryConfirmedLikes { known_ids: Vec<String> },
+    GetLibrary { tab: LibraryTab, limit: Option<usize> },
+    GetLibraryRaw { tab: &'static str, limit: Option<usize> },
     ShuffleLibrarySongs,
-    #[serde(rename = "create_playlist")]
     CreatePlaylist { title: String },
-    #[serde(rename = "edit_playlist")]
-    EditPlaylist {
-        #[serde(rename = "playlistId")]
-        playlist_id: String,
-        title: String,
-    },
-    #[serde(rename = "delete_playlist")]
-    DeletePlaylist {
-        #[serde(rename = "playlistId")]
-        playlist_id: String,
-    },
-    #[serde(rename = "add_playlist_items")]
+    EditPlaylist { playlist_id: String, title: String },
+    DeletePlaylist { playlist_id: String },
     AddPlaylistItems {
-        #[serde(rename = "playlistId")]
         playlist_id: String,
-        #[serde(rename = "videoIds")]
         video_ids: Vec<String>,
         duplicates: bool,
     },
-    #[serde(rename = "rate_song")]
-    RateSong {
-        #[serde(rename = "videoId")]
-        video_id: String,
-        status: LikeStatus,
-    },
-    #[serde(rename = "rate_playlist")]
-    RatePlaylist {
-        #[serde(rename = "playlistId")]
-        playlist_id: String,
-        status: LikeStatus,
-    },
-    #[serde(rename = "add_history_item")]
-    AddHistoryItem {
-        #[serde(rename = "videoId")]
-        video_id: String,
-    },
-    #[serde(rename = "sc_recommendations")]
-    RadioSoundCloudRelated {
-        url: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        token: Option<String>,
-    },
-    #[serde(rename = "get_queue_recommendations")]
-    GetQueueRecommendations {
-        #[serde(rename = "videoId", skip_serializing_if = "Option::is_none")]
-        video_id: Option<String>,
-        #[serde(rename = "recommendationPlaylistId", skip_serializing_if = "Option::is_none")]
-        recommendation_playlist_id: Option<String>,
-    },
-    #[serde(rename = "get_lyrics")]
-    GetLyrics {
-        #[serde(rename = "videoId", skip_serializing_if = "Option::is_none")]
-        video_id: Option<String>,
-        title: String,
-        artist: String,
-    },
-    #[serde(rename = "get_comments")]
-    GetComments {
-        #[serde(rename = "videoId")]
-        video_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        continuation: Option<String>,
-    },
-    #[serde(rename = "subscribe_artist")]
-    SubscribeArtist {
-        #[serde(rename = "channelId")]
-        channel_id: String,
-    },
-    #[serde(rename = "unsubscribe_artist")]
-    UnsubscribeArtist {
-        #[serde(rename = "channelId")]
-        channel_id: String,
-    },
-    #[serde(rename = "cancel")]
-    Cancel,
+    RateSong { video_id: String, status: LikeStatus },
+    RatePlaylist { playlist_id: String, status: LikeStatus },
+    AddHistoryItem { video_id: String },
+    SubscribeArtist { channel_id: String },
+    UnsubscribeArtist { channel_id: String },
 }
 
-#[derive(Serialize)]
-struct Request {
-    #[serde(rename = "callId")]
-    id: u64,
-    #[serde(flatten)]
-    operation: Operation,
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Reply {
     info: Option<serde_json::Value>,
     loudness: Option<f64>,
     stream_expires: Option<u64>,
+    native_media: Option<String>,
+    native_cache_media: Option<String>,
+    native_stream_scope: Option<String>,
     call_id: Option<u64>,
     success: Option<bool>,
     liked: Option<bool>,
@@ -1094,12 +847,11 @@ struct Reply {
     code: Option<serde_json::Value>,
     message: Option<String>,
     results: Option<serde_json::Value>,
+    #[serde(skip)]
+    native_search: Option<Box<Results>>,
+    #[serde(skip)]
+    native_discovery: Box<[yt_catalog::discovery::Cursor]>,
     soundcloud_extra: Option<RawSoundCloudExtra>,
-    #[serde(rename = "count")]
-    sc_liked_count: Option<serde_json::Value>,
-    #[serde(rename = "headIds")]
-    sc_liked_head_ids: Option<serde_json::Value>,
-    complete: Option<bool>,
     resolved_soundcloud_kind: Option<String>,
     resolved_soundcloud_url: Option<String>,
     suggestions: Option<Vec<String>>,
@@ -1161,24 +913,8 @@ struct Reply {
     url: Option<String>,
     authenticated: Option<bool>,
     connected: Option<bool>,
-    login: Option<String>,
     username: Option<String>,
     avatar_url: Option<String>,
-    #[serde(default, deserialize_with = "sync_rows::<_, _, false>")]
-    history: Vec<ElectronSyncHistoryItem>,
-    #[serde(default, alias = "liked_ids", deserialize_with = "sync_rows::<_, _, false>")]
-    liked_ids: Vec<String>,
-    #[serde(default, alias = "liked_tracks", deserialize_with = "sync_rows::<_, _, true>")]
-    liked_tracks: Vec<ElectronSyncLikedTrack>,
-    #[serde(default, alias = "soundcloud_likes", deserialize_with = "sync_rows::<_, _, false>")]
-    soundcloud_likes: Vec<ElectronSyncSoundCloudLike>,
-    #[serde(alias = "local_overrides")]
-    local_overrides: Option<Vec<serde_json::Value>>,
-    #[serde(alias = "local_track_metadata")]
-    local_track_metadata: Option<Vec<serde_json::Value>>,
-    #[serde(alias = "songs_path")]
-    songs_path: Option<String>,
-    auth: Option<ElectronSyncAuth>,
     sections: Option<Vec<SectionRow>>,
     playlists: Option<Vec<PlaylistRow>>,
     playlist_id: Option<String>,
@@ -1187,77 +923,7 @@ struct Reply {
     mixes: Option<Vec<MixRow>>,
     stations: Option<Vec<StationRow>>,
     batch_id: Option<String>,
-    plain_lyrics: Option<String>,
-    synced_lyrics: Option<String>,
     comments: Option<Vec<CommentRow>>,
-    source: Option<String>,
-    instrumental: Option<bool>,
-}
-
-// В импорте тысячи записей. Держим промежуточный JSON только одной строки.
-// Только у карточек лайков контракт разрешает пропустить поврежденную строку.
-fn sync_rows<'de, D, T, const SKIP_BAD: bool>(de: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned,
-{
-    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
-    struct Rows<T, const SKIP: bool>(std::marker::PhantomData<T>);
-
-    impl<'de, T: serde::de::DeserializeOwned, const SKIP: bool> Visitor<'de> for Rows<T, SKIP> {
-        type Value = Vec<T>;
-
-        fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
-            out.write_str("an optional list of imported records")
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
-            let mut rows = Vec::new();
-            while let Some(row) = seq.next_element::<serde_json::Value>()? {
-                match serde_json::from_value(row) {
-                    Ok(item) => rows.push(item),
-                    Err(_) if SKIP => continue,
-                    Err(_) => {
-                        while seq.next_element::<IgnoredAny>()?.is_some() {}
-                        return Ok(Vec::new());
-                    }
-                }
-            }
-            Ok(rows)
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<T>, A::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(Vec::new())
-        }
-        fn visit_unit<E>(self) -> Result<Vec<T>, E> { Ok(Vec::new()) }
-        fn visit_str<E>(self, _: &str) -> Result<Vec<T>, E> { Ok(Vec::new()) }
-        fn visit_bool<E>(self, _: bool) -> Result<Vec<T>, E> { Ok(Vec::new()) }
-        fn visit_i64<E>(self, _: i64) -> Result<Vec<T>, E> { Ok(Vec::new()) }
-        fn visit_u64<E>(self, _: u64) -> Result<Vec<T>, E> { Ok(Vec::new()) }
-        fn visit_f64<E>(self, _: f64) -> Result<Vec<T>, E> { Ok(Vec::new()) }
-    }
-
-    de.deserialize_any(Rows::<T, SKIP_BAD>(std::marker::PhantomData))
-}
-
-#[test]
-fn sync_rows_preserve_field_errors_and_read_the_following_fields() {
-    let reply: Reply = serde_json::from_str(r#"{
-        "history":[{"id":"a"},false,{"id":"b"}],
-        "likedIds":["a",null,"b"],
-        "likedTracks":[{"id":"a"},{"id":1},{"id":"b"}],
-        "soundcloudLikes":{"invalid":[1,2]},
-        "auth":{"youtube":true}
-    }"#).unwrap();
-    let sync = reply.into_electron_sync();
-    assert!(sync.history.is_empty() && sync.liked_ids.is_empty() && sync.soundcloud_likes.is_empty());
-    assert_eq!(sync.liked_tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
-    assert!(sync.auth.youtube);
-    let missing: Reply = serde_json::from_str(
-        r#"{"history":null,"liked_ids":false,"liked_tracks":2,"soundcloud_likes":"no"}"#
-    ).unwrap();
-    assert_eq!(missing.into_electron_sync(), ElectronSyncData::default());
 }
 
 // В ответе /me ID числовой, у остальных команд каталога он строковый.
@@ -1350,6 +1016,10 @@ impl Reply {
                 videos_preview: self.videos_preview.unwrap_or_default()
                     .into_iter().filter_map(Row::entity_track).collect(),
                 videos_id: self.videos_id,
+                video_tail: self.tracks.map(|rows| Box::new(ArtistSongsPage {
+                    items: rows.into_iter().filter_map(Row::entity_track).map(ArtistSongsItem::Track).collect(),
+                    continuation: self.continuation,
+                })),
             })),
             None | Some("artist") => Ok(ArtistProfile::Artist(ArtistDetail {
                 name: required(self.name)
@@ -1433,26 +1103,6 @@ impl Reply {
         })
     }
 
-    fn into_lyrics(self) -> LyricsData {
-        let instrumental = self.instrumental.unwrap_or(false);
-        let source = required(self.source);
-        if let Some(synced) = self.synced_lyrics.as_deref().filter(|s| !s.trim().is_empty()) {
-            let lines = parse_lrc_lines(synced);
-            let is_synced = lines.iter().any(|l| l.time_ms.is_some());
-            if !lines.is_empty() {
-                return LyricsData { lines, synced: is_synced, source, instrumental };
-            }
-        }
-        let lines = self.plain_lyrics.as_deref()
-            .map(|text| {
-                text.lines()
-                    .map(|line| LyricLine { time_ms: None, text: line.trim_end().to_owned() })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        LyricsData { lines, synced: false, source, instrumental }
-    }
-
     fn into_comments_page(self) -> CommentsPage {
         let comments = self.comments.unwrap_or_default()
             .into_iter()
@@ -1464,20 +1114,26 @@ impl Reply {
             continuation: required(self.continuation),
         }
     }
+}
 
-    fn into_electron_sync(self) -> ElectronSyncData {
-        ElectronSyncData {
-            history: self.history,
-            liked_ids: self.liked_ids,
-            liked_tracks: self.liked_tracks,
-            soundcloud_likes: self.soundcloud_likes,
-            local_overrides: self.local_overrides.unwrap_or_default().into_iter()
-                .filter_map(|row| serde_json::from_value(row).ok()).collect(),
-            local_track_metadata: self.local_track_metadata.unwrap_or_default().into_iter().take(1024)
-                .filter_map(|row| serde_json::from_value(row).ok()).collect(),
-            songs_path: required(self.songs_path),
-            auth: self.auth.unwrap_or_default(),
+impl LyricsData {
+    fn from_text(source: Option<String>, instrumental: bool, synced: Option<&str>, plain: Option<&str>) -> Self {
+        if let Some(synced) = synced.filter(|s| !s.trim().is_empty()) {
+            let lines = parse_lrc_lines(synced);
+            let is_synced = lines.iter().any(|l| l.time_ms.is_some());
+            if !lines.is_empty() {
+                return LyricsData { lines, synced: is_synced, source, instrumental };
+            }
         }
+        let lines = plain
+            .filter(|text| text.len() <= 1024 * 1024)
+            .map(|text| {
+                text.lines().take(16384)
+                    .map(|line| LyricLine { time_ms: None, text: line.trim_end().to_owned() })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        LyricsData { lines, synced: false, source, instrumental }
     }
 }
 
@@ -1489,6 +1145,7 @@ struct CommentRow {
     likes: Option<serde_json::Value>,
     #[serde(alias = "published")]
     time: Option<String>,
+    timestamp: Option<f64>,
 }
 
 impl CommentRow {
@@ -1500,6 +1157,9 @@ impl CommentRow {
             text,
             likes: value_to_string(self.likes),
             time: required(self.time),
+            timestamp_ms: self.timestamp
+                .filter(|s| s.is_finite() && *s >= 0.0 && *s < u64::MAX as f64 / 1000.0)
+                .map(|s| (s * 1000.0).round() as u64),
         })
     }
 }
@@ -1538,7 +1198,7 @@ impl SectionRow {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HomeItemRow {
     id: Option<String>,
@@ -1711,6 +1371,7 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
 
 fn parse_lrc_lines(raw: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
+    let mut expanded = 0usize;
     for raw_line in raw.lines() {
         let mut rest = raw_line.trim();
         let mut stamps = Vec::new();
@@ -1724,6 +1385,10 @@ fn parse_lrc_lines(raw: &str) -> Vec<LyricLine> {
                 break;
             }
         }
+        // Одна строка LRC может содержать много меток одного и того же текста.
+        let copies = stamps.len().max(1);
+        expanded = expanded.saturating_add(rest.len().saturating_mul(copies));
+        if lines.len() + copies > 16_384 || expanded > 1024 * 1024 { return Vec::new(); }
         let text = rest.trim().to_owned();
         if stamps.is_empty() {
             if !text.is_empty() {
@@ -1741,7 +1406,7 @@ fn parse_lrc_lines(raw: &str) -> Vec<LyricLine> {
     lines
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Results {
     top: Option<Row>,
     correction: Option<String>,
@@ -1755,7 +1420,7 @@ struct Results {
     playlists: Vec<Row>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Row {
     result_type: Option<String>,
@@ -2010,61 +1675,46 @@ impl SearchResults {
 }
 
 
-/// A single cancellable RPC. Clones refer to the same call, never to a new backend request.
+/// A single cancellable request. Clones refer to the same cancellation flag.
 #[derive(Clone, Default)]
 pub struct CatalogCall {
+    #[allow(dead_code)]
     home: bool,
     state: Arc<Mutex<CallState>>,
 }
 
 #[derive(Default)]
 struct CallState {
+    liked_route: Option<yt_catalog::LikedRoute>,
     cancelled: bool,
-    active: Option<ActiveCall>,
-}
-
-struct ActiveCall {
-    id: u64,
-    replies: Arc<Mutex<Replies>>,
-    requests: mpsc::Sender<Request>,
 }
 
 pub const CANCELLED: &str = "Catalog request cancelled";
+pub(crate) const YOUTUBE_SESSION_EXPIRED: &str = "YouTube Music session expired";
+pub(crate) const INVALID_LIKED_CURSOR: &str = "Invalid YouTube Music Liked Songs continuation";
 
 impl CatalogCall {
+    pub(crate) fn native_liked_cursor(&self) -> bool {
+        matches!(lock(&self.state).liked_route, Some(yt_catalog::LikedRoute::Native(_)))
+    }
+
     pub fn new() -> Self { Self::default() }
 
     pub(crate) fn for_home() -> Self {
         Self { home: true, ..Self::default() }
     }
 
-    // Слот воспроизведения освобождается по ответу обработчика, а не при отправке отмены.
     pub(crate) fn cancel_playback(&self) {
-        let mut state = lock(&self.state);
-        if state.cancelled { return; }
-        state.cancelled = true;
-        if let Some(active) = &state.active {
-            let _ = active.requests.send(Request { id: active.id, operation: Operation::Cancel });
-        }
+        self.cancel();
     }
 
-    /// Sends the backend's fire-and-forget `cancel` command with this call's original `callId`.
+    pub fn is_cancelled(&self) -> bool {
+        lock(&self.state).cancelled
+    }
+
     pub fn cancel(&self) {
-        let active = {
-            let mut state = lock(&self.state);
-            state.cancelled = true;
-            state.active.take()
-        };
-        if let Some(active) = active { cancel(active); }
+        lock(&self.state).cancelled = true;
     }
-}
-
-fn cancel(active: ActiveCall) {
-    if let Some(caller) = lock(&active.replies).remove(active.id) {
-        let _ = caller.send(Err(CANCELLED.into()));
-    }
-    // There is deliberately no reply waiter for cancel: the backend emits none.
-    let _ = active.requests.send(Request { id: active.id, operation: Operation::Cancel });
 }
 
 fn validate_query(query: &str) -> Result<bool, String> {
@@ -2078,10 +1728,12 @@ pub fn search_results(query: String, call: CatalogCall) -> Result<SearchResults,
     if !validate_query(&query)? { return Ok(SearchResults::default()); }
     if let Some(link) = youtube_video_link(&query) {
         let id = link.map_err(|_| "Invalid YouTube video link")?;
-        let reply = rpc(Operation::TrackInfo { id: id.clone(), compact: true }, Duration::from_secs(20), &call)?;
+        let reply = rpc(YtOp::TrackInfo { id: id.clone(), compact: true }, Duration::from_secs(20), &call)?;
         return youtube_link_results(&id, reply.info.unwrap_or_default());
     }
-    let value = rpc(Operation::Search { query }, Duration::from_secs(45), &call)?.results
+    let reply = rpc(YtOp::Search { query }, Duration::from_secs(45), &call)?;
+    if let Some(results) = reply.native_search { return Ok(results.parse()); }
+    let value = reply.results
         .ok_or_else(|| "Invalid catalog response: missing search results".to_string())?;
     serde_json::from_value::<Results>(value)
         .map(Results::parse)
@@ -2153,11 +1805,7 @@ impl RawSoundCloudExtra {
 
 pub fn search_soundcloud_extra(query: String, call: CatalogCall) -> Result<SoundCloudSearchExtra, String> {
     if !validate_query(&query)? { return Ok(SoundCloudSearchExtra::default()); }
-    let reply = rpc(
-        Operation::SoundCloudSearchExtra { query, native_envelope: true },
-        Duration::from_secs(120),
-        &call,
-    )?;
+    let reply = ScQuery::Extra(&query).run(&call)?;
     reply.soundcloud_extra.map(RawSoundCloudExtra::normalize)
         .ok_or_else(|| "Missing SoundCloud entity search results".to_owned())
 }
@@ -2184,7 +1832,7 @@ fn parse_soundcloud_search(value: serde_json::Value) -> Result<Vec<SoundCloudSea
 
 pub fn search_soundcloud(query: String, call: CatalogCall) -> Result<Vec<SoundCloudSearchTrack>, String> {
     if !validate_query(&query)? { return Ok(Vec::new()); }
-    let reply = rpc(Operation::SoundCloudSearch { query, limit: 5 }, Duration::from_secs(120), &call)?;
+    let reply = ScQuery::Search(&query, 5).run(&call)?;
     parse_soundcloud_search(reply.results.ok_or_else(|| "Missing SoundCloud search results".to_owned())?)
 }
 
@@ -2220,18 +1868,13 @@ fn soundcloud_link_reply(url: String, reply: Reply) -> Result<SoundCloudResoluti
 
 pub fn resolve_soundcloud_link(url: String, call: CatalogCall) -> Result<SoundCloudResolution, String> {
     let url = soundcloud_track_url(&url).ok_or("Invalid SoundCloud track URL")?;
-    let reply = rpc(
-        Operation::SoundCloudTrack { url: url.clone(), include_entity: true },
-        Duration::from_secs(120),
-        &call,
-    )?;
+    let reply = ScQuery::Track(&url).run(&call)?;
     soundcloud_link_reply(url, reply)
 }
 
-/// Runs `get_search_suggestions` on the same correlated JSONL session as search.
 pub fn get_search_suggestions(query: String, call: CatalogCall) -> Result<Vec<String>, String> {
     if !validate_query(&query)? { return Ok(Vec::new()); }
-    rpc(Operation::Suggestions { query }, Duration::from_secs(30), &call)?.suggestions
+    rpc(YtOp::Suggestions { query }, Duration::from_secs(30), &call)?.suggestions
         .ok_or_else(|| "Invalid catalog response: missing search suggestions".into())
 }
 
@@ -2239,7 +1882,7 @@ pub fn get_search_suggestions(query: String, call: CatalogCall) -> Result<Vec<St
 pub fn search_more(query: String, offset: usize, filter: SearchFilter, call: CatalogCall)
     -> Result<SearchPage, String> {
     if !validate_query(&query)? { return Ok(SearchPage::empty(filter)); }
-    let items = rpc(Operation::SearchMore { query, offset, filter }, Duration::from_secs(45), &call)?
+    let items = rpc(YtOp::SearchMore { query, offset, filter }, Duration::from_secs(45), &call)?
         .items.ok_or_else(|| "Invalid catalog response: missing paginated results".to_string())?;
     Ok(match filter {
         SearchFilter::Songs => SearchPage::Songs(collect_tracks(items)),
@@ -2253,7 +1896,7 @@ pub fn search_more(query: String, offset: usize, filter: SearchFilter, call: Cat
 /// Loads an album and its playable tracks through the correlated catalog session.
 pub fn get_album(album_id: String, call: CatalogCall) -> Result<AlbumDetail, String> {
     if album_id.trim().is_empty() { return Err("Missing album ID".into()); }
-    rpc(Operation::Album { id: album_id }, Duration::from_secs(45), &call)?.into_album()
+    rpc(YtOp::Album { id: album_id }, Duration::from_secs(45), &call)?.into_album()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2349,7 +1992,7 @@ fn track_info_credit(details: TrackInfoCredits, video_id: &str, name: &str) -> O
 
 pub(crate) fn get_track_artist_credit(video_id: String, name: String, call: CatalogCall) -> Result<Option<String>, String> {
     if !youtube_video_id(&video_id) { return Ok(None); }
-    let reply = rpc(Operation::TrackInfo { id: video_id.clone(), compact: true }, Duration::from_secs(20), &call)?;
+    let reply = rpc(YtOp::TrackInfo { id: video_id.clone(), compact: true }, Duration::from_secs(20), &call)?;
     Ok(reply.info.and_then(|info| serde_json::from_value::<TrackInfo>(info).ok())
         .and_then(|info| info.video_details)
         .and_then(|details| track_info_credit(details, &video_id, &name)))
@@ -2358,7 +2001,7 @@ pub(crate) fn get_track_artist_credit(video_id: String, name: String, call: Cata
 /// Loads either an official artist profile or a creator channel profile.
 pub fn get_artist(artist_id: String, portrait_only: bool, call: CatalogCall) -> Result<ArtistProfile, String> {
     if artist_id.trim().is_empty() { return Err("Missing artist ID".into()); }
-    rpc(Operation::Artist { id: artist_id, portrait_only }, Duration::from_secs(45), &call)?.into_artist()
+    rpc(YtOp::Artist { id: artist_id, portrait_only }, Duration::from_secs(45), &call)?.into_artist()
 }
 
 /// Loads artist songs, videos or discography items, optionally from a continuation token.
@@ -2388,7 +2031,7 @@ fn get_artist_items(
     call: CatalogCall,
 ) -> Result<ArtistSongsPage, String> {
     if browse_id.trim().is_empty() { return Err("Missing artist browse ID".into()); }
-    let operation = Operation::ArtistSongs {
+    let operation = YtOp::ArtistSongs {
         browse_id,
         params,
         continuation,
@@ -2410,21 +2053,60 @@ pub fn search(query: String) -> Result<Vec<Track>, String> {
     search_results(query, CatalogCall::new()).map(SearchResults::tracks)
 }
 
-/// Reloads auth credentials on the backend side.
+static YOUTUBE_AUTH_CHANGE: Mutex<()> = Mutex::new(());
+
 pub fn load_auth(call: CatalogCall) -> Result<bool, String> {
-    let reply = rpc(Operation::LoadAuth, Duration::from_secs(15), &call)?;
-    Ok(reply.authenticated.unwrap_or(false))
+    load_google_session(call, false)
 }
 
-/// Checks whether the backend currently holds a valid authenticated session.
-pub fn check_auth(call: CatalogCall) -> Result<bool, String> {
-    let reply = rpc(Operation::CheckAuth, Duration::from_secs(15), &call)?;
-    Ok(reply.authenticated.unwrap_or(false))
+pub fn reconnect_youtube(call: CatalogCall) -> Result<bool, String> {
+    load_google_session(call, true)
+}
+
+fn load_google_session(call: CatalogCall, reconnect: bool) -> Result<bool, String> {
+    let _change = lock(&YOUTUBE_AUTH_CHANGE);
+    check_call(&call)?;
+    if !youtube_signed_out() { return read_google_session(call); }
+    if !reconnect { return Ok(false); }
+    let result = read_google_session(call);
+    if matches!(result, Ok(true)) {
+        lock(&CATALOG).youtube_signed_out = false;
+    } else {
+        clear_google_session(&CatalogCall::new());
+    }
+    result
+}
+
+fn read_google_session(call: CatalogCall) -> Result<bool, String> {
+    let generation = crate::stream_disk::reset_session();
+    let current = || {
+        check_call(&call)?;
+        if crate::stream_disk::session_generation() != generation { return Err(CANCELLED.to_owned()); }
+        Ok(())
+    };
+    let data = resolve_user_data_dir()?;
+    if crate::offline_start::can_skip_load_auth(&data) {
+        check_call(&call)?;
+        crate::stream_disk::bind_guest(generation, &data);
+        current()?;
+        return Ok(false);
+    }
+    if let Some(scope) = yt_catalog::browser_scope(&data) {
+        check_call(&call)?;
+        crate::stream_disk::bind(generation, &data, Some(&scope), true);
+        current()?;
+        if crate::stream_disk::Account::current().is_some_and(|a| a.profile().is_some()) {
+            return Ok(true);
+        }
+    }
+    crate::stream_disk::bind_guest(generation, &data);
+    current()?;
+    Ok(false)
 }
 
 /// Fetches the current account's display name and avatar URL.
 pub fn get_user_info(call: CatalogCall) -> Result<UserInfo, String> {
-    let reply = rpc(Operation::GetUserInfo, Duration::from_secs(30), &call)?;
+    let reply = rpc(YtOp::GetUserInfo, Duration::from_secs(30), &call)?;
     Ok(UserInfo {
         channel_id: reply.channel_id.filter(|id| youtube_channel_id(id)),
         name: required(reply.name).unwrap_or_else(|| "Account".into()),
@@ -2432,27 +2114,45 @@ pub fn get_user_info(call: CatalogCall) -> Result<UserInfo, String> {
     })
 }
 
-/// Signs out of the Rust client's Python session.
+fn youtube_signed_out() -> bool {
+    lock(&CATALOG).youtube_signed_out
+}
+
 pub fn logout(call: CatalogCall) -> Result<(), String> {
-    let _ = rpc(Operation::Logout, Duration::from_secs(15), &call)?;
-    Ok(())
+    let _change = lock(&YOUTUBE_AUTH_CHANGE);
+    check_call(&call)?;
+    clear_google_session(&call);
+    check_call(&call)
+}
+
+fn clear_google_session(_call: &CatalogCall) {
+    lock(&CATALOG).youtube_signed_out = true;
+    crate::stream_disk::reset_session();
 }
 
 /// Fetches paginated home feed sections.
 pub fn get_home_sections(continuation: Option<String>, call: CatalogCall) -> Result<HomePage, String> {
-    let reply = rpc(Operation::GetHomeSections { continuation }, Duration::from_secs(45), &call)?;
+    let reply = rpc(YtOp::GetHomeSections { continuation }, Duration::from_secs(45), &call)?;
     Ok(reply.into_home_page())
 }
 
 pub fn send_home_feedback(token: HomeFeedbackToken, call: CatalogCall) -> bool {
-    rpc(Operation::SendHomeFeedback { token }, Duration::from_secs(20), &call)
+    rpc(YtOp::SendHomeFeedback { token }, Duration::from_secs(20), &call)
         .is_ok_and(Reply::home_feedback_confirmed)
 }
 
-/// Fetches new release sections from YouTube Music Explore.
-pub fn get_explore_releases(call: CatalogCall) -> Result<HomePage, String> {
-    let reply = rpc(Operation::GetExploreReleases, Duration::from_secs(45), &call)?;
-    Ok(release_page(reply))
+pub(crate) use yt_catalog::{LibraryFeed, LibraryList, LibraryBatch};
+pub(crate) use yt_catalog::discovery::{Feed as DiscoveryFeed, Batch as DiscoveryBatch};
+
+fn mix_stations(reply: &mut Reply) -> Vec<WaveStation> {
+    reply.mixes.take().unwrap_or_default().into_iter().filter_map(|m| {
+        Some(WaveStation {
+            id: required(m.playlist_id)?,
+            title: required(m.title)?,
+            thumb_url: optional_artwork(m.thumb_url),
+            source: "youtube".into(),
+        })
+    }).collect()
 }
 
 fn release_page(mut reply: Reply) -> HomePage {
@@ -2486,52 +2186,50 @@ fn release_page(mut reply: Reply) -> HomePage {
     reply.into_home_page()
 }
 
-/// Checks whether Yandex Music is connected on the backend.
 pub fn yandex_enabled(call: CatalogCall) -> Result<bool, String> {
-    let reply = rpc(Operation::YandexAuthStatus, Duration::from_secs(15), &call)?;
-    Ok(reply.connected.unwrap_or(false))
+    Ok(yandex_catalog::account(None, &call)?.connected)
 }
 
 /// Checks Yandex Music connection status and account login name.
 pub fn yandex_auth_status(call: CatalogCall) -> Result<ServiceAuthStatus, String> {
-    let reply = rpc(Operation::YandexAuthStatus, Duration::from_secs(15), &call)?;
-    Ok(yandex_status(reply))
+    if no_session(&call)? && crate::offline_start::can_skip_yandex_auth_status(
+        &resolve_user_data_dir()?, crate::service_token_path("yandex_token.txt").as_deref(),
+    ) {
+        return Ok(ServiceAuthStatus::default());
+    }
+    yandex_catalog::account(None, &call)
 }
 
 /// Disconnects Yandex Music in the Rust profile.
 pub fn yandex_logout(call: CatalogCall) -> Result<(), String> {
-    let _ = rpc(Operation::YandexLogout, Duration::from_secs(15), &call)?;
-    Ok(())
+    yandex_catalog::account(Some(""), &call).map(|_| ())
 }
 
 pub fn yandex_reload(token: String, call: CatalogCall) -> Result<ServiceAuthStatus, String> {
-    let reply = rpc(Operation::YandexReload { token }, Duration::from_secs(15), &call)?;
-    Ok(yandex_status(reply))
+    yandex_catalog::account(Some(&token), &call)
 }
 
-fn yandex_status(reply: Reply) -> ServiceAuthStatus {
-    ServiceAuthStatus {
-        account_id: reply.id.filter(|id| yandex_numeric_id(id).is_some()),
-        connected: reply.connected.unwrap_or(false),
-        username: required(reply.login),
-        avatar_url: None,
-    }
+pub(crate) fn yt_profile_valid(bytes: &[u8]) -> bool {
+    yt_catalog::parse_profile_bytes(bytes)
 }
 
-pub fn sc_browser_login(browser_path: Option<PathBuf>, window_bounds: Option<[i32; 4]>, call: &CatalogCall) -> Result<crate::sc_auth::Session, crate::sc_auth::SignInIssue> {
-    use crate::sc_auth::SignInIssue;
-    // Только отдельный профиль для явного входа. Профили обычного браузера и Electron не используются.
-    let profile = tempfile::Builder::new().prefix("goymusic-sc-").tempdir()
-        .map_err(|_| SignInIssue::Browser)?;
-    let request = Operation::ScSetupProfile {
-        profile_dir: profile.path().join("browser"),
-        browser_path,
-        window_bounds,
-    };
-    let reply = isolated_rpc(profile, request, Duration::from_secs(660), call)
-        .map_err(|error| if error == CANCELLED { SignInIssue::Closed } else { SignInIssue::from_browser(&error) })?;
-    crate::sc_auth::Session::new(reply.token.ok_or(SignInIssue::Closed)?, reply.refresh_token)
-        .map_err(|_| SignInIssue::Invalid)
+pub fn yt_browser_login(
+    browser_path: Option<PathBuf>,
+    window_bounds: Option<[i32; 4]>,
+    call: &CatalogCall,
+) -> Result<(), String> {
+    let data = resolve_user_data_dir()?;
+    crate::cdp_login::youtube_login(browser_path, window_bounds, &data, call)?;
+    lock(&CATALOG).youtube_signed_out = false;
+    Ok(())
+}
+
+pub fn sc_browser_login(
+    browser_path: Option<PathBuf>,
+    window_bounds: Option<[i32; 4]>,
+    call: &CatalogCall,
+) -> Result<crate::sc_auth::Session, crate::sc_auth::SignInIssue> {
+    crate::cdp_login::soundcloud_login(browser_path, window_bounds, call)
 }
 
 /// Validates a SoundCloud OAuth token against `/me` and returns account status.
@@ -2539,7 +2237,7 @@ pub fn sc_me(token: String, call: CatalogCall) -> Result<ServiceAuthStatus, Stri
     if token.trim().is_empty() {
         return Ok(ServiceAuthStatus::default());
     }
-    let reply = rpc(Operation::ScMe { token }, Duration::from_secs(20), &call)?;
+    let reply = ScQuery::Me(&token).run(&call)?;
     Ok(ServiceAuthStatus {
         account_id: required(reply.id),
         connected: reply.connected.unwrap_or(false),
@@ -2556,11 +2254,7 @@ pub(crate) fn sc_stream(token: &str, id: &str, call: &CatalogCall) -> Result<Str
 fn sc_stream_source(token: &str, id: &str, call: &CatalogCall) -> Result<crate::stream_cache::ResolvedStream, String> {
     let track_id = crate::sc_likes::track_urn(id).or_else(|| crate::sc_likes::url_key(id))
         .ok_or("Invalid SoundCloud track")?;
-    let reply = rpc(
-        Operation::ScStream { track_id, token: token.to_owned(), playback: true },
-        Duration::from_secs(30),
-        call,
-    ).map_err(|error| match error.as_str() {
+    let reply = ScQuery::Stream(&track_id, token).run(call).map_err(|error| match error.as_str() {
         "HTTP 403" => "SoundCloud declined access. Check the connected account.".into(),
         "HTTP 429" => "SoundCloud rate limit reached. Try again later.".into(),
         _ => error,
@@ -2571,54 +2265,27 @@ fn sc_stream_source(token: &str, id: &str, call: &CatalogCall) -> Result<crate::
     Ok(source)
 }
 
-pub fn sc_liked_tracks(token: String, call: CatalogCall) -> Result<(Vec<serde_json::Value>, bool), String> {
-    let response = rpc(Operation::ScLikedTracks { token }, Duration::from_secs(90), &call)
-        .map_err(sc_liked_rpc_error)?;
-    if response.status.as_deref() != Some("ok") {
-        return Err("SoundCloud did not confirm the likes list".into());
-    }
-    match response.results {
-        Some(serde_json::Value::Array(rows)) => {
-            let complete = response.complete.unwrap_or(rows.len() < 1_000);
-            Ok((rows, complete))
-        }
-        _ => Err("Invalid SoundCloud likes response".into()),
-    }
+pub fn sc_liked_tracks(token: &str, call: CatalogCall, emit: &mut dyn FnMut(serde_json::Value)) -> Result<bool, String> {
+    sc_catalog::likes(token, &call, emit).map_err(|error| sc_liked_error(error).into())
 }
 
-pub fn sc_liked_meta(token: String, call: CatalogCall) -> Result<(usize, Vec<String>), String> {
-    let response = rpc(Operation::ScLikedMeta { token }, Duration::from_secs(30), &call)
-        .map_err(sc_liked_rpc_error)?;
-    if let (Some("ok"), Some(count), Some(head_ids)) =
-        (response.status.as_deref(), response.sc_liked_count, response.sc_liked_head_ids)
-    {
-        if let (Some(count), Ok(head_ids)) = (
-            count.as_u64().and_then(|value| usize::try_from(value).ok()),
-            serde_json::from_value(head_ids),
-        ) {
-            return Ok((count, head_ids));
-        }
-    }
-    Err("Invalid SoundCloud likes summary".into())
+pub fn sc_liked_meta(token: &str, call: CatalogCall) -> Result<(usize, Vec<String>), String> {
+    sc_catalog::head(token, &call).map_err(|error| sc_liked_error(error).into())
 }
 
-fn sc_liked_rpc_error(error: String) -> &'static str {
+fn sc_liked_error(error: String) -> &'static str {
     match error.as_str() {
         crate::sc_auth::UNAUTHORIZED => crate::sc_auth::UNAUTHORIZED,
         "HTTP 403" => crate::sc_likes::LEGACY_ACCESS_DENIED,
+        "HTTP 429" => "HTTP 429",
+        CANCELLED => CANCELLED,
+        CLOSED => CLOSED,
         _ => "Could not load SoundCloud likes with the connected session",
     }
 }
 
-/// Imports non-secret history, liked IDs/metadata, songs path, and auth booleans from Electron.
 pub fn import_electron_data(local_track_ids: Vec<String>, call: CatalogCall) -> Result<ElectronSyncData, String> {
-    // Не блокируем общий интерпретатор разбором LevelDB и освобождаем его временные объекты при выходе.
-    static IMPORT: Mutex<()> = Mutex::new(());
-    let _guard = lock(&IMPORT);
-    let scratch = tempfile::Builder::new().prefix("goymusic-import-").tempdir()
-        .map_err(|_| "Cannot prepare Electron import folder".to_owned())?;
-    let reply = isolated_rpc(scratch, Operation::ImportElectronData { local_track_ids }, Duration::from_secs(60), &call)?;
-    Ok(reply.into_electron_sync())
+    crate::electron_import::read(&local_track_ids, || check_call(&call))
 }
 
 fn parse_yandex_home_items(value: Option<serde_json::Value>, item_type: &str) -> Vec<HomeItem> {
@@ -2657,17 +2324,23 @@ fn parse_yandex_home_items(value: Option<serde_json::Value>, item_type: &str) ->
     }).collect()
 }
 
-fn yandex_collection_operation(item: &HomeItem) -> Result<Operation, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum YandexCollection<'a> {
+    Album(&'a str),
+    Playlist { kind: &'a str, owner_id: &'a str },
+}
+
+fn yandex_collection(item: &HomeItem) -> Result<YandexCollection<'_>, String> {
     if !item.is_yandex() {
         return Err("Not a Yandex Music collection".into());
     }
     let id = yandex_numeric_id(&item.id).ok_or("Invalid Yandex Music collection ID")?;
     match item.item_type.as_str() {
-        "album" | "single" | "ep" => Ok(Operation::YandexAlbumTracks { album_id: id.into() }),
+        "album" | "single" | "ep" => Ok(YandexCollection::Album(id)),
         "playlist" => {
             let owner_id = item.playlist_id.as_deref().and_then(yandex_numeric_id)
                 .ok_or("Missing or invalid Yandex Music playlist owner")?;
-            Ok(Operation::YandexPlaylistTracks { kind: id.into(), owner_id: owner_id.into() })
+            Ok(YandexCollection::Playlist { kind: id, owner_id })
         }
         _ => Err("Unsupported Yandex Music collection type".into()),
     }
@@ -2740,9 +2413,11 @@ fn yandex_collection_tracks(results: Option<serde_json::Value>) -> Result<Vec<En
     let Some(serde_json::Value::Array(rows)) = results else {
         return Err("Invalid Yandex Music collection response".into());
     };
-    Ok(rows.into_iter().filter_map(|row|
-        serde_json::from_value::<YandexCollectionTrack>(row).ok()?.into_entity_track()
-    ).collect())
+    Ok(rows.into_iter().filter_map(yandex_row).collect())
+}
+
+fn yandex_row(row: serde_json::Value) -> Option<EntityTrack> {
+    serde_json::from_value::<YandexCollectionTrack>(row).ok()?.into_entity_track()
 }
 
 #[derive(Clone, Debug)]
@@ -2753,18 +2428,11 @@ pub(crate) struct YandexLikes {
 }
 
 pub(crate) fn yandex_liked_tracks(call: CatalogCall) -> Result<YandexLikes, String> {
-    let reply = rpc(Operation::YandexLikedTracks, Duration::from_secs(45), &call)?;
-    let count = reply.results.as_ref().and_then(serde_json::Value::as_array).map(Vec::len);
-    let tracks = yandex_collection_tracks(reply.results)?;
-    Ok(YandexLikes {
-        account_id: reply.id.filter(|id| yandex_numeric_id(id).is_some()),
-        complete: reply.complete == Some(true) && count == Some(tracks.len()),
-        tracks,
-    })
+    yandex_catalog::liked_tracks(&call)
 }
 
 pub(crate) fn yandex_set_liked(yandex_id: String, liked: bool, call: CatalogCall) -> Result<(), String> {
-    let reply = rpc(Operation::YandexSetLiked { yandex_id, liked }, Duration::from_secs(15), &call)?;
+    let reply = yandex_catalog::query(YandexQuery::SetLiked { yandex_id, liked }, Duration::from_secs(15), &call)?;
     if reply.liked == Some(liked) { Ok(()) } else { Err("Invalid Yandex Music rating response".into()) }
 }
 
@@ -2774,16 +2442,10 @@ pub(crate) struct YandexWaveBatch {
     pub id: Option<String>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct YandexFeedback {
-    #[serde(rename = "type")]
     pub event: YandexFeedbackKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub yandex_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub played: Option<u64>,
 }
 
@@ -2792,23 +2454,23 @@ pub(crate) struct YandexFeedback {
 pub(crate) enum YandexFeedbackKind { RadioStarted, TrackStarted, TrackFinished, Skip }
 
 pub(crate) fn yandex_wave_tracks(station: String, queue: Option<String>, call: CatalogCall) -> Result<YandexWaveBatch, String> {
-    let reply = rpc(Operation::YandexWaveTracks { station, batches: 1, queue }, Duration::from_secs(20), &call)?;
+    let reply = yandex_catalog::query(YandexQuery::WaveTracks { station, batches: 1, queue }, Duration::from_secs(20), &call)?;
     Ok(YandexWaveBatch { tracks: yandex_collection_tracks(reply.results)?, id: required(reply.batch_id) })
 }
 
 pub(crate) fn yandex_rotor_feedback(station: String, feedback: YandexFeedback, call: CatalogCall) {
-    let _ = rpc(Operation::YandexRotorFeedback { station, feedback }, Duration::from_secs(8), &call);
+    let _ = yandex_catalog::query(YandexQuery::RotorFeedback { station, feedback }, Duration::from_secs(8), &call);
 }
 
 pub(crate) fn queue_yandex_recommendations(id: &str, call: CatalogCall) -> Result<Vec<EntityTrack>, String> {
     let id = yandex_numeric_id(id).ok_or("Invalid Yandex Music track ID")?;
-    let reply = rpc(Operation::QueueYandexRecommendations { yandex_id: id.into() }, Duration::from_secs(20), &call)?;
+    let reply = yandex_catalog::query(YandexQuery::Recommendations { yandex_id: id }, Duration::from_secs(20), &call)?;
     yandex_collection_tracks(reply.results)
 }
 
 pub(crate) fn queue_yandex_search(query: &str, call: CatalogCall) -> Result<Vec<EntityTrack>, String> {
     if !validate_query(query)? { return Ok(Vec::new()); }
-    let reply = rpc(Operation::QueueYandexSearch { query: query.into() }, Duration::from_secs(20), &call)?;
+    let reply = yandex_catalog::query(YandexQuery::Search { query }, Duration::from_secs(20), &call)?;
     yandex_collection_tracks(reply.results)
 }
 
@@ -2828,8 +2490,11 @@ pub struct YandexCollectionDetail {
 }
 
 pub fn get_yandex_collection_detail(item: &HomeItem, call: CatalogCall) -> Result<YandexCollectionDetail, String> {
-    let operation = yandex_collection_operation(item)?;
-    let reply = rpc(operation, Duration::from_secs(60), &call)?;
+    let album_id = match yandex_collection(item)? {
+        YandexCollection::Playlist { kind, owner_id } => return yandex_catalog::playlist_tracks(kind, owner_id, &call),
+        YandexCollection::Album(id) => id,
+    };
+    let reply = yandex_catalog::query(YandexQuery::AlbumTracks { album_id }, Duration::from_secs(60), &call)?;
     Ok(YandexCollectionDetail {
         title: required(reply.title),
         album_type: required(reply.yandex_album_type),
@@ -2846,19 +2511,13 @@ fn yandex_collection_dispatch_keeps_kind_and_owner_separate() {
     let rows = serde_json::json!([{"id":"13","ownerId":"42","title":"Playlist"}]);
     let playlist = parse_yandex_home_items(Some(rows), "playlist").pop().unwrap();
     assert!(playlist.is_yandex());
-    assert_eq!(
-        serde_json::to_value(yandex_collection_operation(&playlist).unwrap()).unwrap(),
-        serde_json::json!({"command":"yandex_playlist_tracks","kind":"13","ownerId":"42"}),
-    );
+    assert_eq!(yandex_collection(&playlist).unwrap(), YandexCollection::Playlist { kind: "13", owner_id: "42" });
     let mut missing_owner = playlist;
     missing_owner.playlist_id = None;
-    assert!(yandex_collection_operation(&missing_owner).is_err());
+    assert!(yandex_collection(&missing_owner).is_err());
     let rows = serde_json::json!([{"albumId":"17","title":"Release"}]);
     let single = parse_yandex_home_items(Some(rows), "single").pop().unwrap();
-    assert_eq!(
-        serde_json::to_value(yandex_collection_operation(&single).unwrap()).unwrap(),
-        serde_json::json!({"command":"yandex_album_tracks","albumId":"17"}),
-    );
+    assert_eq!(yandex_collection(&single).unwrap(), YandexCollection::Album("17"));
 }
 
 #[test]
@@ -2898,7 +2557,7 @@ pub fn yandex_get_home(call: CatalogCall) -> Result<HomePage, String> {
         return Err("Yandex Music is not connected".into());
     }
     let mut sections = Vec::new();
-    if let Ok(reply) = rpc(Operation::YandexNewReleases, Duration::from_secs(30), &call) {
+    if let Ok(reply) = yandex_catalog::query(YandexQuery::NewReleases, Duration::from_secs(30), &call) {
         let items = parse_yandex_home_items(reply.results, "album");
         if !items.is_empty() {
             sections.push(HomeSection {
@@ -2910,7 +2569,7 @@ pub fn yandex_get_home(call: CatalogCall) -> Result<HomePage, String> {
             });
         }
     }
-    if let Ok(reply) = rpc(Operation::YandexNewPlaylists, Duration::from_secs(30), &call) {
+    if let Ok(reply) = yandex_catalog::query(YandexQuery::NewPlaylists, Duration::from_secs(30), &call) {
         let items = parse_yandex_home_items(reply.results, "playlist");
         if !items.is_empty() {
             sections.push(HomeSection {
@@ -2922,7 +2581,7 @@ pub fn yandex_get_home(call: CatalogCall) -> Result<HomePage, String> {
             });
         }
     }
-    if let Ok(reply) = rpc(Operation::YandexHomeGenres, Duration::from_secs(30), &call) {
+    if let Ok(reply) = yandex_catalog::query(YandexQuery::HomeGenres, Duration::from_secs(30), &call) {
         let items = parse_yandex_home_items(reply.results, "genre");
         if !items.is_empty() {
             sections.push(HomeSection {
@@ -2943,20 +2602,13 @@ pub fn get_my_wave(source: Option<String>, _mood: Option<String>, call: CatalogC
     let src = source.as_deref().unwrap_or("youtube").trim().to_ascii_lowercase();
     match src.as_str() {
         "yandex" => {
-            let reply = rpc(Operation::YandexWaveStations, Duration::from_secs(30), &call)?;
+            let reply = yandex_catalog::query(YandexQuery::WaveStations, Duration::from_secs(30), &call)?;
             Ok(reply.stations.unwrap_or_default().into_iter().filter_map(yandex_station).collect())
         }
         "soundcloud" | "sc" => soundcloud_wave_stations(None, call),
         _ => {
-            let reply = rpc(Operation::GetMixedForYou, Duration::from_secs(30), &call)?;
-            Ok(reply.mixes.unwrap_or_default().into_iter().filter_map(|m| {
-                Some(WaveStation {
-                    id: required(m.playlist_id)?,
-                    title: required(m.title)?,
-                    thumb_url: optional_artwork(m.thumb_url),
-                    source: "youtube".into(),
-                })
-            }).collect())
+            let mut reply = rpc(YtOp::GetMixedForYou { page: None }, Duration::from_secs(30), &call)?;
+            Ok(mix_stations(&mut reply))
         }
     }
 }
@@ -2967,7 +2619,7 @@ fn yandex_station(row: StationRow) -> Option<WaveStation> {
 }
 
 pub(crate) fn yandex_genre_stations(genre: String, call: CatalogCall) -> Result<Vec<WaveStation>, String> {
-    let reply = rpc(Operation::YandexGenreStations { genre }, Duration::from_secs(30), &call)?;
+    let reply = yandex_catalog::query(YandexQuery::GenreStations { genre }, Duration::from_secs(30), &call)?;
     let Some(serde_json::Value::Array(rows)) = reply.results else {
         return Err("Invalid Yandex Music genre stations response".into());
     };
@@ -2976,7 +2628,7 @@ pub(crate) fn yandex_genre_stations(genre: String, call: CatalogCall) -> Result<
 
 /// Fetches the user's library playlists.
 pub fn get_playlists(call: CatalogCall) -> Result<Vec<Playlist>, String> {
-    let reply = rpc(Operation::GetPlaylists, Duration::from_secs(45), &call)?;
+    let reply = rpc(YtOp::GetPlaylists, Duration::from_secs(45), &call)?;
     Ok(reply.playlists.unwrap_or_default().into_iter().filter_map(PlaylistRow::into_playlist).collect())
 }
 
@@ -2988,13 +2640,29 @@ pub fn get_playlist_tracks(
     call: CatalogCall,
 ) -> Result<PlaylistPage, String> {
     if playlist_id.trim().is_empty() { return Err("Missing playlist ID".into()); }
-    let is_liked = matches!(playlist_id.as_str(), "LM" | "VLLM");
-    let operation = match (continuation, playlist_id.starts_with("MPLA")) {
-        (Some(token), false) => Operation::GetContinuation { token, liked: is_liked },
-        (cont, _) => Operation::GetPlaylistTracks { playlist_id: playlist_id.clone(), limit, continuation: cont },
+    if matches!(playlist_id.as_str(), "LM" | "VLLM") {
+        let mut page = get_liked_songs(None, continuation, call)?;
+        page.id = playlist_id;
+        return Ok(page);
+    }
+    const NATIVE_PAGE: &str = "gm:playlist:1:";
+    let timeout = Duration::from_secs(60);
+    let started = std::time::Instant::now();
+    let marked = continuation.as_deref().and_then(|token| token.strip_prefix(NATIVE_PAGE));
+    let cursor = marked.map(str::to_owned).or(continuation);
+    if cursor.as_deref().is_some_and(|value| !yt_catalog::valid_playlist_cursor(value)) {
+        return Err("Invalid playlist continuation".into());
+    }
+    let op = YtOp::GetPlaylistTracks {
+        playlist_id: playlist_id.clone(), limit, continuation: cursor,
     };
-    let reply = rpc(operation, Duration::from_secs(60), &call)?;
-    reply.into_playlist_page(playlist_id, if is_liked { "Liked Music" } else { "Playlist" })
+    let remaining = timeout.checked_sub(started.elapsed()).filter(|t| !t.is_zero()).ok_or("YouTube Music timed out")?;
+    let reply = yt_catalog::startup_read(&op, remaining, &call)
+        .transpose()?
+        .ok_or("YouTube Music playlist unavailable")?;
+    let mut page = reply.into_playlist_page(playlist_id, "Playlist")?;
+    page.continuation = page.continuation.map(|cursor| format!("{NATIVE_PAGE}{cursor}"));
+    Ok(page)
 }
 
 /// Fetches Liked Music tracks or continuation page.
@@ -3014,11 +2682,24 @@ pub(crate) struct LikedPageRead {
     pub targets: Vec<String>,
 }
 
-pub(crate) fn library_confirmed_likes(known_ids: Vec<String>) -> Result<Vec<EntityTrack>, String> {
-    let reply = rpc(Operation::LibraryConfirmedLikes { known_ids }, Duration::from_secs(90), &CatalogCall::new())?;
-    let page = reply.into_playlist_page("LM".into(), "Liked Music")?;
-    Ok(page.tracks.into_iter().filter(|row| youtube_video_id(&row.track.id)
-        && row.like_status.as_deref() == Some("LIKE")).collect())
+#[derive(Clone, Debug)]
+pub(crate) struct ConfirmedLike {
+    pub row: EntityTrack,
+    pub target: Option<String>,
+}
+
+pub(crate) fn library_confirmed_likes(
+    known_ids: Vec<String>, call: &CatalogCall,
+) -> Result<Vec<ConfirmedLike>, String> {
+    let reply = rpc(YtOp::LibraryConfirmedLikes { known_ids }, Duration::from_secs(90), call)?;
+    let rows = reply.tracks.ok_or("Invalid library response")?;
+    Ok(rows.into_iter().filter_map(|mut row| {
+        if row.like_status.as_deref() != Some("LIKE") || row.is_available == Some(false) { return None; }
+        let target = row.like_target_id.take();
+        let row = row.entity_track().filter(|t| youtube_video_id(&t.track.id))?;
+        let target = target.filter(|id| id != &row.track.id && youtube_video_id(id));
+        Some(ConfirmedLike { row, target })
+    }).collect())
 }
 
 pub(crate) fn get_liked_songs_counted(
@@ -3026,11 +2707,12 @@ pub(crate) fn get_liked_songs_counted(
     continuation: Option<String>,
     call: CatalogCall,
 ) -> Result<LikedPageRead, String> {
-    let operation = match continuation {
-        Some(token) => Operation::GetContinuation { token, liked: true },
-        None => Operation::GetLikedSongs { limit },
-    };
-    let reply = rpc(operation, Duration::from_secs(60), &call)?;
+    let started = std::time::Instant::now();
+    if continuation.as_deref().is_some_and(|value| !yt_catalog::valid_playlist_cursor(value)) {
+        return Err(INVALID_LIKED_CURSOR.into());
+    }
+    let reply = yt_catalog::liked_page(limit, continuation.as_deref(), &call, started)?
+        .ok_or(YOUTUBE_SESSION_EXPIRED)?;
     let rpc_rows = reply.tracks.as_ref().map_or(0, Vec::len);
     let reported = reply.track_count;
     let targets = reply.tracks.as_deref().into_iter().flatten().filter_map(liked_rating_target)
@@ -3083,34 +2765,8 @@ fn parse_library_item(r: Row) -> Option<HomeItem> {
     })
 }
 
-/// Fetches library items for the specified tab.
-pub fn get_library(tab: LibraryTab, limit: Option<usize>, call: CatalogCall) -> Result<Vec<HomeItem>, String> {
-    let reply = rpc(Operation::GetLibrary { tab, limit }, Duration::from_secs(45), &call)?;
-    Ok(reply.items.unwrap_or_default().into_iter().filter_map(parse_library_item).collect())
-}
-
-/// Fetches subscribed artists from the library via `get_library(tab="subscriptions")`.
-pub fn get_library_subscriptions(limit: Option<usize>, call: CatalogCall) -> Result<Vec<HomeItem>, String> {
-    let reply = rpc(
-        Operation::GetLibraryRaw { tab: "subscriptions", limit },
-        Duration::from_secs(45),
-        &call,
-    )?;
-    Ok(reply.items.unwrap_or_default().into_iter().filter_map(parse_library_item).collect())
-}
-
-/// Fetches saved songs from the library via `get_library(tab="songs")`.
-pub fn get_library_songs(limit: Option<usize>, call: CatalogCall) -> Result<Vec<EntityTrack>, String> {
-    let reply = rpc(
-        Operation::GetLibraryRaw { tab: "songs", limit },
-        Duration::from_secs(45),
-        &call,
-    )?;
-    Ok(reply.items.unwrap_or_default().into_iter().filter_map(Row::entity_track).collect())
-}
-
 pub fn shuffle_library_songs(call: CatalogCall) -> Result<Vec<EntityTrack>, String> {
-    let reply = rpc(Operation::ShuffleLibrarySongs, Duration::from_secs(45), &call)?;
+    let reply = rpc(YtOp::ShuffleLibrarySongs, Duration::from_secs(45), &call)?;
     Ok(shuffled_library_tracks(reply))
 }
 
@@ -3118,11 +2774,17 @@ fn shuffled_library_tracks(reply: Reply) -> Vec<EntityTrack> {
     reply.tracks.unwrap_or_default().into_iter().filter_map(Row::entity_track).collect()
 }
 
-/// Creates a private playlist and returns its new ID.
-pub fn create_playlist(title: String, call: CatalogCall) -> Result<String, String> {
+#[derive(Clone, Debug)]
+pub struct CreatedPlaylist {
+    pub id: String,
+    pub add_to_top: bool,
+}
+
+pub fn create_playlist(title: String, call: CatalogCall) -> Result<CreatedPlaylist, String> {
     if title.trim().is_empty() { return Err("Playlist title is empty".into()); }
-    let reply = rpc(Operation::CreatePlaylist { title }, Duration::from_secs(30), &call)?;
-    required(reply.playlist_id).ok_or_else(|| "Invalid catalog response: missing playlist ID".into())
+    let reply = rpc(YtOp::CreatePlaylist { title }, Duration::from_secs(30), &call)?;
+    let id = required(reply.playlist_id).ok_or("Invalid catalog response: missing playlist ID")?;
+    Ok(CreatedPlaylist { id, add_to_top: reply.success.unwrap_or(true) })
 }
 
 pub fn renamable_playlist_id(id: &str) -> bool {
@@ -3138,14 +2800,14 @@ pub fn rename_playlist(playlist_id: String, title: String, call: CatalogCall) ->
     if title.is_empty() {
         return Err("Playlist title is empty".into());
     }
-    rpc(Operation::EditPlaylist { playlist_id, title }, Duration::from_secs(30), &call)?;
+    rpc(YtOp::EditPlaylist { playlist_id, title }, Duration::from_secs(30), &call)?;
     Ok(())
 }
 
 /// Deletes a user-owned playlist.
 pub fn delete_playlist(playlist_id: String, call: CatalogCall) -> Result<(), String> {
     if playlist_id.trim().is_empty() { return Err("Missing playlist ID".into()); }
-    let _ = rpc(Operation::DeletePlaylist { playlist_id }, Duration::from_secs(30), &call)?;
+    let _ = rpc(YtOp::DeletePlaylist { playlist_id }, Duration::from_secs(30), &call)?;
     Ok(())
 }
 
@@ -3157,7 +2819,7 @@ pub fn add_playlist_items(playlist_id: String, video_id: String, call: CatalogCa
     if playlist_id.trim().is_empty() { return Err("Missing playlist ID".into()); }
     if video_id.trim().is_empty() { return Err("Missing video ID".into()); }
     let _ = rpc(
-        Operation::AddPlaylistItems {
+        YtOp::AddPlaylistItems {
             playlist_id,
             video_ids: vec![video_id],
             duplicates: false,
@@ -3171,14 +2833,14 @@ pub fn add_playlist_items(playlist_id: String, video_id: String, call: CatalogCa
 /// Rates a track (`LIKE`, `DISLIKE`, or `INDIFFERENT`).
 pub fn rate_song(video_id: String, status: LikeStatus, call: CatalogCall) -> Result<(), String> {
     if video_id.trim().is_empty() { return Err("Missing video ID".into()); }
-    let _ = rpc(Operation::RateSong { video_id, status }, Duration::from_secs(30), &call)?;
+    let _ = rpc(YtOp::RateSong { video_id, status }, Duration::from_secs(30), &call)?;
     Ok(())
 }
 
 /// Rates an album or playlist (`LIKE` or `INDIFFERENT`).
 pub fn rate_playlist(playlist_id: String, status: LikeStatus, call: CatalogCall) -> Result<(), String> {
     if playlist_id.trim().is_empty() { return Err("Missing playlist ID".into()); }
-    let _ = rpc(Operation::RatePlaylist { playlist_id, status }, Duration::from_secs(30), &call)?;
+    let _ = rpc(YtOp::RatePlaylist { playlist_id, status }, Duration::from_secs(30), &call)?;
     Ok(())
 }
 
@@ -3194,30 +2856,36 @@ pub fn add_history_item(video_id: String, call: CatalogCall) -> Result<(), Strin
     if crate::sc_likes::is_track_id(&video_id) || is_soundcloud_url(&video_id) {
         return Ok(());
     }
-    if video_id.trim().is_empty() { return Err("Missing video ID".into()); }
-    let _ = rpc(Operation::AddHistoryItem { video_id }, Duration::from_secs(30), &call)?;
+    if !youtube_video_id(&video_id) { return Err("Invalid YouTube video ID".into()); }
+    if youtube_signed_out() { return Err(YOUTUBE_SESSION_EXPIRED.into()); }
+    let _ = rpc(YtOp::AddHistoryItem { video_id }, Duration::from_secs(30), &call)?;
     Ok(())
 }
 
-/// Fetches radio/autoplay queue recommendations for a seed video or playlist.
-/// Note: the Python `get_queue_recommendations` command currently queries YouTube Music only;
-/// `sources` is kept in the signature for future multi-source blending.
+/// Подбирает рекомендации YouTube Music для текущего трека или подборки.
 pub fn get_queue_recommendations(
     video_id: Option<String>,
     playlist_id: Option<String>,
     _sources: Option<Vec<String>>,
     call: CatalogCall,
 ) -> Result<Vec<EntityTrack>, String> {
-    if video_id.as_deref().is_none_or(|s| s.trim().is_empty())
-        && playlist_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+    let video = video_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let context = playlist_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if video.is_none() && context.is_none() {
         return Ok(Vec::new());
     }
-    let reply = rpc(
-        Operation::GetQueueRecommendations { video_id, recommendation_playlist_id: playlist_id },
-        Duration::from_secs(45),
-        &call,
-    )?;
-    Ok(reply.tracks.unwrap_or_default().into_iter().filter_map(Row::entity_track).collect())
+    let generation = crate::stream_disk::session_generation();
+    let current = || {
+        check_call(&call)?;
+        if crate::stream_disk::session_generation() != generation {
+            return Err(CANCELLED.to_owned());
+        }
+        Ok(())
+    };
+    current()?;
+    let result = yt_catalog::recommendations(video, context, generation, &call);
+    current()?;
+    result?.ok_or_else(|| "YouTube Music recommendations unavailable".to_owned())
 }
 
 #[derive(Deserialize)]
@@ -3324,13 +2992,17 @@ fn soundcloud_artist_reply(url: String, reply: Reply) -> Result<ArtistProfile, S
 
 pub fn get_soundcloud_artist(id: String, call: CatalogCall) -> Result<ArtistProfile, String> {
     let url = soundcloud_entity_url(&id, SoundCloudEntityKind::Artist).ok_or("Invalid SoundCloud profile URL")?;
-    let reply = rpc(Operation::SoundCloudArtist { url: url.clone() }, Duration::from_secs(60), &call)?;
+    let reply = ScQuery::Artist(&url).run(&call)?;
     soundcloud_artist_reply(url, reply)
 }
 
 fn soundcloud_album_reply(url: String, reply: Reply) -> Result<AlbumDetail, String> {
     let title = required(reply.title).ok_or("SoundCloud album not found")?;
-    let mut tracks = soundcloud_result_tracks(reply.results)?;
+    let Some(serde_json::Value::Array(results)) = reply.results else {
+        return Err("Invalid SoundCloud track results".into());
+    };
+    let rows = results.into_iter().filter_map(|row| serde_json::from_value(row).ok()).collect();
+    let mut tracks = soundcloud_collection_tracks(rows, None);
     for item in &mut tracks {
         item.album = Some(title.clone());
         item.track.album = Some(title.clone());
@@ -3348,13 +3020,11 @@ fn soundcloud_album_reply(url: String, reply: Reply) -> Result<AlbumDetail, Stri
 
 pub fn get_soundcloud_album(id: String, call: CatalogCall) -> Result<AlbumDetail, String> {
     let url = soundcloud_entity_url(&id, SoundCloudEntityKind::Album).ok_or("Invalid SoundCloud album URL")?;
-    let reply = rpc(Operation::SoundCloudAlbum { url: url.clone() }, Duration::from_secs(120), &call)?;
+    let reply = ScQuery::Album(&url).run(&call)?;
     soundcloud_album_reply(url, reply)
 }
 
-fn soundcloud_playlist_reply(url: String, reply: Reply) -> Result<PlaylistPage, String> {
-    let title = required(reply.title).ok_or("SoundCloud playlist not found")?;
-    let rows = reply.tracks.unwrap_or_default();
+fn soundcloud_collection_tracks(rows: Vec<Row>, playlist_id: Option<&str>) -> Vec<EntityTrack> {
     let row_count = rows.len();
     let mut tracks = Vec::with_capacity(row_count);
     for row in rows {
@@ -3383,11 +3053,19 @@ fn soundcloud_playlist_reply(url: String, reply: Reply) -> Result<PlaylistPage, 
             }))
         });
         if let Some(mut item) = track {
-            item.playlist_id = Some(url.clone());
+            item.playlist_id = playlist_id.map(str::to_owned);
             item.is_available = Some(available);
             tracks.push(item);
         }
     }
+    tracks
+}
+
+fn soundcloud_playlist_reply(url: String, reply: Reply) -> Result<PlaylistPage, String> {
+    let title = required(reply.title).ok_or("SoundCloud playlist not found")?;
+    let rows = reply.tracks.unwrap_or_default();
+    let row_count = rows.len();
+    let tracks = soundcloud_collection_tracks(rows, Some(&url));
     let available = tracks.iter().filter(|row| row.is_available != Some(false)).count();
     let track_count = reply.track_count.unwrap_or_default().max(row_count)
         .max(available.saturating_add(reply.unavailable_count.unwrap_or_default()));
@@ -3403,38 +3081,29 @@ fn soundcloud_playlist_reply(url: String, reply: Reply) -> Result<PlaylistPage, 
 
 pub fn get_soundcloud_playlist(id: String, call: CatalogCall) -> Result<PlaylistPage, String> {
     let url = soundcloud_entity_url(&id, SoundCloudEntityKind::Playlist).ok_or("Invalid SoundCloud playlist URL")?;
-    let reply = rpc(Operation::SoundCloudPlaylist { url: url.clone(), include_unavailable: true }, Duration::from_secs(45), &call)?;
+    let reply = ScQuery::Playlist(&url).run(&call)?;
     soundcloud_playlist_reply(url, reply)
 }
 
 pub fn radio_soundcloud_search(query: String, limit: u8, call: CatalogCall) -> Result<Vec<EntityTrack>, String> {
     if !validate_query(&query)? { return Ok(Vec::new()); }
-    let reply = rpc(Operation::SoundCloudSearch { query, limit }, Duration::from_secs(20), &call)?;
+    let reply = ScQuery::Search(&query, limit).run(&call)?;
     radio_soundcloud_rows(reply)
-}
-
-fn soundcloud_wave_request(
-    token: Option<String>,
-    call: &CatalogCall,
-    operation: impl Fn(Option<String>) -> Operation,
-) -> Result<Reply, String> {
-    let request = |token| rpc(operation(token), Duration::from_secs(30), call);
-    sc_optional_request(token, request)
 }
 
 fn sc_optional_request<T>(
     token: Option<String>,
-    request: impl Fn(Option<String>) -> Result<T, String>,
+    request: impl Fn(Option<&str>) -> Result<T, String>,
 ) -> Result<T, String> {
     let Some(token) = token else { return request(None); };
-    match crate::sc_auth::with_session(&token, |token| request(Some(token.to_owned()))) {
+    match crate::sc_auth::with_session(&token, |token| request(Some(token))) {
         Err(error) if error == crate::sc_auth::UNAUTHORIZED => request(None),
         result => result,
     }
 }
 
 pub fn soundcloud_wave_stations(token: Option<String>, call: CatalogCall) -> Result<Vec<WaveStation>, String> {
-    let reply = soundcloud_wave_request(token, &call, |token| Operation::ScWaveStations { token })?;
+    let reply = sc_optional_request(token, |access| ScQuery::Stations(access).run(&call))?;
     Ok(reply.stations.unwrap_or_default().into_iter().filter_map(|row| {
         Some(WaveStation {
             id: required(row.id)?,
@@ -3456,9 +3125,7 @@ pub fn soundcloud_station_tracks(
     call: CatalogCall,
 ) -> Result<Vec<EntityTrack>, String> {
     if !valid_soundcloud_station_id(&id) { return Err("Invalid SoundCloud station ID".into()); }
-    let reply = soundcloud_wave_request(token, &call, |token| {
-        Operation::ScStationTracks { id: id.clone(), token }
-    })?;
+    let reply = sc_optional_request(token, |access| ScQuery::Station(&id, access).run(&call))?;
     radio_soundcloud_rows(reply)
 }
 
@@ -3468,26 +3135,18 @@ pub fn radio_soundcloud_related(
     call: CatalogCall,
 ) -> Result<Vec<EntityTrack>, String> {
     let url = soundcloud_track_url(&url).ok_or("Invalid SoundCloud track URL")?;
-    let request = |token| {
-        rpc(Operation::RadioSoundCloudRelated { url: url.clone(), token }, Duration::from_secs(20), &call)
-    };
-    radio_soundcloud_rows(sc_optional_request(token, request)?)
+    let reply = sc_optional_request(token, |access| ScQuery::Related(&url, access).run(&call))?;
+    radio_soundcloud_rows(reply)
 }
 
-/// Fetches synced or plain lyrics from the Python backend providers.
 pub fn get_lyrics(
     track_id: Option<String>,
     title: String,
     artist: String,
+    duration: Option<u32>,
     call: CatalogCall,
 ) -> Result<LyricsData, String> {
-    if title.trim().is_empty() { return Err("Missing track title".into()); }
-    let reply = rpc(
-        Operation::GetLyrics { video_id: track_id, title, artist },
-        Duration::from_secs(30),
-        &call,
-    )?;
-    Ok(reply.into_lyrics())
+    lyrics_search::lookup(track_id, title, artist, duration, &call)
 }
 
 /// Subscribes or unsubscribes an artist channel by `channelId`.
@@ -3498,26 +3157,28 @@ pub fn subscribe_artist(
 ) -> Result<(), String> {
     if channel_id.trim().is_empty() { return Err("Missing channel ID".into()); }
     let op = if subscribe {
-        Operation::SubscribeArtist { channel_id }
+        YtOp::SubscribeArtist { channel_id }
     } else {
-        Operation::UnsubscribeArtist { channel_id }
+        YtOp::UnsubscribeArtist { channel_id }
     };
     let _ = rpc(op, Duration::from_secs(30), &call)?;
     Ok(())
 }
 
-/// Fetches comments and optional video description for a YouTube Music track.
 pub fn get_comments(
-    video_id: String,
+    track_id: String,
     continuation: Option<String>,
     call: CatalogCall,
 ) -> Result<CommentsPage, String> {
-    if video_id.trim().is_empty() { return Err("Missing video ID".into()); }
-    let reply = rpc(
-        Operation::GetComments { video_id, continuation },
-        Duration::from_secs(30),
-        &call,
-    )?;
+    check_call(&call)?;
+    let reply = if youtube_video_id(&track_id) {
+        yt_catalog::comments(&track_id, continuation.as_deref(), Duration::from_secs(30), &call)?
+    } else if let Some(url) = soundcloud_track_url(&track_id) {
+        ScQuery::Comments(&url, continuation.as_deref()).run(&call)?
+    } else {
+        return Ok(CommentsPage::default());
+    };
+    check_call(&call)?;
     Ok(reply.into_comments_page())
 }
 
@@ -3537,21 +3198,60 @@ fn resolved_catalog_stream(reply: Reply) -> Result<crate::stream_cache::Resolved
     Ok(source)
 }
 
+fn resolved_youtube_stream(mut reply: Reply) -> Result<crate::stream_cache::ResolvedStream, String> {
+    let origin = reply.native_media.take();
+    let mut source = resolved_catalog_stream(reply)?;
+    if let Some(url) = origin.and_then(|url| crate::progressive::register(url, &source.url)) {
+        source.url = url;
+    }
+    Ok(source)
+}
+
 pub fn clear_native_streams() -> Result<(), String> {
-    rpc(Operation::ClearNativeStreams, Duration::from_secs(8), &CatalogCall::new()).map(|_| ())
+    crate::stream_disk::clear(&resolve_user_data_dir()?)
 }
 
-pub fn prefetch_youtube(id: String, call: &CatalogCall) -> Result<crate::stream_cache::ResolvedStream, String> {
-    resolved_catalog_stream(rpc(
-        Operation::Stream { playback: true, prefetch: true, id, skip_fast: false },
-        Duration::from_secs(12),
-        call,
-    )?)
+enum YoutubeRequest<'a> {
+    Play { skip_fast: bool, failed: Option<&'a crate::stream_disk::Origin> },
+    Prefetch { guest: bool },
 }
 
-fn yandex_stream_operation(id: &str) -> Result<Operation, String> {
-    let id = crate::yandex_collection::track_id(id).ok_or("Invalid Yandex Music track ID")?;
-    Ok(Operation::YandexStream { id: id.into(), playback: true })
+fn youtube_stream(id: String, request: YoutubeRequest<'_>, call: &CatalogCall)
+    -> Result<crate::stream_cache::ResolvedStream, String>
+{
+    check_call(call)?;
+    let prefetch = matches!(request, YoutubeRequest::Prefetch { .. });
+    let (skip_fast, failed) = match request {
+        YoutubeRequest::Play { skip_fast, failed } => (skip_fast, failed),
+        YoutubeRequest::Prefetch { .. } => (false, None),
+    };
+    let guest = matches!(request, YoutubeRequest::Prefetch { guest: true });
+    let guest_generation = guest.then(crate::stream_disk::session_generation);
+    let ticket = crate::stream_disk::begin(&id, skip_fast, failed);
+    if let Some(generation) = guest_generation {
+        let Some(ticket) = ticket.as_ref() else { return Err(CANCELLED.into()); };
+        if !ticket.current() || !yt_catalog::guest_allowed(call, generation, &resolve_user_data_dir()?)? {
+            return Err(CANCELLED.into());
+        }
+    }
+    let check_disk = !skip_fast || failed.is_some();
+    if let Some(stream) = ticket.as_ref().filter(|_| check_disk).and_then(|entry| entry.load(prefetch)) {
+        check_call(call)?;
+        return Ok(stream);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(if prefetch { 12 } else { 30 });
+    let source = yt_catalog::playback::resolve(ticket.as_ref(), &id, skip_fast, call, deadline)?
+        .ok_or_else(|| "Audio stream unavailable".to_owned())?;
+    check_call(call)?;
+    Ok(source)
+}
+
+pub fn prefetch_youtube(id: String, guest: bool, call: &CatalogCall) -> Result<crate::stream_cache::ResolvedStream, String> {
+    youtube_stream(id, YoutubeRequest::Prefetch { guest }, call)
+}
+
+fn yandex_stream_id(id: &str) -> Result<&str, String> {
+    crate::yandex_collection::track_id(id).ok_or_else(|| "Invalid Yandex Music track ID".into())
 }
 
 fn resolved_yandex_stream(reply: Reply) -> Result<crate::stream_cache::ResolvedStream, String> {
@@ -3574,15 +3274,12 @@ fn resolved_yandex_stream(reply: Reply) -> Result<crate::stream_cache::ResolvedS
 
 #[test]
 fn yandex_stream_request_uses_only_numeric_track_ids() {
-    let expected = serde_json::json!({"command": "yandex_stream_url", "yandexId": "123", "playback": true});
     for id in ["yandex:123", "ya:123", " YA:123 "] {
-        assert_eq!(serde_json::to_value(yandex_stream_operation(id).unwrap()).unwrap(), expected);
+        assert_eq!(yandex_stream_id(id).unwrap(), "123");
     }
     for id in ["123", "yandex:", "yandex:album:123", "yandex:123?extra", "youtube:123"] {
-        assert!(yandex_stream_operation(id).is_err());
+        assert!(yandex_stream_id(id).is_err());
     }
-    assert_eq!(serde_json::to_value(Operation::YandexReload { token: String::new() }).unwrap(),
-        serde_json::json!({"command": "yandex_native_reload", "token": ""}));
 }
 
 #[test]
@@ -3602,7 +3299,7 @@ fn yandex_stream_accepts_cdn_and_proxy_but_rejects_unrelated_hosts() {
     }
 }
 
-pub fn resolve_with_options(track: Track, skip_fast: bool, call: &CatalogCall) -> Result<crate::stream_cache::ResolvedStream, String> {
+pub fn resolve_with_options(track: Track, skip_fast: bool, failed: Option<&crate::stream_disk::Origin>, call: &CatalogCall) -> Result<crate::stream_cache::ResolvedStream, String> {
     use crate::stream_cache::ResolvedStream;
 
     if let Some(path) = track.local {
@@ -3615,35 +3312,30 @@ pub fn resolve_with_options(track: Track, skip_fast: bool, call: &CatalogCall) -
     if let Some(DirectAudio(url)) = track.direct { return Ok(ResolvedStream::new(url, None)); }
     if track.id.trim().is_empty() { return Err("Missing track ID".into()); }
     if crate::yandex_collection::is_yandex_id(&track.id) {
-        return resolved_yandex_stream(rpc(yandex_stream_operation(&track.id)?, Duration::from_secs(30), call)?);
+        return resolved_yandex_stream(yandex_catalog::stream(yandex_stream_id(&track.id)?, call)?);
     }
     if crate::sc_likes::is_track_id(&track.id) {
         let token = crate::load_service_token("sc_token.txt").ok_or("Connect a SoundCloud account")?;
         return crate::sc_auth::with_session(&token, |access| sc_stream_source(access, &track.id, call));
     }
-    resolved_catalog_stream(rpc(
-        Operation::Stream { playback: true, prefetch: false, id: track.id, skip_fast },
-        Duration::from_secs(30),
-        call,
-    )?)
+    youtube_stream(track.id, YoutubeRequest::Play { skip_fast, failed }, call)
 }
 
 #[cfg(test)]
 fn resolve(track: Track) -> Result<String, String> {
-    resolve_with_options(track, false, &CatalogCall::new()).map(|source| source.url)
+    resolve_with_options(track, false, None, &CatalogCall::new()).map(|source| source.url)
 }
 
 struct Catalog {
     closed: bool,
-    session: Option<Session>,
-    login_session: Option<Session>,
-    import_session: Option<Session>,
+    youtube_signed_out: bool,
     http: Option<ureq::Agent>,
-    next_id: u64,
 }
 
 static CATALOG: Mutex<Catalog> = Mutex::new(Catalog {
-    closed: false, session: None, login_session: None, import_session: None, http: None, next_id: 1,
+    closed: false,
+    youtube_signed_out: false,
+    http: None,
 });
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -3654,12 +3346,11 @@ pub fn artwork(url: String) -> Result<Vec<u8>, String> {
     let http = {
         let mut state = lock(&CATALOG);
         if state.closed { return Err(CLOSED.into()); }
-        state.http.get_or_insert_with(|| ureq::Agent::config_builder()
+        state.http.get_or_insert_with(|| crate::direct_network::agent(ureq::Agent::config_builder()
             .https_only(true).max_redirects(3)
             .timeout_global(Some(Duration::from_secs(12)))
             .timeout_resolve(Some(Duration::from_secs(4)))
-            .timeout_connect(Some(Duration::from_secs(4)))
-            .build().into()).clone()
+            .timeout_connect(Some(Duration::from_secs(4))))).clone()
     };
     let response = http.get(url.as_str()).header("Accept", "image/*").call()
         .map_err(|e| format!("Artwork request failed: {e}"))?;
@@ -3676,126 +3367,7 @@ fn read_artwork(mut response: ureq::http::Response<ureq::Body>) -> Result<Vec<u8
 
 type RpcResult = Result<Reply, String>;
 
-// One table per child. An EOF or late reply from an old child cannot wake a caller of its replacement.
-#[derive(Default)]
-struct Replies {
-    failed: Option<String>,
-    home: Option<(u64, mpsc::Sender<RpcResult>)>,
-    waiting: HashMap<u64, mpsc::Sender<RpcResult>>,
-    playback: HashMap<u64, mpsc::Sender<RpcResult>>,
-}
-
-impl Replies {
-    // К моменту проверки аккаунта все обычные места могут занимать рекомендации и синхронизация.
-    fn register_home(&mut self, id: u64) -> Result<mpsc::Receiver<RpcResult>, String> {
-        if self.home.is_some() { return Err(CATALOG_BUSY.into()); }
-        let (tx, rx) = mpsc::channel();
-        self.home = Some((id, tx));
-        Ok(rx)
-    }
-
-    fn register(&mut self, id: u64, playback: bool) -> Result<mpsc::Receiver<RpcResult>, String> {
-        let (pending, limit) = if playback {
-            (&mut self.playback, crate::stream_resolve::MAX_ACTIVE)
-        } else {
-            (&mut self.waiting, MAX_PENDING)
-        };
-        if pending.len() >= limit { return Err(CATALOG_BUSY.into()); }
-        let (tx, rx) = mpsc::channel();
-        pending.insert(id, tx);
-        Ok(rx)
-    }
-
-    fn remove(&mut self, id: u64) -> Option<mpsc::Sender<RpcResult>> {
-        if self.home.as_ref().is_some_and(|(active, _)| *active == id) {
-            return self.home.take().map(|(_, sender)| sender);
-        }
-        self.waiting.remove(&id).or_else(|| self.playback.remove(&id))
-    }
-
-    fn fail(&mut self, reason: String) {
-        if self.failed.is_some() { return; }
-        if let Some((_, caller)) = self.home.take() { let _ = caller.send(Err(reason.clone())); }
-        for (_, caller) in self.waiting.drain().chain(self.playback.drain()) { let _ = caller.send(Err(reason.clone())); }
-        self.failed = Some(reason);
-    }
-}
-
-const CATALOG_EXITED: &str = "Python catalog exited; check the bundled Python runtime and dependencies";
-
-fn read_replies(mut stdout: impl BufRead, replies: &Mutex<Replies>) -> String {
-    let mut line = Vec::new();
-    loop {
-        if line.capacity() > 1024 * 1024 {
-            line = Vec::new();
-        }
-        line.clear();
-        let n = match (&mut stdout).take(MAX_FRAME as u64 + 1).read_until(b'\n', &mut line) {
-            Ok(n) => n,
-            Err(e) => return format!("Cannot read catalog output: {e}"),
-        };
-        if n == 0 { return CATALOG_EXITED.into(); }
-        if n > MAX_FRAME { return "Catalog response exceeds size limit".into(); }
-        if !line.ends_with(b"\n") { return "Incomplete catalog response".into(); }
-        if !line.trim_ascii_start().starts_with(b"{") { continue; } // dependency stdout, not JSONL
-        let reply: Reply = match serde_json::from_slice(&line) {
-            Ok(value) => value,
-            Err(e) => return format!("Invalid catalog response: {e}"),
-        };
-        if reply.event.is_some() { continue; }
-        if let Some(id) = reply.call_id {
-            if let Some(caller) = lock(replies).remove(id) { let _ = caller.send(reply.check()); }
-        }
-    }
-}
-
-struct Session {
-    child: Child,
-    #[cfg(windows)]
-    job: Option<std::os::windows::io::OwnedHandle>,
-    replies: Arc<Mutex<Replies>>,
-    requests: Option<mpsc::Sender<Request>>,
-    reader: Option<JoinHandle<()>>,
-    writer: Option<JoinHandle<()>>,
-    _temporary_data: Option<tempfile::TempDir>,
-}
-
-fn find_repo_root(start: &std::path::Path) -> Option<PathBuf> {
-    let mut dir = Some(start);
-    while let Some(current) = dir {
-        if current.join("python/api.py").is_file() {
-            return Some(current.to_path_buf());
-        }
-        dir = current.parent();
-    }
-    None
-}
-
-fn locate_python(root: &std::path::Path) -> PathBuf {
-    if let Some(explicit) = env::var_os("GOYMUSIC_PYTHON").filter(|v| !v.is_empty()) {
-        return PathBuf::from(explicit);
-    }
-    let bundled = if cfg!(windows) {
-        root.join("python/bin/python.exe")
-    } else {
-        root.join("python/bin/python3")
-    };
-    if bundled.is_file() {
-        return bundled;
-    }
-    let venv = if cfg!(windows) {
-        root.join("venv/Scripts/python.exe")
-    } else {
-        root.join("venv/bin/python")
-    };
-    if venv.is_file() {
-        return venv;
-    }
-    if let Some(runtime_py) = crate::runtime_deps::find_python() {
-        return runtime_py;
-    }
-    PathBuf::from("python")
-}
+const CATALOG_EXITED: &str = "Catalog disconnected unexpectedly";
 
 fn resolve_user_data_dir() -> Result<PathBuf, String> {
     let base = env::var_os("LOCALAPPDATA")
@@ -3808,168 +3380,6 @@ fn resolve_user_data_dir() -> Result<PathBuf, String> {
         .unwrap_or_else(|| base.join("GoyMusic-Native"));
     std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create user data dir: {e}"))?;
     Ok(dir)
-}
-
-impl Session {
-    fn start() -> Result<Self, String> {
-        Self::start_with_data(None, "api.py")
-    }
-
-    fn start_with_data(temporary_data: Option<tempfile::TempDir>, script_name: &str) -> Result<Self, String> {
-        let exe = env::current_exe().map_err(|e| format!("Cannot locate Deck: {e}"))?;
-        let exe_dir = exe.parent().ok_or("Cannot locate executable directory")?;
-        let root = find_repo_root(exe_dir)
-            .or_else(|| env::current_dir().ok().and_then(|cwd| find_repo_root(&cwd)))
-            .ok_or("Missing python/api.py; run from the repository or full Deck archive")?;
-        let script = root.join("python").join(script_name);
-        if !script.is_file() {
-            return Err(format!("Missing python/{script_name}"));
-        }
-        let python = locate_python(&root);
-        let user_data = match &temporary_data {
-            Some(data) => data.path().to_owned(),
-            None => resolve_user_data_dir()?,
-        };
-        let mut cmd = Command::new(&python);
-        cmd.args(["-I", "-B", "-u"]).arg(&script).current_dir(&user_data)
-            .env("GOYMUSIC_USER_DATA", &user_data)
-            .env("GOYMUSIC_STREAM_PROXY", "1")
-            .env("GOYMUSIC_NATIVE_STREAM_CACHE", "1")
-            .env("GOYMUSIC_LAZY_STREAM_HELPERS", "1")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        cmd.env_remove("GOYMUSIC_NATIVE_CLIENT").env_remove("GOYMUSIC_NATIVE_YANDEX_FILE");
-        if temporary_data.is_some() && script_name != "electron_sync.py" {
-            cmd.env_remove("GOYMUSIC_ELECTRON_PROFILE");
-        }
-        if script_name == "api.py" && temporary_data.is_none() {
-            let explicit_data = env::var_os("GOYMUSIC_USER_DATA").is_some_and(|v| !v.is_empty());
-            cmd.env("GOYMUSIC_NATIVE_CLIENT", if explicit_data { "override" } else { "1" });
-            if let Some(path) = crate::service_token_path("yandex_token.txt") {
-                cmd.env("GOYMUSIC_NATIVE_YANDEX_FILE", path);
-            }
-        }
-        if script_name == "electron_sync.py" {
-            // При отмене Python может не дойти до finally. Родитель удалит копию после закрытия процесса.
-            cmd.env("TMPDIR", &user_data).env("TEMP", &user_data).env("TMP", &user_data);
-        }
-        let ffmpeg = root.join("tools/ffmpeg.exe");
-        if ffmpeg.is_file() {
-            cmd.env("IMAGEIO_FFMPEG_EXE", ffmpeg);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        }
-        let child = cmd.spawn().map_err(|e| format!("Cannot start Python ({}): {e}", python.display()))?;
-        // Establish ownership before any fallible pipe, job or thread setup.
-        let mut session = Self { child, #[cfg(windows)] job: None, replies: Arc::default(),
-            requests: None, reader: None, writer: None, _temporary_data: temporary_data };
-        #[cfg(windows)]
-        {
-            session.job = Some(child_job(&session.child)
-                .map_err(|e| format!("Cannot contain Python process tree: {e}"))?);
-        }
-        let stdout = session.child.stdout.take().ok_or("Missing Python stdout")?;
-        let stdin = session.child.stdin.take().ok_or("Missing Python stdin")?;
-        let replies = Arc::clone(&session.replies);
-        session.reader = Some(thread::Builder::new().name("catalog-reader".into()).spawn(move || {
-            let reason = read_replies(BufReader::new(stdout), &replies);
-            lock(&replies).fail(reason);
-        }).map_err(|e| format!("Cannot start catalog reader: {e}"))?);
-        let (tx, rx) = mpsc::channel::<Request>();
-        let replies = Arc::clone(&session.replies);
-        session.writer = Some(thread::Builder::new().name("catalog-writer".into()).spawn(move || {
-            let mut stdin = BufWriter::new(stdin);
-            for request in rx {
-                let result = serde_json::to_writer(&mut stdin, &request).map_err(io::Error::other)
-                    .and_then(|()| stdin.write_all(b"\n")).and_then(|()| stdin.flush());
-                if let Err(e) = result { lock(&replies).fail(format!("Cannot write catalog request: {e}")); break; }
-            }
-        }).map_err(|e| format!("Cannot start catalog writer: {e}"))?);
-        session.requests = Some(tx);
-        Ok(session)
-    }
-
-    fn submit_once(&self, operation: Operation, call: &CatalogCall) -> Result<mpsc::Receiver<RpcResult>, String> {
-        let mut replies = lock(&self.replies);
-        if let Some(reason) = &replies.failed { return Err(reason.clone()); }
-        let mut call_state = lock(&call.state);
-        if call_state.cancelled { return Err(CANCELLED.into()); }
-        let (sender, receiver) = mpsc::channel();
-        replies.waiting.insert(1, sender);
-        let requests = self.requests.as_ref().unwrap();
-        call_state.active = Some(ActiveCall {
-            id: 1, replies: Arc::clone(&self.replies), requests: requests.clone(),
-        });
-        if requests.send(Request { id: 1, operation }).is_err() {
-            replies.fail("Catalog input closed".into());
-        }
-        Ok(receiver)
-    }
-}
-
-#[cfg(windows)]
-fn child_job(child: &Child) -> io::Result<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::*;
-    // The unnamed job is non-inheritable. Closing the last handle (including on Deck crash)
-    // ends the backend and its helpers. No operation is sent before this assignment succeeds.
-    unsafe {
-        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if handle.is_null() { return Err(io::Error::last_os_error()); }
-        let job = OwnedHandle::from_raw_handle(handle);
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if SetInformationJobObject(handle, JobObjectExtendedLimitInformation,
-            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            std::mem::size_of_val(&limits) as u32) == 0
-            || AssignProcessToJobObject(handle, child.as_raw_handle()) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(job)
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        lock(&self.replies).fail(CLOSED.into());
-        self.requests.take();
-        #[cfg(windows)]
-        drop(self.job.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(thread) = self.reader.take() { let _ = thread.join(); }
-        if let Some(thread) = self.writer.take() { let _ = thread.join(); }
-    }
-}
-
-fn isolated_rpc(profile: tempfile::TempDir, operation: Operation, timeout: Duration, call: &CatalogCall) -> RpcResult {
-    let importing = matches!(operation, Operation::ImportElectronData { .. });
-    if lock(&call.state).cancelled { return Err(CANCELLED.into()); }
-    if lock(&CATALOG).closed { return Err(CLOSED.into()); }
-    let script = if importing { "electron_sync.py" } else { "api.py" };
-    let session = Session::start_with_data(Some(profile), script)?;
-    let generation = Arc::clone(&session.replies);
-    let wait = {
-        let mut state = lock(&CATALOG);
-        if state.closed { return Err(CLOSED.into()); }
-        let slot = if importing { &mut state.import_session } else { &mut state.login_session };
-        if slot.is_some() {
-            return Err(if importing { "Electron import is already in progress" } else { "SoundCloud sign-in is already in progress" }.into());
-        }
-        let wait = session.submit_once(operation, call)?;
-        *slot = Some(session);
-        wait
-    };
-    let result = wait_for_reply(wait, &generation, timeout);
-    lock(&call.state).active = None;
-    let session = {
-        let mut state = lock(&CATALOG);
-        if importing { state.import_session.take() } else { state.login_session.take() }
-    };
-    drop(session);
-    result
 }
 
 fn retryable_read(reason: &str) -> bool {
@@ -4019,103 +3429,69 @@ fn retry_startup_read_with<T>(
     read(CatalogCall::new())
 }
 
-fn wait_for_reply(wait: mpsc::Receiver<RpcResult>, generation: &Mutex<Replies>, timeout: Duration) -> RpcResult {
-    match wait.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(e) => {
-            let reason = match e {
-                mpsc::RecvTimeoutError::Disconnected => "Catalog disconnected",
-                mpsc::RecvTimeoutError::Timeout => "Catalog session timed out",
-            };
-            lock(generation).fail(reason.into());
-            Err(reason.into())
-        }
+fn read_catalog_body(
+    body: &mut ureq::Body,
+    limit: u64,
+    check: impl Fn() -> Result<(), String>,
+    incomplete: &str,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut reader = body.with_config().limit(limit).reader();
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        check()?;
+        let n = reader.read(&mut buffer).map_err(|_| incomplete)?;
+        if n == 0 { break; }
+        bytes.extend_from_slice(&buffer[..n]);
     }
+    check()?;
+    Ok(bytes)
 }
 
-fn wait_for_playback_reply(wait: mpsc::Receiver<RpcResult>, call: &CatalogCall, timeout: Duration) -> RpcResult {
-    match wait.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err("Catalog disconnected".into()),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            // Задержка одного трека не должна разрывать соединение с остальными страницами.
-            call.cancel();
-            Err("Track request timed out".into())
-        }
-    }
-}
-
-fn rpc(operation: Operation, timeout: Duration, call: &CatalogCall) -> RpcResult {
-    let playback = matches!(operation,
-        Operation::Stream { playback: true, .. } | Operation::ScStream { playback: true, .. }
-        | Operation::YandexStream { playback: true, .. });
+fn check_call(call: &CatalogCall) -> Result<(), String> {
     if lock(&call.state).cancelled { return Err(CANCELLED.into()); }
-    let replaced;
-    let (wait, generation) = {
-        let mut state = lock(&CATALOG);
-        if state.closed { return Err(CLOSED.into()); }
-        replaced = if state.session.as_ref().is_some_and(|s| lock(&s.replies).failed.is_some()) {
-            state.session.take()
-        } else { None };
-        if state.session.is_none() { state.session = Some(Session::start()?); }
-        let id = state.next_id;
-        state.next_id += 1;
-        let session = state.session.as_ref().unwrap();
-        let mut replies = lock(&session.replies);
-        if let Some(reason) = &replies.failed { return Err(reason.clone()); }
-        let wait = if call.home && !playback {
-            replies.register_home(id)?
-        } else {
-            replies.register(id, playback)?
-        };
-        let mut call_state = lock(&call.state);
-        if call_state.cancelled {
-            replies.remove(id);
-            return Err(CANCELLED.into());
-        }
-        call_state.active = Some(ActiveCall {
-            id, replies: Arc::clone(&session.replies), requests: session.requests.as_ref().unwrap().clone(),
-        });
-        // Keep call_state locked until the operation is queued, so cancel is always queued after it.
-        if session.requests.as_ref().unwrap().send(Request { id, operation }).is_err() {
-            replies.fail("Catalog input closed".into());
-        }
-        (wait, Arc::clone(&session.replies))
-    };
-    drop(replaced);
-    let result = if playback {
-        wait_for_playback_reply(wait, call, timeout)
-    } else {
-        wait_for_reply(wait, &generation, timeout)
-    };
-    lock(&call.state).active = None;
-    if result.is_err() && lock(&generation).failed.is_some() {
-        let failed = {
-            let mut state = lock(&CATALOG);
-            if state.session.as_ref().is_some_and(|s| Arc::ptr_eq(&s.replies, &generation)) {
-                state.session.take()
-            } else { None }
-        };
-        drop(failed);
+    if lock(&CATALOG).closed { return Err(CLOSED.into()); }
+    Ok(())
+}
+
+fn no_session(call: &CatalogCall) -> Result<bool, String> {
+    check_call(call)?;
+    Ok(true)
+}
+
+fn rpc(operation: YtOp, timeout: Duration, call: &CatalogCall) -> RpcResult {
+    check_call(call)?;
+    if let Some(result) = yt_catalog::write(&operation, timeout, call) {
+        return result;
     }
-    result
+    if let Some(result) = yt_catalog::startup_read(&operation, timeout, call) {
+        return result;
+    }
+    Err("Catalog request unavailable".into())
 }
 
 pub fn shutdown() {
-    let (http, session, login_session, import_session) = {
-        let mut state = lock(&CATALOG);
-        state.closed = true;
-        (state.http.take(), state.session.take(), state.login_session.take(), state.import_session.take())
-    };
-    drop(import_session);
-    drop(login_session);
-    drop(session);
+    let mut state = lock(&CATALOG);
+    state.closed = true;
+    let http = state.http.take();
+    drop(state);
     if let Some(agent) = http { agent.shutdown(); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_page_tokens_are_rejected_before_selecting_a_worker() {
+        for token in ["gm:playlist:1:", "gm:playlist:1:a\nb", "\t"] {
+            let result = get_playlist_tracks("PLfixture".into(), None, Some(token.into()), CatalogCall::new());
+            assert!(matches!(result, Err(message) if message == "Invalid playlist continuation"));
+        }
+        let liked = get_liked_songs_counted(None, Some("bad\ncursor".into()), CatalogCall::new());
+        assert!(matches!(liked, Err(message) if message == INVALID_LIKED_CURSOR));
+    }
 
     #[test]
     fn home_feedback_tracks_the_exact_card_and_redacts_values() {
@@ -4135,9 +3511,10 @@ mod tests {
         assert_eq!(section.items.len(), 3);
         assert!(section.feedback[&0].token(HomeFeedbackAction::Pin, true).is_none());
         let unpin = section.feedback[&0].token(HomeFeedbackAction::Unpin, true).unwrap();
-        assert_eq!(serde_json::to_value(Request {
-            id: 8, operation: Operation::SendHomeFeedback { token: unpin.clone() },
-        }).unwrap(), serde_json::json!({"callId": 8, "command": "send_feedback", "token": "fixture-unpin"}));
+        assert_eq!(
+            serde_json::json!({"command": "send_feedback", "token": unpin.0.as_str()}),
+            serde_json::json!({"command": "send_feedback", "token": "fixture-unpin"})
+        );
         assert!(section.feedback[&0].token(HomeFeedbackAction::NotInterested, true).is_none());
         assert!(section.feedback[&1].token(HomeFeedbackAction::Pin, false).is_none());
         assert!(section.feedback[&1].token(HomeFeedbackAction::NotInterested, false).is_some());
@@ -4209,6 +3586,25 @@ mod tests {
         }
         assert_eq!(SignInIssue::from_browser("Catalog session timed out"), SignInIssue::Timeout);
         assert_eq!(SignInIssue::from_browser("SoundCloud login closed"), SignInIssue::Closed);
+    }
+
+    #[test]
+    fn progressive_transport_preserves_metadata_and_an_older_backend_still_works() {
+        let proxy = "http://127.0.0.1:41234/s/test";
+        for (origin, use_rust) in [
+            (None, false),
+            (Some("https://example.test/track"), false),
+            (Some("https://r1.googlevideo.com/videoplayback"), true),
+        ] {
+            let reply: Reply = serde_json::from_value(serde_json::json!({
+                "url": proxy, "nativeMedia": origin, "streamExpires": 2000000000, "loudness": -2.5
+            })).unwrap();
+            let stream = resolved_youtube_stream(reply).unwrap();
+            assert!(crate::audio::is_loopback_proxy_url(&stream.url));
+            assert_eq!(stream.url != proxy, use_rust);
+            assert_eq!(stream.loudness, Some(-2.5));
+            assert_eq!(stream.expires, Some(2000000000));
+        }
     }
 
     #[test]
@@ -4371,16 +3767,15 @@ mod tests {
     }
 
     #[test]
-    fn soundcloud_station_rpc_preserves_real_station_ids_and_order() {
+    fn soundcloud_station_preserves_real_station_ids_and_order() {
         let id = "soundcloud:system-playlists:genre-fixture";
         assert!(valid_soundcloud_station_id(id));
         assert!(valid_soundcloud_station_id("9182736"));
         assert!(!valid_soundcloud_station_id("https://example.invalid/stations"));
         assert!(!valid_soundcloud_station_id("station?query=value"));
-        let request = Request { id: 11, operation: Operation::ScStationTracks { id: id.into(), token: None } };
-        assert_eq!(serde_json::to_value(request).unwrap(), serde_json::json!({
-            "callId": 11, "command": "sc_station_tracks", "id": id
-        }));
+        let call = CatalogCall::new();
+        call.cancel();
+        assert!(matches!(soundcloud_station_tracks(id.into(), None, call), Err(e) if e == CANCELLED));
         let reply = serde_json::from_value(serde_json::json!({
             "status": "ok",
             "results": [
@@ -4394,42 +3789,13 @@ mod tests {
     }
 
     #[test]
-    fn playlist_rename_uses_edit_playlist_contract_and_rejects_other_sources() {
-        let request = Request {
-            id: 17,
-            operation: Operation::EditPlaylist {
-                playlist_id: "PL_demo-1".into(),
-                title: "New title".into(),
-            },
-        };
-        assert_eq!(serde_json::to_value(request).unwrap(), serde_json::json!({
-            "callId": 17, "command": "edit_playlist", "playlistId": "PL_demo-1", "title": "New title",
-        }));
+    fn playlist_rename_rejects_other_sources_and_blank_titles() {
         assert!(renamable_playlist_id("PL_demo-1"));
         assert!(!renamable_playlist_id("LM"));
         assert!(!renamable_playlist_id("VLLM"));
         assert!(!renamable_playlist_id("soundcloud:playlists:104"));
         assert!(!renamable_playlist_id("https://soundcloud.com/test/sets/demo"));
         assert!(rename_playlist("PL_demo-1".into(), " ".into(), CatalogCall::new()).is_err());
-    }
-
-    #[test]
-    fn login_timeout_leaves_concurrent_catalog_calls_alive() {
-        let login = Mutex::new(Replies::default());
-        let catalog = Mutex::new(Replies::default());
-        let (login_tx, login_rx) = mpsc::channel();
-        let (catalog_tx, catalog_rx) = mpsc::channel();
-        lock(&login).waiting.insert(1, login_tx);
-        lock(&catalog).waiting.insert(1, catalog_tx);
-
-        assert!(matches!(
-            wait_for_reply(login_rx, &login, Duration::ZERO),
-            Err(error) if error == "Catalog session timed out",
-        ));
-        assert!(lock(&login).failed.is_some());
-        assert!(lock(&catalog).failed.is_none());
-        read_replies(b"{\"callId\":1,\"status\":\"ok\"}\n".as_slice(), &catalog);
-        assert!(wait_for_reply(catalog_rx, &catalog, Duration::ZERO).is_ok());
     }
 
     #[test]
@@ -4444,61 +3810,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_commands_use_flat_protocol_fields() {
-        let request = Request { id: 19, operation: Operation::Stream { playback: true, prefetch: false, id: "video-id".into(), skip_fast: false } };
-        assert_eq!(serde_json::to_value(request).unwrap(), serde_json::json!({
-            "command": "get_stream_url", "playback": true, "videoId": "video-id", "callId": 19
-        }));
-        let prefetch = Request { id: 26, operation: Operation::Stream {
-            playback: true, prefetch: true, id: "testaudioA1".into(), skip_fast: false,
-        } };
-        assert_eq!(serde_json::to_value(prefetch).unwrap(), serde_json::json!({
-            "command": "get_stream_url", "playback": true, "videoId": "testaudioA1", "prefetch": true, "callId": 26
-        }));
-        let retry = Request { id: 25, operation: Operation::Stream { playback: true, prefetch: false, id: "video-id".into(), skip_fast: true } };
-        assert_eq!(serde_json::to_value(retry).unwrap(), serde_json::json!({
-            "command": "get_stream_url", "playback": true, "videoId": "video-id", "skipFast": true, "callId": 25
-        }));
-        let suggestions = Request { id: 20, operation: Operation::Suggestions { query: "a query".into() } };
-        assert_eq!(serde_json::to_value(suggestions).unwrap(), serde_json::json!({
-            "command": "get_search_suggestions", "query": "a query", "callId": 20
-        }));
-        let more = Request { id: 21, operation: Operation::SearchMore {
-            query: "a query".into(), offset: 40, filter: SearchFilter::Videos,
-        } };
-        assert_eq!(serde_json::to_value(more).unwrap(), serde_json::json!({
-            "command": "search_more", "query": "a query", "offset": 40,
-            "filter": "videos", "callId": 21
-        }));
-        let album = Request { id: 22, operation: Operation::Album { id: "MPRE1".into() } };
-        assert_eq!(serde_json::to_value(album).unwrap(), serde_json::json!({
-            "command": "get_album", "albumId": "MPRE1", "callId": 22
-        }));
-        let artist = Request { id: 23, operation: Operation::Artist { id: "UC1".into(), portrait_only: false } };
-        assert_eq!(serde_json::to_value(artist).unwrap(), serde_json::json!({
-            "command": "get_artist", "artistId": "UC1", "callId": 23
-        }));
-        let songs = Request { id: 24, operation: Operation::ArtistSongs {
-            browse_id: "UU1".into(), params: Some("params-token".into()),
-            continuation: Some("next-token".into()), all_releases: false,
-        } };
-        assert_eq!(serde_json::to_value(songs).unwrap(), serde_json::json!({
-            "command": "get_artist_songs", "browseId": "UU1", "params": "params-token",
-            "continuation": "next-token", "callId": 24
-        }));
-        let cancel = Request { id: 21, operation: Operation::Cancel };
-        assert_eq!(serde_json::to_value(cancel).unwrap(), serde_json::json!({
-            "command": "cancel", "callId": 21
-        }));
-    }
-
-    #[test]
     fn shuffle_library_songs_uses_server_order_and_accepts_empty_tracks() {
-        let request = Request { id: 27, operation: Operation::ShuffleLibrarySongs };
-        assert_eq!(serde_json::to_value(request).unwrap(), serde_json::json!({
-            "command": "shuffle_library_songs", "callId": 27
-        }));
-
         let empty = serde_json::from_value(serde_json::json!({
             "status": "ok", "audioPlaylistId": "MLCT", "tracks": []
         })).unwrap();
@@ -4518,25 +3830,6 @@ mod tests {
         assert_eq!(tracks[0].track.artist, "Artist");
         assert_eq!(tracks[0].album_id.as_deref(), Some("MPRE1"));
         assert_eq!(tracks[0].duration.as_deref(), Some("3:20"));
-    }
-
-    #[test]
-    fn correlates_interleaved_replies_and_ignores_events() {
-        let replies = Mutex::new(Replies::default());
-        let (first, search) = mpsc::channel();
-        let (second, stream) = mpsc::channel();
-        lock(&replies).waiting.extend([(1, first), (2, second)]);
-        let wire = concat!("library diagnostic\n",
-            "{\"event\":\"progress\",\"callId\":1}\n",
-            "{\"callId\":2,\"status\":\"error\",\"message\":\"not available\"}\r\n",
-            r#"{"callId":1,"status":"ok","results":{"top":{"resultType":"song","id":"A","title":"Song","artists":["One","Two"],"thumbUrl":"https://cover"},"tracks":[{"id":"A","title":"Duplicate"},{"id":"B","title":"Offline","isAvailable":false},{"id":"C","title":"Next"}]}}"#, "\n");
-        read_replies(wire.as_bytes(), &replies);
-        assert!(matches!(stream.try_recv().unwrap(), Err(s) if s == "not available"));
-        let tracks = serde_json::from_value::<Results>(search.try_recv().unwrap().unwrap().results.unwrap()).unwrap().parse().tracks();
-        assert_eq!(tracks.len(), 2);
-        assert_eq!(tracks[0].artist, "One, Two");
-        assert_eq!(tracks[0].artwork.as_deref(), Some("https://cover"));
-        assert_eq!(tracks[1].id, "C");
     }
 
     #[test]
@@ -4717,12 +4010,10 @@ mod tests {
 
     #[test]
     fn parses_mixed_results_and_uses_top_result_discriminator() {
-        let replies = Mutex::new(Replies::default());
-        let (tx, rx) = mpsc::channel();
-        lock(&replies).waiting.insert(7, tx);
-        let wire = concat!(r#"{"callId":7,"status":"ok","results":{"top":{"resultType":"artist","id":"UC1","name":"Artist","thumbUrl":"https://artist"},"correction":"corrected query","tracks":[{"id":"S1","title":"Song","artists":["Artist"]}],"artists":[{"id":"UC1","name":"Artist","thumbUrl":"https://artist"}],"albums":[{"id":"MPRE1","title":"Album","artists":["Artist"],"year":"2026","thumbUrl":"https://album"}],"playlists":[{"id":"PL1","title":"Playlist","artists":["Curator"],"thumbUrl":"https://playlist"}]}}"#, "\n");
-        read_replies(wire.as_bytes(), &replies);
-        let results = serde_json::from_value::<Results>(rx.try_recv().unwrap().unwrap().results.unwrap()).unwrap().parse();
+        let reply: Reply = serde_json::from_str(
+            r#"{"callId":7,"status":"ok","results":{"top":{"resultType":"artist","id":"UC1","name":"Artist","thumbUrl":"https://artist"},"correction":"corrected query","tracks":[{"id":"S1","title":"Song","artists":["Artist"]}],"artists":[{"id":"UC1","name":"Artist","thumbUrl":"https://artist"}],"albums":[{"id":"MPRE1","title":"Album","artists":["Artist"],"year":"2026","thumbUrl":"https://album"}],"playlists":[{"id":"PL1","title":"Playlist","artists":["Curator"],"thumbUrl":"https://playlist"}]}}"#
+        ).unwrap();
+        let results = serde_json::from_value::<Results>(reply.check().unwrap().results.unwrap()).unwrap().parse();
         assert_eq!(results.correction.as_deref(), Some("corrected query"));
         assert!(matches!(&results.top, Some(SearchResult::Artist(artist)) if artist.id == "UC1"));
         assert_eq!(results.tracks[0].id, "S1");
@@ -4739,19 +4030,147 @@ mod tests {
     }
 
     #[test]
-    fn home_is_admitted_when_catalog_and_playback_are_full() {
-        let mut replies = Replies::default();
-        for id in 0..MAX_PENDING { let _rx = replies.register(id as u64, false).unwrap(); }
-        for id in 0..crate::stream_resolve::MAX_ACTIVE { let _rx = replies.register(50 + id as u64, true).unwrap(); }
-        assert!(replies.register(20, false).is_err());
-        let first = replies.register_home(21).unwrap();
-        assert!(replies.register_home(22).is_err());
-        assert!(replies.remove(20).is_none());
-        replies.remove(21).unwrap().send(Err(CANCELLED.into())).unwrap();
-        assert_eq!(first.try_recv().unwrap().err().unwrap(), CANCELLED);
-        let retry = replies.register_home(23).unwrap();
-        replies.fail("offline".into());
-        assert_eq!(retry.try_recv().unwrap().err().unwrap(), "offline");
+    #[ignore]
+    fn live_pure_rust_smoke() {
+        let _guard = crate::stream_disk::TEST_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("GOYMUSIC_USER_DATA", tmp.path());
+        if let Some(ff) = std::env::var_os("GOYMUSIC_TEST_FFMPEG") {
+            std::env::set_var("GOYMUSIC_FFMPEG", ff);
+        }
+        let authed = read_google_session(CatalogCall::new()).expect("guest session bind");
+        assert!(!authed, "isolated temp profile must be guest");
+
+        let found = search_results("Never Gonna Give You Up Rick Astley".into(), CatalogCall::new())
+            .expect("YouTube Music search failed");
+        println!("YT_SEARCH_TRACKS={}", found.tracks.len());
+        assert!(!found.tracks.is_empty(), "YouTube search returned no tracks");
+        let track = found
+            .tracks
+            .iter()
+            .find(|t| youtube_video_id(&t.id))
+            .cloned()
+            .expect("No valid YouTube videoId in search results");
+        println!("YT_TRACK_ID={} TITLE={}", track.id, track.title);
+
+        let stream = resolve_with_options(track.clone(), false, None, &CatalogCall::new())
+            .expect("Multi-client YouTube stream resolve failed");
+        let parsed_url = url::Url::parse(&stream.url).ok();
+        let parsed_host = parsed_url
+            .as_ref()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        let path_ends_m3u8 = parsed_url
+            .as_ref()
+            .is_some_and(|u| u.path().ends_with("/track.yt.m3u8"));
+        println!(
+            "YT_STREAM_OK=true HOST={} PATH_ENDS_M3U8={} LOUDNESS={:?} EXPIRES={:?}",
+            parsed_host, path_ends_m3u8, stream.loudness, stream.expires
+        );
+
+        let ffmpeg = crate::runtime_deps::find_ffmpeg().expect("FFmpeg required for live decode");
+        let mut cmd1 = std::process::Command::new(&ffmpeg);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd1.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let output = cmd1
+            .args([
+                "-hide_banner", "-loglevel", "error",
+                "-headers", "X-GoyMusic-Revision: 1\r\n",
+                "-protocol_whitelist", "http,tcp",
+                "-i", &stream.url,
+                "-t", "2",
+                "-f", "s16le", "-ac", "2", "-ar", "48000", "-",
+            ])
+            .output()
+            .expect("run ffmpeg");
+        println!(
+            "FFMPEG_STATUS={} PCM_BYTES={} STDERR={}",
+            output.status,
+            output.stdout.len(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        assert!(output.status.success(), "FFmpeg decode failed");
+        assert!(output.stdout.len() > 1000, "FFmpeg produced too few PCM bytes");
+
+        let direct_track = Track {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Never Gonna Give You Up".into(),
+            artist: "Rick Astley".into(),
+            album: None,
+            artwork: None,
+            duration: Some("3:33".into()),
+            local: None,
+            direct: None,
+        };
+        let stream_hls = resolve_with_options(direct_track, true, None, &CatalogCall::new())
+            .expect("YouTube HLS stream resolve failed");
+        let hls_path = url::Url::parse(&stream_hls.url)
+            .ok()
+            .map(|u| u.path().to_owned())
+            .unwrap_or_default();
+        println!(
+            "YT_HLS_OK=true PATH_ENDS_M3U8={} EXPIRES={:?}",
+            hls_path.ends_with("/track.yt.m3u8"),
+            stream_hls.expires
+        );
+        assert!(
+            validate_stream_url(&stream_hls.url).is_ok() && hls_path.ends_with("/track.yt.m3u8"),
+            "Expected local proxy YouTube HLS URL, got path={hls_path}"
+        );
+        let mut cmd2 = std::process::Command::new(&ffmpeg);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd2.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let output2 = cmd2
+            .args([
+                "-hide_banner", "-loglevel", "error",
+                "-headers", "X-GoyMusic-Revision: 2\r\n",
+                "-protocol_whitelist", "http,tcp",
+                "-i", &stream_hls.url,
+                "-t", "2",
+                "-f", "s16le", "-ac", "2", "-ar", "48000", "-",
+            ])
+            .output()
+            .expect("run ffmpeg hls");
+        println!(
+            "HLS_FFMPEG_STATUS={} PCM_BYTES={} STDERR={}",
+            output2.status,
+            output2.stdout.len(),
+            String::from_utf8_lossy(&output2.stderr).trim()
+        );
+        assert!(output2.status.success(), "FFmpeg HLS decode failed");
+        assert!(output2.stdout.len() > 1000, "FFmpeg HLS produced too few PCM bytes");
+
+        let lyrics = get_lyrics(
+            Some("dQw4w9WgXcQ".into()),
+            "Never Gonna Give You Up".into(),
+            "Rick Astley".into(),
+            Some(213),
+            CatalogCall::new(),
+        );
+        match &lyrics {
+            Ok(data) => println!(
+                "LYRICS_OK=true SOURCE={:?} SYNCED={} LINES={}",
+                data.source,
+                data.synced,
+                data.lines.len()
+            ),
+            Err(e) => println!("LYRICS_ERR={e}"),
+        }
+        assert!(lyrics.is_ok(), "Lyrics lookup failed: {:?}", lyrics.err());
+
+        let sc = search_soundcloud("ambient".into(), CatalogCall::new());
+        match &sc {
+            Ok(rows) => println!("SC_SEARCH_OK=true TRACKS={}", rows.len()),
+            Err(e) => println!("SC_SEARCH_ERR={e}"),
+        }
+        assert!(sc.is_ok(), "SoundCloud search failed: {:?}", sc.err());
+        assert!(!sc.unwrap().is_empty(), "SoundCloud search returned no tracks");
     }
 
     #[test]
@@ -4778,102 +4197,6 @@ mod tests {
             }).await;
             assert_eq!(cancelled, Err(CANCELLED.into()));
         });
-    }
-
-    #[test]
-    fn playback_and_page_capacity_are_independent_in_either_order() {
-        for first in [true, false] {
-            let mut replies = Replies::default();
-            let mut readers = Vec::new();
-            for playback in [first, !first] {
-                let max = if playback { crate::stream_resolve::MAX_ACTIVE } else { MAX_PENDING };
-                for _ in 0..max {
-                    readers.push(replies.register(readers.len() as u64 + 1, playback).unwrap());
-                }
-                assert!(replies.register(50, playback).is_err());
-            }
-            replies.fail("offline".into());
-            for reader in readers {
-                assert!(reader.try_recv().unwrap().is_err());
-            }
-        }
-    }
-
-    #[test]
-    fn playback_cancellation_holds_the_slot_until_reply_or_isolated_timeout() {
-        let replies = Arc::new(Mutex::new(Replies::default()));
-        let (requests, sent) = mpsc::channel();
-        let start = |id| {
-            let rx = lock(&replies).register(id, id != 3).unwrap();
-            let call = CatalogCall::new();
-            lock(&call.state).active = Some(ActiveCall {
-                id, replies: Arc::clone(&replies), requests: requests.clone(),
-            });
-            (call, rx)
-        };
-        let (obsolete, old) = start(1);
-        let (stuck, timeout) = start(2);
-        let (_, other) = start(3);
-        obsolete.cancel_playback();
-        obsolete.cancel_playback();
-        assert_eq!(sent.try_recv().unwrap().id, 1);
-        assert!(sent.try_recv().is_err());
-        assert!(matches!(old.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        assert!(wait_for_playback_reply(timeout, &stuck, Duration::ZERO).is_err());
-        assert_eq!(sent.try_recv().unwrap().id, 2);
-        assert!(!lock(&replies).playback.contains_key(&2));
-        let wire = concat!(
-            "{\"callId\":1,\"status\":\"error\",\"message\":\"Catalog request cancelled\"}\n",
-            "{\"callId\":2,\"status\":\"ok\"}\n",
-            "{\"callId\":3,\"status\":\"ok\"}\n",
-        );
-        read_replies(wire.as_bytes(), &replies);
-        assert!(wait_for_playback_reply(old, &obsolete, Duration::ZERO).is_err());
-        assert!(other.try_recv().unwrap().is_ok());
-        assert!(lock(&replies).failed.is_none());
-    }
-
-    #[test]
-    fn cancellation_is_scoped_and_late_replies_do_not_wake_other_calls() {
-        let replies = Arc::new(Mutex::new(Replies::default()));
-        let (cancelled_tx, cancelled) = mpsc::channel();
-        let (parallel_tx, parallel) = mpsc::channel();
-        lock(&replies).waiting.extend([(11, cancelled_tx), (12, parallel_tx)]);
-        let (requests, sent) = mpsc::channel();
-        let call = CatalogCall::new();
-        lock(&call.state).active = Some(ActiveCall {
-            id: 11, replies: Arc::clone(&replies), requests,
-        });
-
-        call.cancel();
-        assert!(matches!(cancelled.try_recv().unwrap(), Err(error) if error == CANCELLED));
-        assert_eq!(serde_json::to_value(sent.try_recv().unwrap()).unwrap(), serde_json::json!({
-            "command": "cancel", "callId": 11
-        }));
-        call.cancel();
-        assert!(sent.try_recv().is_err());
-
-        let wire = concat!(
-            "{\"callId\":11,\"status\":\"error\",\"message\":\"late command error\"}\n",
-            "{\"callId\":12,\"status\":\"ok\",\"suggestions\":[\"still pending\"]}\n",
-        );
-        read_replies(wire.as_bytes(), &replies);
-        assert_eq!(parallel.try_recv().unwrap().unwrap().suggestions.unwrap(), ["still pending"]);
-        assert!(lock(&replies).failed.is_none());
-        assert!(!lock(&replies).waiting.contains_key(&11));
-    }
-
-    #[test]
-    fn broken_frames_fail_all_waiters() {
-        for (bytes, expected) in [(b"{invalid}\n".to_vec(), "Invalid"),
-            (b"{\"callId\":1}".to_vec(), "Incomplete"), (vec![b'x'; MAX_FRAME + 1], "size limit")] {
-            let replies = Mutex::new(Replies::default());
-            let (tx, rx) = mpsc::channel();
-            lock(&replies).waiting.insert(1, tx);
-            let reason = read_replies(&bytes[..], &replies);
-            lock(&replies).fail(reason);
-            assert!(matches!(rx.try_recv().unwrap(), Err(s) if s.contains(expected)));
-        }
     }
 
     #[test]
@@ -4957,57 +4280,43 @@ mod tests {
         assert_eq!(playlist.author.as_deref(), Some("Owner"));
         assert!(playlist.owned);
 
-        let synced = serde_json::from_value::<Reply>(serde_json::json!({
-            "status": "ok",
-            "source": "lrclib",
-            "syncedLyrics": "[00:01.50]First line\n[01:02.345]Second line\n"
-        })).unwrap().check().unwrap().into_lyrics();
+        let synced = LyricsData::from_text(Some("lrclib".into()),false,Some("[00:01.50]First line\n[01:02.345]Second line\n"),None);
         assert!(synced.synced);
         assert_eq!(synced.source.as_deref(), Some("lrclib"));
         assert_eq!(synced.lines[0].time_ms, Some(1500));
         assert_eq!(synced.lines[1].time_ms, Some(62345));
 
-        let plain = serde_json::from_value::<Reply>(serde_json::json!({
-            "status": "ok",
-            "source": "genius",
-            "plainLyrics": "Line A\nLine B"
-        })).unwrap().check().unwrap().into_lyrics();
+        let plain = LyricsData::from_text(Some("genius".into()),false,None,Some("Line A\nLine B"));
         assert!(!plain.synced);
         assert_eq!(plain.lines.len(), 2);
         assert_eq!(plain.lines[0].time_ms, None);
     }
 
     #[test]
-    fn serializes_new_protocol_commands_matching_backend() {
-        assert_eq!(serde_json::to_value(Request {
-            id: 1, operation: Operation::RateSong { video_id: "abc".into(), status: LikeStatus::Like }
-        }).unwrap(), serde_json::json!({"callId": 1, "command": "rate_song", "videoId": "abc", "status": "LIKE"}));
-
-        assert_eq!(serde_json::to_value(Request {
-            id: 2, operation: Operation::GetLibrary { tab: LibraryTab::Albums, limit: Some(25) }
-        }).unwrap(), serde_json::json!({"callId": 2, "command": "get_library", "tab": "albums", "limit": 25}));
-
-        assert_eq!(serde_json::to_value(Request {
-            id: 3, operation: Operation::GetQueueRecommendations {
-                video_id: Some("v1".into()), recommendation_playlist_id: Some("RDAMPL1".into())
-            }
-        }).unwrap(), serde_json::json!({
-            "callId": 3, "command": "get_queue_recommendations",
-            "videoId": "v1", "recommendationPlaylistId": "RDAMPL1"
-        }));
-
+    fn like_status_parses_wire_values() {
         assert_eq!(LikeStatus::from_wire("dislike"), Some(LikeStatus::Dislike));
         assert_eq!(LikeStatus::from_wire("invalid"), None);
     }
 
     #[test]
-    fn parses_comments_page_and_accepts_loopback_proxy_urls() {
-        assert_eq!(serde_json::to_value(Request {
-            id: 4, operation: Operation::GetComments { video_id: "vid9".into(), continuation: Some("tok".into()) }
-        }).unwrap(), serde_json::json!({
-            "callId": 4, "command": "get_comments", "videoId": "vid9", "continuation": "tok"
-        }));
+    fn comment_targets_are_exclusive_and_unsupported_sources_are_local() {
+        let url = "https://soundcloud.com/test/track";
+        for id in ["yandex:123", "local:1", "https://example.org/a/b", ""] {
+            assert_eq!(get_comments(id.into(), None, CatalogCall::new()).unwrap(), CommentsPage::default());
+        }
+        let call = CatalogCall::new();
+        call.cancel();
+        for id in ["test0000001", url] {
+            assert_eq!(get_comments(id.into(), None, call.clone()).unwrap_err(), CANCELLED);
+        }
+        for (value, want) in [(0.0, Some(0)), (40.123, Some(40123)), (-2.0, None), (1e28, None)] {
+            let item: CommentRow = serde_json::from_value(serde_json::json!({"text":"test","timestamp":value})).unwrap();
+            assert_eq!(item.into_comment().unwrap().timestamp_ms, want);
+        }
+    }
 
+    #[test]
+    fn parses_comments_page_and_accepts_loopback_proxy_urls() {
         let page = serde_json::from_value::<Reply>(serde_json::json!({
             "status": "ok",
             "description": "Track info",
@@ -5023,23 +4332,16 @@ mod tests {
         assert_eq!(page.comments.len(), 2);
         assert_eq!(page.comments[0], CommentItem {
             author: "Alice".into(), text: "Great song".into(),
-            likes: Some("42".into()), time: Some("2 days ago".into()),
+            likes: Some("42".into()), time: Some("2 days ago".into()), timestamp_ms: None,
         });
         assert_eq!(page.comments[1], CommentItem {
             author: "User".into(), text: "No author".into(),
-            likes: Some("5".into()), time: Some("1 week ago".into()),
+            likes: Some("5".into()), time: Some("1 week ago".into()), timestamp_ms: None,
         });
 
         assert!(validate_stream_url("http://127.0.0.1:41234/s/abc123").is_ok());
         assert!(validate_stream_url("https://rr1.googlevideo.com/videoplayback?itag=251").is_ok());
         assert!(validate_stream_url("file:///C:/song.mp3").is_err());
-
-        assert_eq!(serde_json::to_value(Request {
-            id: 5, operation: Operation::SubscribeArtist { channel_id: "UC123".into() }
-        }).unwrap(), serde_json::json!({"callId": 5, "command": "subscribe_artist", "channelId": "UC123"}));
-        assert_eq!(serde_json::to_value(Request {
-            id: 6, operation: Operation::UnsubscribeArtist { channel_id: "UC123".into() }
-        }).unwrap(), serde_json::json!({"callId": 6, "command": "unsubscribe_artist", "channelId": "UC123"}));
 
         let rich = serde_json::from_value::<Reply>(serde_json::json!({
             "status": "ok",
@@ -5073,68 +4375,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_electron_sync_and_service_auth_shapes() {
-        assert_eq!(serde_json::to_value(Request {
-            id: 10, operation: Operation::ImportElectronData { local_track_ids: Vec::new() }
-        }).unwrap(), serde_json::json!({"callId": 10, "command": "import_electron_data"}));
-        assert_eq!(serde_json::to_value(Request {
-            id: 11, operation: Operation::YandexLogout
-        }).unwrap(), serde_json::json!({"callId": 11, "command": "yandex_logout"}));
-        assert_eq!(serde_json::to_value(Request {
-            id: 12, operation: Operation::ScMe { token: "tok".into() }
-        }).unwrap(), serde_json::json!({"callId": 12, "command": "sc_me", "token": "tok"}));
-
-        let sync = serde_json::from_value::<Reply>(serde_json::json!({
-            "status": "ok",
-            "history": [{
-                "id": "v1", "title": "Song", "artist": "Art",
-                "artwork": "https://img", "duration": "3:10",
-                "played_at_secs": 1700000000, "source": "youtube"
-            }],
-            "local_track_metadata": [{
-                "id": "v1", "artist": "Artist", "title": "Linked track", "duration": "3:10",
-                "artwork": "https://yt3.googleusercontent.com/fixture"
-            }],
-            "liked_ids": ["v1", "sc:2"],
-            "liked_tracks": [
-                {"id": "v1", "title": "Song", "artist": "Art"},
-                {"id": 100, "title": "Wrong type"},
-                {"id": "abcdef-123_", "title": "Fallback", "youtube_liked": true, "liked_at_ms": 1700000000000_u64}
-            ],
-            "soundcloud_likes": [{
-                "source": "soundcloud", "urn": "soundcloud:tracks:2",
-                "url": "https://soundcloud.com/fixture/song", "account_id": null,
-                "title": "Imported Song", "artist": "Fixture", "artwork": null,
-                "duration": "3:10", "liked_at_ms": 1700000000000_u64, "local_only": true
-            }],
-            "songs_path": "H:\\Programs\\GoyMusicSongs",
-            "auth": {"youtube": true, "soundcloud": false, "yandex": true}
-        })).unwrap().check().unwrap().into_electron_sync();
-        assert_eq!(sync.history.len(), 1);
-        assert_eq!(sync.history[0].played_at_secs, 1700000000);
-        assert_eq!(sync.liked_ids, vec!["v1", "sc:2"]);
-        let card = crate::local_library::validate_imported_metadata(sync.local_track_metadata[0].clone()).unwrap();
-        assert_eq!(card.artwork.as_deref(), Some("https://yt3.googleusercontent.com/fixture"));
-        assert_eq!(sync.liked_tracks.len(), 2);
-        assert_eq!(sync.liked_tracks[1].liked_at_ms, Some(1700000000000));
-        assert!(sync.liked_tracks[1].clone().into_youtube().is_some());
-        assert!(sync.liked_tracks[0].clone().into_youtube().is_none());
-        let local = ElectronSyncLikedTrack {
-            id: "abcdef-123_".into(), youtube_liked: true,
-            album: Some("Record".into()), artist_ids: vec![None, Some("UC2".into())],
-            ..Default::default()
-        }.into_youtube().unwrap();
-        assert_eq!(local.track.album.as_deref(), Some("Record"));
-        assert_eq!(local.artist_ids[1].as_deref(), Some("UC2"));
-        assert_eq!(sync.soundcloud_likes.len(), 1);
-        assert!(sync.soundcloud_likes[0].local_only);
-        assert_eq!(sync.soundcloud_likes[0].account_id, None);
-        assert_eq!(sync.soundcloud_likes[0].liked_at_ms, Some(1700000000000));
-        let legacy = serde_json::from_value::<Reply>(serde_json::json!({"status": "ok"}))
-            .unwrap().into_electron_sync();
-        assert!(legacy.soundcloud_likes.is_empty());
-        assert_eq!(sync.songs_path.as_deref(), Some("H:\\Programs\\GoyMusicSongs"));
-        assert!(sync.auth.youtube && !sync.auth.soundcloud && sync.auth.yandex);
+    fn cancelled_service_calls_do_not_change_sessions() {
+        let call = CatalogCall::new();
+        call.cancel();
+        assert_eq!(yandex_logout(call.clone()), Err(CANCELLED.into()));
+        assert_eq!(yandex_reload(String::new(), call.clone()), Err(CANCELLED.into()));
+        assert!(matches!(yandex_liked_tracks(call.clone()), Err(e) if e == CANCELLED));
+        assert!(matches!(sc_me("fixture".into(), call), Err(e) if e == CANCELLED));
     }
 
     #[test]
@@ -5212,46 +4459,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_repo_root_and_prefers_bundled_or_venv_python() {
-        let tmp = tempfile::tempdir().unwrap();
-        let nested = tmp.path().join("native/target/release");
-        std::fs::create_dir_all(&nested).unwrap();
-        std::fs::create_dir_all(tmp.path().join("python/bin")).unwrap();
-        std::fs::write(tmp.path().join("python/api.py"), "").unwrap();
-        let root = find_repo_root(&nested).unwrap();
-        assert_eq!(root, tmp.path());
-        if cfg!(windows) {
-            let py = tmp.path().join("python/bin/python.exe");
-            std::fs::write(&py, "").unwrap();
-            assert_eq!(locate_python(&root), py);
-        }
-    }
-
-    #[test]
     fn parses_library_metadata_playlist_fields_and_artist_fallbacks() {
-        assert_eq!(
-            serde_json::to_value(Request {
-                id: 20,
-                operation: Operation::GetLibraryRaw {
-                    tab: "subscriptions",
-                    limit: Some(50),
-                },
-            })
-            .unwrap(),
-            serde_json::json!({"callId": 20, "command": "get_library", "tab": "subscriptions", "limit": 50})
-        );
-        assert_eq!(
-            serde_json::to_value(Request {
-                id: 21,
-                operation: Operation::GetLibraryRaw {
-                    tab: "songs",
-                    limit: Some(100),
-                },
-            })
-            .unwrap(),
-            serde_json::json!({"callId": 21, "command": "get_library", "tab": "songs", "limit": 100})
-        );
-
         let reply = serde_json::from_value::<Reply>(serde_json::json!({
             "status": "ok",
             "items": [

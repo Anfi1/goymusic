@@ -12,11 +12,19 @@ import math
 import os
 import re
 import shutil
-import sqlite3
 import struct
+import sys
 import tempfile
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+
+if __package__:
+    from .backend.profile_paths import get_electron_data_dir
+else:
+    if __name__ == "__main__":
+        # Изолированный запуск Python не добавляет каталог скрипта в sys.path.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from backend.profile_paths import get_electron_data_dir
 
 
 # ─── Low-level varint & Snappy ──────────────────────────────────────────────
@@ -1033,6 +1041,8 @@ def _check_sc_auth(electron_dir: str) -> bool:
             return False
     except OSError:
         return False
+    import sqlite3
+
     # Check cookie presence via COUNT(*) on a temp copy; never read cookie values.
     tmp_dir = tempfile.mkdtemp(prefix="goymusic_sc_ck_")
     try:
@@ -1051,16 +1061,6 @@ def _check_sc_auth(electron_dir: str) -> bool:
         return False
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-
-
-def get_electron_data_dir() -> str | None:
-    path = os.environ.get("GOYMUSIC_ELECTRON_PROFILE")
-    if not path:
-        appdata = os.environ.get("APPDATA")
-        if not appdata:
-            return None
-        path = os.path.join(appdata, "GoyMusic")
-    return path if os.path.isdir(path) else None
 
 
 def read_electron_data(electron_dir: str | None = None, *, local_ids: Any = None) -> dict[str, Any]:
@@ -1146,7 +1146,5 @@ def _response_line(response: dict[str, Any]) -> bytes:
 
 
 if __name__ == "__main__":
-    import sys
-
     request = json.loads(sys.stdin.buffer.readline())
     sys.stdout.buffer.write(_response_line(_read_once(request)))

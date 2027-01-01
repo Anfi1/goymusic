@@ -749,8 +749,19 @@ fn extract_timestamps(input: &str) -> Vec<(String, u64)> {
     out
 }
 
-fn timestamp_chips<'a>(text_body: &str, palette: DeckPalette) -> Option<Element<'a, Message>> {
-    let stamps = extract_timestamps(text_body);
+fn comment_timestamps(body: &str, position: Option<u64>) -> Vec<(String, u64)> {
+    let mut stamps = extract_timestamps(body);
+    if let Some(ms) = position {
+        let seconds = ms / 1000;
+        stamps.retain(|(_, at)| at / 1000 != seconds);
+        stamps.insert(0, (crate::format_duration_clock(seconds as f64), ms));
+        stamps.truncate(8);
+    }
+    stamps
+}
+
+fn timestamp_chips<'a>(text_body: &str, position: Option<u64>, palette: DeckPalette) -> Option<Element<'a, Message>> {
+    let stamps = comment_timestamps(text_body, position);
     if stamps.is_empty() {
         return None;
     }
@@ -825,7 +836,7 @@ fn comments_body<'a>(
         } else {
             format!("{short_desc}...")
         };
-        let desc_chips = timestamp_chips(&displayed, palette);
+        let desc_chips = timestamp_chips(&displayed, None, palette);
         let mut desc_col = Column::new().spacing(6).push(
             text(displayed)
                 .size(12)
@@ -906,7 +917,7 @@ fn comments_body<'a>(
                         .shaping(iced::widget::text::Shaping::Advanced)
                         .color(palette.text_sub),
                 );
-            if let Some(chips) = timestamp_chips(&item.text, palette) {
+            if let Some(chips) = timestamp_chips(&item.text, item.timestamp_ms, palette) {
                 card = card.push(chips);
             }
             if let Some(likes) = item.likes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1322,6 +1333,15 @@ mod tests {
         assert_eq!(active_line_index(&mixed, 999), None);
         assert_eq!(active_line_index(&mixed, 1000), Some(3));
         assert_eq!(active_line_index(&mixed, 4000), Some(4));
+    }
+
+    #[test]
+    fn comment_timestamp_keeps_precise_seek_and_avoids_duplicate_chips() {
+        assert_eq!(comment_timestamps("0:23 0:27", Some(23999)),
+            vec![("0:23".into(), 23999), ("0:27".into(), 27000)]);
+        assert_eq!(comment_timestamps("", Some(0)), vec![("0:00".into(), 0)]);
+        assert_eq!(comment_timestamps("", Some(3601234)), vec![("1:00:01".into(), 3601234)]);
+        assert!(comment_timestamps("hello", None).is_empty());
     }
 
     #[test]

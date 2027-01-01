@@ -5,11 +5,13 @@ mod anim;
 mod appearance;
 mod audio;
 mod catalog;
+mod direct_network;
 mod deck_tooltip;
 mod discovery_view;
 mod entity_state;
 mod entity_view;
 mod electron_handoff;
+mod electron_import;
 mod release_check;
 mod equalizer;
 mod equalizer_view;
@@ -26,7 +28,9 @@ mod liked_mirror;
 mod library_db;
 mod links;
 mod browser;
+mod cdp_login;
 mod sc_auth;
+mod sc_oauth;
 mod sc_refresh;
 mod sc_likes;
 mod local_library;
@@ -36,6 +40,15 @@ mod lyrics_view;
 mod overrides;
 mod pictures;
 mod preferences;
+mod playlist_changes;
+mod progressive;
+mod native_stream_store;
+mod offline_start;
+#[cfg(windows)]
+mod protected_data;
+mod stream_disk;
+mod stream_expiry;
+mod stream_scope;
 mod qa_driver;
 mod queue;
 mod queue_gesture;
@@ -287,12 +300,37 @@ fn queue_duration(raw: &str) -> Option<String> {
     (raw.len() <= 20 && seconds <= f64::from(u32::MAX)).then(|| format_duration_clock(seconds))
 }
 
-fn playable_rows(
-    rows: &[EntityTrack], selected: Option<usize>, playable: impl Fn(&Track) -> bool,
-) -> Option<(Vec<&EntityTrack>, usize)> {
+fn append_library_rows<T>(current: &mut Vec<T>, page: Vec<T>, key: impl Fn(&T) -> &str) {
+    // Собираем только маску новых строк, не копируем строки и идентификаторы.
+    let mut seen: HashSet<_> = current.iter().map(&key).collect();
+    let include: Vec<_> = page.iter().map(|row| seen.insert(key(row))).collect();
+    drop(seen);
+    current.extend(
+        page.into_iter()
+            .zip(include)
+            .filter_map(|(row, new)| new.then_some(row)),
+    );
+}
+
+#[test]
+fn library_preserves_page_order_with_overlapping_rows() {
+    let mut rows = vec!["one", "two"];
+    append_library_rows(
+        &mut rows,
+        vec!["two", "three", "three", "one", "four"],
+        |s| *s,
+    );
+    assert_eq!(rows, ["one", "two", "three", "four"]);
+}
+
+fn playable_rows<'a>(
+    rows: impl IntoIterator<Item = &'a EntityTrack>,
+    selected: Option<usize>,
+    playable: impl Fn(&Track) -> bool,
+) -> Option<(Vec<&'a EntityTrack>, usize)> {
     let mut start = selected.is_none().then_some(0);
     let mut tracks = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
+    for (index, row) in rows.into_iter().enumerate() {
         if row.is_available == Some(false) || !playable(&row.track) { continue; }
         if selected == Some(index) { start = Some(tracks.len()); }
         tracks.push(row);
@@ -480,7 +518,7 @@ fn boot(prefs: Preferences) -> (Deck, Task<Message>) {
             continue;
         }
         if let Some(s) = arg.to_str() {
-            if s == "--quit-on-close" || s == "--from-electron" || s.starts_with("--qa-script=") {
+            if s == "--quit-on-close" || s == "--from-electron" || s == "--updated" || s.starts_with("--qa-script=") {
                 continue;
             }
             if s == "--qa-script" {
@@ -521,13 +559,16 @@ fn boot(prefs: Preferences) -> (Deck, Task<Message>) {
 }
 
 fn main() -> iced::Result {
+    #[cfg(feature = "standalone")]
+    release_check::after_update();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--migrate-library")) {
         let Some(profile) = liked_cache_path() else { std::process::exit(2) };
         let Some(root) = profile.parent() else { std::process::exit(2) };
         std::process::exit(if library_db::migrate(root).is_ok() { 0 } else { 3 });
     }
     // Два запуска из разных окон Electron не должны писать в одну очередь одновременно.
-    let _handoff_lock = if std::env::args_os().any(|a| a == "--from-electron") {
+    let from_electron = std::env::args_os().any(|a| a == "--from-electron");
+    let _handoff_lock = if from_electron || release_check::restarted() {
         let Some(root) = queue_root() else { std::process::exit(2) };
         let lock = std::fs::create_dir_all(&root).and_then(|_| std::fs::OpenOptions::new()
             .read(true).write(true).create(true).truncate(false).open(root.join("electron-handoff.lock")));
@@ -556,7 +597,7 @@ fn main() -> iced::Result {
         }
         #[cfg(windows)]
         electron_handoff::reset_link_mailbox(&root);
-        if std::env::var_os("GOYMUSIC_NATIVE_HANDOFF").as_deref() == Some(std::ffi::OsStr::new("1"))
+        if from_electron && std::env::var_os("GOYMUSIC_NATIVE_HANDOFF").as_deref() == Some(std::ffi::OsStr::new("1"))
             && electron_handoff::receive(&root).is_err() {
             // До READY остается открытым Electron, частичная очередь не попадет в профиль.
             std::process::exit(5);
@@ -566,11 +607,6 @@ fn main() -> iced::Result {
     if let Some(code) = sync_local_library::maybe_run() { std::process::exit(code); }
     // Expose auto-detected runtime binaries (including downloaded ones) before spawning threads.
     let status = runtime_deps::inspect();
-    if std::env::var_os("GOYMUSIC_PYTHON").is_none() {
-        if let Some(py) = status.python {
-            std::env::set_var("GOYMUSIC_PYTHON", py);
-        }
-    }
     if std::env::var_os("GOYMUSIC_FFMPEG").is_none() {
         if let Some(ff) = status.ffmpeg {
             std::env::set_var("GOYMUSIC_FFMPEG", ff);
@@ -870,6 +906,21 @@ fn third_consecutive_failure_stops_until_a_new_start() {
     assert!(failures.allow_skip());
 }
 
+// У Яндекса из 45 секунд жизни адреса 10 остаются в запасе для запуска.
+fn yandex_prefetch_due(index: usize, remaining: Option<f64>) -> bool {
+    index == 0 && remaining.is_some_and(|left| (0.0..=20.0).contains(&left))
+}
+
+#[test]
+fn short_lived_links_are_prepared_only_for_the_immediate_transition() {
+    assert!(!yandex_prefetch_due(0, None));
+    assert!(!yandex_prefetch_due(0, Some(40.0)));
+    assert!(yandex_prefetch_due(0, Some(20.0)));
+    assert!(yandex_prefetch_due(0, Some(1.0)));
+    assert!(!yandex_prefetch_due(1, Some(3.0)));
+    assert!(!yandex_prefetch_due(2, Some(3.0)));
+}
+
 fn prefetch_wait(elapsed: Duration) -> Duration {
     Duration::from_millis(900).saturating_sub(elapsed)
 }
@@ -894,6 +945,24 @@ struct NextStreamPrefetch {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamPrefetchKind { Nearby, Hover, TwoAhead }
+
+fn forward_prefetch_kind(
+    target: &str, next: Option<&str>, second: Option<&str>,
+) -> Option<StreamPrefetchKind> {
+    match next {
+        Some(id) => (id == target).then_some(StreamPrefetchKind::Nearby),
+        None => (second == Some(target)).then_some(StreamPrefetchKind::TwoAhead),
+    }
+}
+
+#[test]
+fn forward_prefetch_yields_to_a_missing_immediate_track() {
+    use StreamPrefetchKind::{Nearby, TwoAhead};
+    assert!(forward_prefetch_kind("C", Some("C"), Some("D")) == Some(Nearby));
+    assert!(forward_prefetch_kind("C", None, Some("C")) == Some(TwoAhead));
+    assert!(forward_prefetch_kind("C", Some("B"), Some("C")).is_none());
+    assert!(forward_prefetch_kind("C", None, None).is_none());
+}
 
 #[derive(PartialEq, Eq)]
 enum StreamHoverKey { Entity(String), Queue(String), Home(home_view::HomeSlot) }
@@ -978,6 +1047,7 @@ enum Message {
     SharedLink(Arc<links::ParsedDeepLink>),
     CheckHandoffLink,
     ReleaseChecked(Option<String>),
+    ManualReleaseChecked(Result<Option<String>, ()>),
     CheckRelease,
     InstallRelease,
     UpdateProgress,
@@ -1019,12 +1089,21 @@ enum Message {
     Discovery(discovery_view::Message),
     ChartArtistPortraitLoaded(String, Option<String>),
     ReleasesLoaded(u64, Result<HomePage, String>),
+    DiscoveryPage {
+        seq: u64, mixed: bool, first: bool, epoch: u64, generation: u64,
+        result: Result<Box<catalog::DiscoveryBatch>, String>,
+    },
     SoundCloudStationLoaded(u64, u64, Result<Vec<EntityTrack>, String>),
     YandexStationLoaded(u64, u64, u64, Result<catalog::YandexWaveBatch, String>),
     YandexStationMore(u64, Result<catalog::YandexWaveBatch, String>),
     WaveLoaded(u64, &'static str, Result<Vec<WaveStation>, String>),
     CuratedMixLoaded(u64, u64, u64, Vec<discovery_view::WaveFilter>, wave_curate::Build),
-    LibraryLoaded(u64, LibraryTab, Result<Vec<HomeItem>, String>),
+    LibraryLoaded {
+        seq: u64,
+        epoch: u64,
+        append: bool,
+        result: Result<Box<catalog::LibraryBatch>, String>,
+    },
     LocalFolderPicked(Option<PathBuf>),
     LocalScanned(u64, Option<PathBuf>, Vec<Track>),
     OverridePicked(String, Option<PathBuf>),
@@ -1048,9 +1127,9 @@ enum Message {
     AuthChecked(u64, Result<bool, String>),
     SignedOut(u64, Result<(), String>),
     UserLoaded(u64, Result<(UserInfo, Result<Option<Box<liked_mirror::Saved>>, String>, Option<Box<liked_mirror::Saved>>), String>),
-    PlaylistsLoaded(u64, Result<Vec<Playlist>, String>),
+    PlaylistsLoaded(u64, u64, Result<Vec<Playlist>, String>),
     LikedHydrated(u64, Result<catalog::LikedPageRead, String>),
-    LibraryLikesChecked(u64, std::sync::Weak<catalog::PlaylistPage>, Vec<EntityTrack>),
+    LibraryLikesChecked(u64, std::sync::Weak<catalog::PlaylistPage>, Vec<catalog::ConfirmedLike>),
     YandexAccountUpdated(u64, Result<catalog::ServiceAuthStatus, String>),
     YandexLikesLoaded(u64, Result<catalog::YandexLikes, String>),
     YandexLikesCacheLoaded(u64, Option<yandex_likes::CachedLikes>),
@@ -1063,7 +1142,8 @@ enum Message {
     CloseUserMenu,
     NewPlaylistName(String),
     CreatePlaylist,
-    PlaylistCreated(String, Result<String, String>),
+    YouTubeWriteDone(u64, Box<Message>),
+    PlaylistCreated(String, Result<catalog::CreatedPlaylist, String>),
     PlaylistDeleted(String, Result<(), String>),
     OpenPlaylist(String),
     ToggleUserMenu,
@@ -1167,6 +1247,8 @@ enum Message {
     SoundCloudEnabled(bool),
     YandexEnabled(bool),
     StartYouTubeAuth,
+    CancelYouTubeAuth,
+    YouTubeAuthFinished(Result<(), String>),
     SoundCloudTokenInput(sc_auth::Edit),
     SaveSoundCloudToken,
     ConnectSoundCloud,
@@ -1245,7 +1327,6 @@ enum Message {
     FocusPlayerRail(seek::RailKind),
     SubscribeDone(String, bool, Result<(), String>),
     AlbumRated(String, Option<String>, Result<(), String>),
-    LibrarySongsLoaded(u64, Result<catalog::PlaylistPage, String>),
     Drag,
     DragResize(window::Direction),
     Scroll(List, usize, f32),
@@ -1267,11 +1348,48 @@ enum Message {
 }
 
 const LIKED_SNAPSHOT_TTL: Duration = Duration::from_secs(300);
-const MAX_LIKED_CONTINUATIONS: usize = 60;
+// Объем страницы меняется между ответами. Ограничиваем и число запросов, и объем данных.
+const MAX_LIKED_CONTINUATIONS: usize = 256;
+const MAX_PLAYLIST_ROWS: usize = 50_000;
+const MAX_STALLED_LIKED_PAGES: usize = 4;
+const MAX_HIDDEN_LIKED_PAGES: usize = 60;
+const YOUTUBE_LIKES_DISCONNECTED: &str = "YouTube Music is not connected";
+
+fn disconnected_liked_response(disconnected: bool, request: &entity_state::Request) -> Option<entity_state::Response> {
+    (disconnected && matches!(request, entity_state::Request::LikedSongs { .. }))
+        .then(|| entity_state::Response::liked(request.identity(), Err(YOUTUBE_LIKES_DISCONNECTED.into())))
+}
+
+#[test]
+fn disconnected_likes_keep_imported_tracks_without_an_online_snapshot() {
+    let mut entity = entity_state::EntityState::default();
+    entity.set_electron_youtube_likes(vec![catalog::ElectronSyncLikedTrack {
+        id: "testaudioA0".into(),
+        title: "Imported track".into(),
+        youtube_liked: true,
+        ..Default::default()
+    }]);
+    let request = entity.open_liked_songs().unwrap();
+    assert!(disconnected_liked_response(false, &request).is_none());
+    assert!(entity.finish(disconnected_liked_response(true, &request).unwrap()));
+    assert_eq!(entity.track(entity_view::TrackList::LikedSongs, 0).unwrap().id, "testaudioA0");
+    assert!(!entity.liked_projection().1);
+
+    let continuation = entity_state::Request::LikedSongs {
+        identity: request.identity(),
+        continuation: Some("fixture-cursor".into()),
+        call: CatalogCall::new(),
+        refresh: false,
+    };
+    assert!(disconnected_liked_response(true, &continuation).is_some());
+    let playlist = entity.open_playlist("PLfixture".into(), "Playlist".into()).unwrap();
+    assert!(disconnected_liked_response(true, &playlist).is_none());
+}
 
 #[derive(Default)]
 struct LikedHydrationCounts {
     pages: usize,
+    stalled_pages: usize,
     rpc_rows: usize,
     unparsed: usize,
     duplicate: usize,
@@ -1309,6 +1427,7 @@ struct LikedHydration {
     last_pairs: Vec<(String, String)>,
     aliases: Vec<(String, String)>,
     incoming_aliases: Vec<(String, String)>,
+    supplement: Option<CatalogCall>,
     call: Option<CatalogCall>,
     waiting: Option<entity_state::Identity>,
     page: Option<catalog::PlaylistPage>,
@@ -1339,6 +1458,15 @@ impl LikedHydration {
             return None;
         }
         let progress = saved.progress?;
+        if !(1..=MAX_LIKED_CONTINUATIONS).contains(&progress.pages)
+            || progress.cursor.trim().is_empty()
+            || progress.rpc_rows > MAX_PLAYLIST_ROWS || progress.rpc_rows < saved.page.tracks.len()
+        {
+            return None;
+        }
+        if progress.native_browse != self.call.as_ref().is_some_and(CatalogCall::native_liked_cursor) {
+            return None;
+        }
         self.ids = saved.page.tracks.iter().map(|row| row.track.id.clone()).collect();
         self.targets = progress.targets.into_iter().collect();
         self.incoming_aliases = saved.aliases;
@@ -1369,6 +1497,9 @@ impl LikedHydration {
 
     fn append_page(&mut self, read: catalog::LikedPageRead) -> Result<Option<String>, String> {
         let catalog::LikedPageRead { page: mut next, rpc_rows, reported, targets } = read;
+        if rpc_rows > MAX_PLAYLIST_ROWS.saturating_sub(self.counts.rpc_rows) {
+            return Err("Liked Songs library limit reached".into());
+        }
         self.counts.pages += 1;
         if self.counts.pages == 1 {
             self.counts.reported = reported;
@@ -1380,6 +1511,7 @@ impl LikedHydration {
         self.counts.unavailable = self.counts.unavailable.saturating_add(next.unavailable_count);
         let token = next.continuation.take().filter(|token| !token.trim().is_empty());
         let parsed = next.tracks.len();
+        let has_unavailable = next.unavailable_count > 0;
         self.last_pairs.clear();
         if parsed == targets.len() {
             for (row, target) in next.tracks.iter().zip(&targets) {
@@ -1392,6 +1524,12 @@ impl LikedHydration {
         self.counts.duplicate += parsed - next.tracks.len();
         self.counts.disabled += next.tracks.iter().filter(|row| row.is_available == Some(false)).count();
         self.targets.extend(targets);
+        // У одной записи бывают разные цели оценки. Новая цель тоже означает прогресс.
+        if next.tracks.is_empty() && self.targets.len() == self.counts.unique_targets {
+            self.counts.stalled_pages += 1;
+        } else {
+            self.counts.stalled_pages = 0;
+        }
         self.counts.unique_targets = self.targets.len();
         if let Some(page) = self.page.as_mut() {
             page.tracks.extend(next.tracks);
@@ -1400,7 +1538,12 @@ impl LikedHydration {
             self.page = Some(next);
         }
         if let Some(token) = token.as_ref() {
-            if self.counts.pages > MAX_LIKED_CONTINUATIONS || !self.cursors.insert(token.clone()) {
+            // Пропуски без идентификаторов могут занимать несколько страниц подряд.
+            let stalled_limit = if has_unavailable { MAX_HIDDEN_LIKED_PAGES } else { MAX_STALLED_LIKED_PAGES };
+            if self.counts.pages > MAX_LIKED_CONTINUATIONS
+                || self.counts.stalled_pages >= stalled_limit
+                || !self.cursors.insert(token.clone())
+            {
                 return Err("Liked Songs continuation stopped before the end".into());
             }
         }
@@ -1408,6 +1551,7 @@ impl LikedHydration {
     }
 
     fn cancel(&mut self) {
+        if let Some(call) = self.supplement.take() { call.cancel(); }
         if let Some(call) = self.call.take() {
             call.cancel();
         }
@@ -1463,12 +1607,20 @@ fn liked_restart_only_resumes_matching_fresh_progress() {
         authoritative: false,
         dates: Default::default(), aliases: Vec::new(), page: first.page,
         stamp: Some(liked_mirror::Stamp { head: head.clone(), checked: now_secs(), count: 1 }),
-        progress: Some(liked_mirror::Progress { cursor: "second".into(), pages: 1,
+        progress: Some(liked_mirror::Progress { native_browse: false, cursor: "second".into(), pages: 1,
             targets: vec!["testaudioA0".into()], rpc_rows: 1 }),
     };
     state.pending = Some(Box::new(pending.clone()));
     let other = liked_response_fixture(&["testaudioB1"], Some("second"), 2);
     assert!(state.resume(&liked_mirror::Head::from(&other)).is_none());
+    let mut other_transport = pending.clone();
+    other_transport.progress.as_mut().unwrap().native_browse = true;
+    state.pending = Some(Box::new(other_transport));
+    assert!(state.resume(&head).is_none());
+    let mut broken = pending.clone();
+    broken.progress.as_mut().unwrap().cursor = " ".into();
+    state.pending = Some(Box::new(broken));
+    assert!(state.resume(&head).is_none());
     state.pending = Some(Box::new(pending));
     assert_eq!(state.resume(&head).as_deref(), Some("second"));
     state.counts.reported = Some(2);
@@ -1516,6 +1668,69 @@ fn liked_hydration_deduplicates_cursor_pages_and_keeps_rows_before_cycles() {
     assert!(!authoritative);
     assert_eq!(recovered.tracks.len(), 3);
     assert!(recovered.continuation.is_none());
+}
+
+#[test]
+fn liked_hydration_finishes_small_pages_beyond_the_old_limit() {
+    let mut state = LikedHydration::default();
+    for index in 0..92 {
+        let id = format!("row{index}");
+        let cursor = (index < 91).then(|| format!("next{index}"));
+        let page = liked_response_fixture(&[&id], cursor.as_deref(), 92);
+        assert_eq!(state.append_page(page).unwrap(), cursor);
+    }
+    let (page, authoritative) = state.take_snapshot(0, true).unwrap();
+    assert!(authoritative);
+    assert_eq!(page.tracks.len(), 92);
+    assert_eq!(page.tracks.last().unwrap().track.id, "row91");
+}
+
+#[test]
+fn liked_hydration_stops_rotating_cursors_without_losing_the_previous_rows() {
+    let mut state = LikedHydration::default();
+    state.append_page(liked_response_fixture(&["one"], Some("second"), 2)).unwrap();
+    state.append_page(liked_response_fixture(&["one"], Some("duplicate"), 2)).unwrap();
+    state.append_page(liked_response_fixture(&[], Some("empty"), 2)).unwrap();
+    let mut alias = liked_response_fixture(&["one"], Some("alias"), 2);
+    alias.targets[0] = "second-rating".into();
+    state.append_page(alias).unwrap();
+    assert_eq!(state.counts.stalled_pages, 0);
+    for n in 1..=MAX_STALLED_LIKED_PAGES {
+        let cursor = format!("cursor{n}");
+        let page = liked_response_fixture(&["one"], Some(&cursor), 2);
+        assert_eq!(state.append_page(page).is_err(), n == MAX_STALLED_LIKED_PAGES);
+    }
+    let (page, authoritative) = state.take_snapshot(0, false).unwrap();
+    assert!(!authoritative);
+    assert_eq!(page.tracks.len(), 1);
+}
+
+#[test]
+fn liked_hydration_honors_hard_limits_without_trusting_reported_totals() {
+    let mut state = LikedHydration::default();
+    state.counts.pages = MAX_LIKED_CONTINUATIONS;
+    let page = liked_response_fixture(&["track"], Some("overflow"), usize::MAX);
+    assert!(state.append_page(page).is_err());
+    let mut state = LikedHydration::default();
+    state.counts.rpc_rows = MAX_PLAYLIST_ROWS - 1;
+    let page = liked_response_fixture(&["one", "two"], None, usize::MAX);
+    assert!(state.append_page(page).is_err());
+    assert!(state.page.is_none());
+    let last = liked_response_fixture(&["last"], Some("end"), 1);
+    assert!(state.append_page(last).is_ok());
+    assert_eq!(state.append_page(liked_response_fixture(&[], None, 1)).unwrap(), None);
+    assert_eq!(state.counts.rpc_rows, MAX_PLAYLIST_ROWS);
+}
+
+#[test]
+fn unavailable_only_pages_cannot_extend_the_sync_forever() {
+    let mut state = LikedHydration::default();
+    for index in 1..=MAX_HIDDEN_LIKED_PAGES {
+        let cursor = format!("hidden{index}");
+        let mut read = liked_response_fixture(&[], Some(&cursor), 100);
+        read.page.unavailable_count = 1;
+        assert_eq!(state.append_page(read).is_err(), index == MAX_HIDDEN_LIKED_PAGES);
+    }
 }
 
 #[test]
@@ -1774,6 +1989,9 @@ struct Deck {
     wave_curate_seq: u64,
     wave_curate_calls: Vec<CatalogCall>,
     library_seq: u64,
+    library_call: Option<CatalogCall>,
+    library_more: Option<catalog::LibraryFeed>,
+    library_stalled: u8,
     local_seq: u64,
     local_folder_revision: u64,
     local_electron_folder: Option<PathBuf>,
@@ -1781,11 +1999,15 @@ struct Deck {
     user: Option<UserInfo>,
     yt_auth_epoch: Arc<AtomicU64>,
     yt_auth_pending: bool,
+    yt_disconnected: bool,
+    yt_browser_attempt: Option<browser::LoginAttempt>,
     electron_sync_epoch: Arc<AtomicU64>,
     playlists: Vec<Playlist>,
     active_playlist_id: Option<String>,
     creating_playlist: bool,
     renaming_playlist: Option<(String, String)>,
+    playlist_changes: playlist_changes::Pending,
+    sidebar_seq: u64,
     playlist_renames_pending: HashSet<String>,
     sidebar_playlists_loading: bool,
     sidebar_overlay_anim: f32,
@@ -1839,6 +2061,7 @@ struct Deck {
     resolve_retried: bool,
     consecutive_failures: FailureStreak,
     stream_retried: Option<u64>,
+    active_origin: Option<Arc<stream_disk::Origin>>,
     retry_paused: bool,
     overrides: LocalOverrides,
     override_availability: OverrideAvailability,
@@ -1886,8 +2109,10 @@ struct Deck {
     lyrics_error: Option<String>,
     lyrics_for_id: Option<String>,
     lyrics_seq: u64,
+    lyrics_call: Option<CatalogCall>,
     comments: Option<catalog::CommentsPage>,
-    comments_loading: bool,
+    comments_call: Option<CatalogCall>,
+    comments_cursors: HashSet<String>,
     comments_error: Option<String>,
     comments_for_id: Option<String>,
     comments_seq: u64,
@@ -2027,7 +2252,7 @@ impl Deck {
         };
 
         #[cfg(windows)]
-        let quit_on_close = windows::parse_quit_on_close_flag(std::env::args());
+        let quit_on_close = (!cfg!(feature = "standalone") && release_check::restarted()) || windows::parse_quit_on_close_flag(std::env::args());
         #[cfg(not(windows))]
         let quit_on_close = false;
 
@@ -2117,6 +2342,9 @@ impl Deck {
             wave_curate_seq: 0,
             wave_curate_calls: Vec::new(),
             library_seq: 0,
+            library_call: None,
+            library_more: None,
+            library_stalled: 0,
             local_seq: 0,
             local_folder_revision: 0,
             local_electron_folder: local_library::electron_songs_folder(),
@@ -2124,11 +2352,15 @@ impl Deck {
             user: None,
             yt_auth_epoch: Arc::new(AtomicU64::new(0)),
             yt_auth_pending: true,
+            yt_disconnected: false,
+            yt_browser_attempt: None,
             electron_sync_epoch: Arc::new(AtomicU64::new(0)),
             playlists: Vec::new(),
             active_playlist_id: None,
             creating_playlist: false,
             renaming_playlist: None,
+            playlist_changes: playlist_changes::Pending::default(),
+            sidebar_seq: 0,
             playlist_renames_pending: HashSet::new(),
             sidebar_playlists_loading: false,
             sidebar_overlay_anim: 1.0,
@@ -2182,6 +2414,7 @@ impl Deck {
             resolve_retried: false,
             consecutive_failures: FailureStreak::default(),
             stream_retried: None,
+            active_origin: None,
             retry_paused: false,
             overrides,
             override_availability: OverrideAvailability::default(),
@@ -2229,8 +2462,10 @@ impl Deck {
             lyrics_error: None,
             lyrics_for_id: None,
             lyrics_seq: 0,
+            lyrics_call: None,
             comments: None,
-            comments_loading: false,
+            comments_call: None,
+            comments_cursors: HashSet::new(),
             comments_error: None,
             comments_for_id: None,
             comments_seq: 0,
@@ -2376,12 +2611,12 @@ impl Deck {
                 Task::run(rx, Message::Audio),
                 profile_writes,
                 open,
-                auth_task,
+                // Рекомендациям нужна выбранная сессия. Иначе при восстановлении очереди стартует второй клиент.
+                auth_task.chain(recs_task),
                 sync_task,
                 ya_status_task,
                 sc_check_task,
                 scan_task,
-                recs_task,
                 art_task,
             ]),
         )
@@ -2813,7 +3048,7 @@ impl Deck {
     fn startup_catalog_task<T: Send + 'static>(
         epoch: &Arc<AtomicU64>,
         read: impl FnMut(CatalogCall) -> Result<T, String> + Send + 'static,
-        finished: fn(u64, Result<T, String>) -> Message,
+        finished: impl Fn(u64, Result<T, String>) -> Message + Send + 'static,
     ) -> Task<Message> {
         let epoch = Arc::clone(epoch);
         let generation = epoch.load(Ordering::Relaxed);
@@ -2830,15 +3065,59 @@ impl Deck {
         )
     }
 
+    fn youtube_write<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(CatalogCall) -> Result<T, String> + Send + 'static,
+        finish: impl FnOnce(Result<T, String>) -> Message + Send + 'static,
+    ) -> Task<Message> {
+        let epoch = Arc::clone(&self.yt_auth_epoch);
+        let generation = epoch.load(Ordering::Relaxed);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    if epoch.load(Ordering::Relaxed) != generation {
+                        return Err(catalog::CANCELLED.into());
+                    }
+                    work(CatalogCall::new())
+                })
+                .await
+                .map_err(|_| "YouTube Music action failed".to_owned())
+                .and_then(|r| r)
+            },
+            move |result| Message::YouTubeWriteDone(generation, Box::new(finish(result))),
+        )
+    }
+
+    fn signed_out_notice(language: Language) -> &'static str {
+        match language {
+            Language::En => "Signed out locally. Shared Electron auth file was kept untouched.",
+            Language::Ru => "Локальный выход выполнен. Общий файл авторизации Electron не затронут.",
+        }
+    }
+
     fn check_auth_task(&self) -> Task<Message> {
         Self::startup_catalog_task(&self.yt_auth_epoch, catalog::load_auth, Message::AuthChecked)
     }
 
     fn invalidate_youtube_home(&mut self) {
+        self.playlist_renames_pending.clear();
+        self.playlist_changes = playlist_changes::Pending::default();
+        self.sidebar_seq = self.sidebar_seq.wrapping_add(1);
+        if let Some(call) = self.library_call.take() { call.cancel(); }
+        self.library_seq = self.library_seq.wrapping_add(1);
+        self.library_more = None;
+        self.library_stalled = 0;
+        self.discovery.reset_library_window();
+        self.discovery.library_items.clear();
+        self.discovery.library_songs.clear();
+        self.discovery.refresh_library_order();
+        self.discovery.library_loading = false;
+        self.discovery.library_error = None;
         self.cancel_stream_prefetch();
         self.discard_prepared();
         self.prefetched_targets.clear();
         self.stream_cache.clear();
+        progressive::clear();
         if let Some((_, call)) = self.home_feedback_pending.take() { call.cancel(); }
         if let Some((_, call)) = self.collection_pin_pending.take() { call.cancel(); }
         self.collection_pin_reads.cancel_all();
@@ -3034,15 +3313,17 @@ impl Deck {
         let seq = self.releases_seq;
         self.discovery.releases_loading = true;
         self.discovery.releases_error = None;
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(|| catalog::get_explore_releases(CatalogCall::new()))
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r)
-            },
-            move |res| Message::ReleasesLoaded(seq, res),
-        )
+        self.fetch_discovery_page(seq, self.yt_auth_epoch.load(Ordering::Relaxed), catalog::DiscoveryFeed::new(false))
+    }
+
+    fn fetch_discovery_page(&self, seq: u64, epoch: u64, feed: catalog::DiscoveryFeed) -> Task<Message> {
+        let mixed = feed.mixed;
+        let first = feed.first();
+        let generation = feed.generation;
+        Task::perform(async move {
+            tokio::task::spawn_blocking(move || feed.read())
+                .await.map_err(|error| error.to_string()).and_then(|r| r).map(Box::new)
+        }, move |result| Message::DiscoveryPage { seq, mixed, first, epoch, generation, result })
     }
 
     fn sync_radio_sources(&mut self) {
@@ -3200,12 +3481,9 @@ impl Deck {
         self.wave_refresh = discovery_view::WaveRefresh::start(
             &mut self.discovery.wave_stations, soundcloud_enabled, yandex_enabled,
         );
-        let mood = self.discovery.wave_mood.as_param().map(str::to_owned);
         self.discovery.wave_loading = true;
         self.discovery.wave_error = None;
-        let mut tasks = vec![wave_provider("youtube", seq, move || {
-            catalog::get_my_wave(None, mood, CatalogCall::new())
-        })];
+        let mut tasks = vec![self.fetch_discovery_page(seq, self.wave_request_auth_epoch, catalog::DiscoveryFeed::new(true))];
         if soundcloud_enabled {
             let connected = self.sc_connected;
             tasks.push(wave_provider("soundcloud", seq, move || {
@@ -3338,24 +3616,105 @@ impl Deck {
             deck.play_collection(tracks, 0, Some(wave_curate::SOURCE_ID.into())))
     }
 
-    fn fetch_library(&mut self, tab: LibraryTab) -> Task<Message> {
-        self.library_seq = self.library_seq.wrapping_add(1).max(1);
-        let seq = self.library_seq;
-        self.discovery.library_tab = tab;
-        self.discovery.library_loading = true;
-        self.discovery.library_error = None;
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    catalog::get_library(tab, Some(100), CatalogCall::new())
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r)
-            },
-            move |res| Message::LibraryLoaded(seq, tab, res),
+    fn read_sidebar_playlists(&mut self) -> Task<Message> {
+        self.sidebar_seq = self.sidebar_seq.wrapping_add(1);
+        let seq = self.sidebar_seq;
+        self.playlist_changes.sidebar = Some(Vec::new());
+        Self::startup_catalog_task(
+            &self.yt_auth_epoch, catalog::get_playlists,
+            move |generation, res| Message::PlaylistsLoaded(generation, seq, res),
         )
     }
+
+    fn apply_playlist_change(&mut self, change: playlist_changes::Change) {
+        change.sidebar(&mut self.playlists);
+        if let Some(changes) = &mut self.playlist_changes.sidebar {
+            changes.push(change.clone());
+        }
+        if self.discovery.library_view_tab == discovery_view::LibraryViewTab::Playlists {
+            if !self.discovery.library_items.is_empty()
+                || (self.page == Page::Library && self.library_call.is_none() && self.discovery.library_error.is_none())
+            {
+                change.library(&mut self.discovery.library_items);
+                self.discovery.refresh_library_order();
+            }
+            if self.library_call.is_some() || self.library_more.is_some() {
+                self.playlist_changes.library.push(change);
+            }
+        }
+    }
+
+    fn fetch_library(&mut self, tab: discovery_view::LibraryViewTab) -> Task<Message> {
+        use catalog::LibraryList as List;
+        use discovery_view::LibraryViewTab as Tab;
+        if let Some(previous) = self.library_call.take() {
+            previous.cancel();
+        }
+        self.playlist_changes.library.clear();
+        self.library_more = None;
+        self.library_stalled = 0;
+        self.library_seq = self.library_seq.wrapping_add(1).max(1);
+        self.discovery.reset_library_window();
+        if self.discovery.library_view_tab != tab {
+            self.discovery.library_items.clear();
+            self.discovery.library_songs.clear();
+        }
+        self.discovery.library_view_tab = tab;
+        self.discovery.refresh_library_order();
+        let list = match tab {
+            Tab::Playlists => List::Cards(LibraryTab::Playlists),
+            Tab::Albums => List::Cards(LibraryTab::Albums),
+            Tab::Artists => List::Cards(LibraryTab::Artists),
+            Tab::Songs => List::Songs,
+            Tab::Subscriptions => List::Subscriptions,
+        };
+        self.fetch_library_page(catalog::LibraryFeed::new(list), false)
+    }
+
+    fn fetch_library_page(&mut self, feed: catalog::LibraryFeed, append: bool) -> Task<Message> {
+        let call = CatalogCall::new();
+        self.library_call = Some(call.clone());
+        self.discovery.library_loading = !append || self.discovery.library_count() == 0;
+        self.discovery.library_error = None;
+        let seq = self.library_seq;
+        let epoch = self.yt_auth_epoch.load(Ordering::Relaxed);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || feed.read(call))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|result| result)
+                    .map(Box::new)
+            },
+            move |result| Message::LibraryLoaded {
+                seq,
+                epoch,
+                append,
+                result,
+            },
+        )
+    }
+
+    fn more_library(&mut self, retry: bool) -> Task<Message> {
+        if self.page != Page::Library
+            || self.library_call.is_some()
+            || (!retry
+                && (self.discovery.library_error.is_some()
+                    || !self.discovery.library_near_end(self.width, self.height)))
+        {
+            return Task::none();
+        }
+        let Some(feed) = self.library_more.as_ref() else {
+            return Task::none();
+        };
+        if !feed.current() {
+            self.discovery.library_songs.clear();
+            self.discovery.library_items.clear();
+            return self.fetch_library(self.discovery.library_view_tab);
+        }
+        self.fetch_library_page(feed.clone(), true)
+    }
+
 
     fn start_local_scan(&mut self, folder: Option<PathBuf>) -> Task<Message> {
         self.local_seq = self.local_seq.wrapping_add(1).max(1);
@@ -3391,6 +3750,12 @@ impl Deck {
     }
 
     fn stop_yandex_stream(&mut self) {
+        if self.next_stream_prefetch.as_ref().is_some_and(|job| yandex_collection::is_yandex_id(&job.target)) {
+            self.cancel_stream_prefetch();
+        }
+        if self.prepared_target.as_deref().is_some_and(yandex_collection::is_yandex_id) { self.discard_prepared(); }
+        self.prefetched_targets.retain(|id| !yandex_collection::is_yandex_id(id));
+        self.stream_cache.clear_yandex();
         if self.yandex_station_call.is_some() { self.cancel_wave_start(); }
         self.leave_yandex_station(true);
         if self.track().is_some_and(|track| track.needs_catalog() && yandex_collection::is_yandex_id(&track.id))
@@ -3568,8 +3933,30 @@ impl Deck {
         Task::batch(jobs)
     }
 
+    fn lyrics_panel_is_open(&self) -> bool {
+        self.right_panel_visible && self.right_panel == RightPanel::Lyrics
+            && self.lyrics_mode != lyrics_view::LyricsMode::Comments
+    }
+
+    fn cancel_lyrics_request(&mut self) {
+        if let Some(call) = self.lyrics_call.take() {
+            call.cancel();
+            self.lyrics_seq = self.lyrics_seq.wrapping_add(1).max(1);
+            self.lyrics_for_id = None;
+            // При закрытии оставляем прежний кадр до конца анимации панели.
+            self.lyrics_loading = !self.right_panel_visible;
+        }
+    }
+
     fn fetch_lyrics(&mut self, force: bool) -> Task<Message> {
+        if !self.right_panel_visible || self.right_panel != RightPanel::Lyrics {
+            return Task::none();
+        }
+        if self.lyrics_mode == lyrics_view::LyricsMode::Comments {
+            return self.fetch_comments(None, force);
+        }
         let Some(track) = self.track() else {
+            self.cancel_lyrics_request();
             self.lyrics = None;
             self.lyrics_loading = false;
             self.lyrics_error = None;
@@ -3580,9 +3967,15 @@ impl Deck {
         let catalog_id = track.needs_catalog().then(|| track.id.clone());
         let title = track.title.clone();
         let artist = track.artist.clone();
+        let duration = seek::display_duration(None, track.duration.as_deref())
+            .filter(|seconds| *seconds <= f64::from(u32::MAX))
+            .map(|seconds| seconds as u32);
         if !force && self.lyrics_for_id.as_deref() == Some(track_id.as_str()) {
             return Task::none();
         }
+        self.cancel_lyrics_request();
+        let call = CatalogCall::new();
+        self.lyrics_call = Some(call.clone());
         self.lyrics_for_id = Some(track_id.clone());
         self.lyrics_seq = self.lyrics_seq.wrapping_add(1).max(1);
         let seq = self.lyrics_seq;
@@ -3592,7 +3985,7 @@ impl Deck {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    catalog::get_lyrics(catalog_id, title, artist, CatalogCall::new())
+                    catalog::get_lyrics(catalog_id, title, artist, duration, call)
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -3602,41 +3995,47 @@ impl Deck {
         )
     }
 
+    fn reset_comments(&mut self) {
+        if let Some(call) = self.comments_call.take() {
+            call.cancel();
+        }
+        self.comments = None;
+        self.comments_error = None;
+        self.comments_for_id = None;
+        self.comments_cursors.clear();
+        self.lyrics_desc_expanded = false;
+    }
+
     fn fetch_comments(&mut self, continuation: Option<String>, force: bool) -> Task<Message> {
-        let Some((track_id, needs_catalog)) = self
-            .track()
-            .map(|t| (t.id.clone(), t.needs_catalog()))
-        else {
-            self.comments = None;
-            self.comments_loading = false;
-            self.comments_error = None;
-            self.comments_for_id = None;
+        let Some(track_id) = self.track().filter(|t| t.needs_catalog()).map(|t| t.id.clone()) else {
+            self.reset_comments();
             return Task::none();
         };
-        if !needs_catalog {
-            self.comments = None;
-            self.comments_loading = false;
-            self.comments_error = None;
-            self.comments_for_id = Some(track_id);
-            return Task::none();
-        }
         let append = continuation.is_some();
-        if !force && !append && self.comments_for_id.as_deref() == Some(track_id.as_str()) {
-            return Task::none();
+        let same_track = self.comments_for_id.as_deref() == Some(track_id.as_str());
+        if append {
+            if !same_track || self.comments_call.is_some()
+                || self.comments.as_ref().and_then(|p| p.continuation.as_ref()) != continuation.as_ref()
+            {
+                return Task::none();
+            }
+        } else {
+            if same_track && (!force || self.comments_call.is_some()) {
+                return Task::none();
+            }
+            self.reset_comments();
+            self.comments_for_id = Some(track_id.clone());
         }
-        self.comments_for_id = Some(track_id.clone());
         self.comments_seq = self.comments_seq.wrapping_add(1).max(1);
         let seq = self.comments_seq;
-        if !append {
-            self.comments = None;
-        }
-        self.comments_loading = true;
+        let call = CatalogCall::new();
+        self.comments_call = Some(call.clone());
         self.comments_error = None;
         let vid = track_id.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    catalog::get_comments(vid, continuation, CatalogCall::new())
+                    catalog::get_comments(vid, continuation, call)
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -3704,12 +4103,15 @@ impl Deck {
 
     fn soundcloud_default_browser_task() -> Task<Message> {
         Task::perform(async {
-            tokio::task::spawn_blocking(browser::choices).await.unwrap_or((browser::DefaultChoice::Unavailable, None))
+            tokio::task::spawn_blocking(|| {
+                sc_oauth::enabled();
+                browser::choices()
+            }).await.unwrap_or((browser::DefaultChoice::Unavailable, None))
         }, Message::SoundCloudDefaultBrowser)
     }
 
     fn sc_uses_external_browser(&self) -> bool {
-        self.prefs.sc_browser.as_deref().map_or_else(
+        !sc_oauth::enabled() && self.prefs.sc_browser.as_deref().map_or_else(
             || self.sc_default_browser.is_some_and(browser::DefaultChoice::external),
             browser::external,
         )
@@ -3754,6 +4156,9 @@ impl Deck {
                     };
                     if attempt.cancelled() { return Err(SignInIssue::Closed); }
                     match route {
+                        browser::Route::Integrated(Some(path)) | browser::Route::External(path)
+                            if !scripted && sc_oauth::enabled() => sc_oauth::login(&path, &attempt).map(Some),
+                        _ if sc_oauth::enabled() => Err(SignInIssue::Browser),
                         browser::Route::Integrated(path) => catalog::sc_browser_login(path, bounds, &attempt.call).map(Some),
                         browser::Route::External(path) if scripted || browser::open_site(path.clone()) => Ok(None),
                         _ => Err(SignInIssue::Browser),
@@ -3788,7 +4193,7 @@ impl Deck {
                             Ok(status) => status,
                             Err(error) => {
                                 // Сбой проверки профиля после входа не должен терять браузерную сессию.
-                                if browser_sign_in && error != sc_auth::UNAUTHORIZED && sc_auth::token().is_none() {
+                                if browser_sign_in && session.oauth.is_none() && error != sc_auth::UNAUTHORIZED && sc_auth::token().is_none() {
                                     if attempt.as_ref().is_some_and(|attempt| !attempt.begin_save()) {
                                         return Err(SignInIssue::Closed);
                                     }
@@ -4280,7 +4685,16 @@ impl Deck {
                 }
             }
             Page::Library => {
-                for item in self.discovery.library_items.iter().take(24) {
+                let range = self.discovery.library_range(self.width, self.height);
+                let songs = self.discovery.library_view_tab == discovery_view::LibraryViewTab::Songs;
+                for i in range.clone().filter(|_| songs) {
+                    let song = &self.discovery.library_songs[self.discovery.library_index(i)];
+                    if !request!(entity_state::Artwork::track(&song.track)) {
+                        return Task::batch(jobs);
+                    }
+                }
+                for i in range.filter(|_| !songs) {
+                    let item = &self.discovery.library_items[self.discovery.library_index(i)];
                     if item.item_type == "artist" {
                         let key = format!("artist-circle:{}", item.id);
                         if !request_sized(&key, item.thumb_url.as_deref(), None, true, false, tile) {
@@ -4520,6 +4934,9 @@ impl Deck {
         if !self.queue.select(id) {
             return Task::none();
         }
+        if self.lyrics_for_id.as_deref() != self.track().map(|track| track.id.as_str()) {
+            self.cancel_lyrics_request();
+        }
         self.consecutive_failures = failures;
         self.finish_yandex_station_track(false);
         self.clear_yandex_station_advance();
@@ -4554,6 +4971,7 @@ impl Deck {
         }
         self.resolve_retried = false;
         self.stream_retried = None;
+        self.active_origin = None;
         self.retry_paused = false;
         self.ambient_source_revision = self.ambient_source_revision.wrapping_add(1);
         self.save_listening();
@@ -4581,6 +4999,9 @@ impl Deck {
         let gen = self.generation;
         self.transport.send(Command::Switch(gen, self.seek_nonce));
         let stream = self.resolve(false);
+        if self.pending_generation.is_none() {
+            self.keep_forward_prefetch();
+        }
         // Не строим снимок тысяч строк до выдачи звука или на каждом быстром переключении.
         // При закрытии save_profile всегда сохраняет последнее состояние без задержки.
         let save_queue = if self.qa.is_none() {
@@ -4595,16 +5016,12 @@ impl Deck {
                 self.lyrics_for_id = None;
                 self.fetch_comments(None, false)
             } else {
-                self.comments_for_id = None;
-                self.comments = None;
-                self.comments_error = None;
+                self.reset_comments();
                 self.fetch_lyrics(false)
             }
         } else {
             self.lyrics_for_id = None;
-            self.comments_for_id = None;
-            self.comments = None;
-            self.comments_error = None;
+            self.reset_comments();
             Task::none()
         };
         let recs_task = self.fetch_recommendations(false);
@@ -4686,6 +5103,7 @@ impl Deck {
     }
 
     fn load_stream(&mut self, generation: u64, stream: ResolvedStream) {
+        self.active_origin = stream.origin;
         if let Some(probe) = self.qa.as_mut().and_then(|qa| qa.playback_probe.as_mut())
             .filter(|p| p.generation == generation && p.first_audio_ms.is_none() && !p.rejected)
         {
@@ -4693,6 +5111,7 @@ impl Deck {
         }
         let _ = self.finish_wave_start(WaveStartPhase::Playback(generation));
         self.transport.send(Command::Loudness(generation, stream.loudness));
+        self.transport.send(Command::RepeatOne(self.repeat_one_enabled()));
         self.transport.send(Command::Load(generation, stream.url, self.position, !self.retry_paused, self.duration));
     }
 
@@ -4715,6 +5134,10 @@ impl Deck {
         }
     }
 
+    fn remaining_playback(&self) -> Option<f64> {
+        self.duration.filter(|&d| d > 0.0).map(|d| d - self.position)
+    }
+
     fn prepare_transition(&mut self) {
         let ending = self.duration.is_some_and(|d| d - self.position <= 5.0);
         if self.queue.is_shuffled() || self.queue.repeat() == Repeat::One || self.loop_range.is_some() {
@@ -4723,7 +5146,14 @@ impl Deck {
         }
         let Some(next) = self.nearby_tracks()[0].filter(|next| self.track().is_none_or(|t| t.id != next.id))
         else { self.discard_prepared(); return; };
-        if !ending && self.prepared_target.as_deref() == Some(&next.id) { return; }
+        let short_link = yandex_collection::is_yandex_id(&next.id)
+            && next.needs_catalog() && self.overrides.binding(&next.id).is_none();
+        if short_link && !yandex_prefetch_due(0, self.remaining_playback()) {
+            self.discard_prepared();
+            return;
+        }
+        if !ending && self.prepared_target.as_deref() == Some(&next.id)
+            && (!short_link || self.stream_cache.contains_fresh(&next.id)) { return; }
         // Транспорт повторно проверяет срок и состояние подготовленного декодера.
         // В частности, пауза могла продлиться дольше срока его хранения.
         let source = if let Some(path) = &next.local {
@@ -4753,14 +5183,19 @@ impl Deck {
             && (self.qa.is_none() || std::env::var("GOYMUSIC_QA_PREFETCH").as_deref() == Ok("1"))
     }
 
+    fn youtube_prefetch_ready(&self) -> bool {
+        !self.yt_auth_pending && (self.user.is_some() || (self.yt_disconnected && stream_disk::enabled()))
+    }
+
     fn can_prefetch_stream(&self, track: &Track) -> bool {
         track.needs_catalog() && self.track().is_none_or(|current| current.id != track.id)
             && self.overrides.binding(&track.id).is_none() && !self.stream_cache.contains_fresh(&track.id)
-            && !yandex_collection::is_yandex_id(&track.id)
-            && if sc_likes::is_track_id(&track.id) {
+            && if yandex_collection::is_yandex_id(&track.id) {
+                self.yandex_ready() && yandex_collection::track_id(&track.id).is_some()
+            } else if sc_likes::is_track_id(&track.id) {
                 self.sc_connected && self.prefs.soundcloud_enabled
             } else {
-                !self.yt_auth_pending && self.user.is_some() && catalog::youtube_video_id(&track.id)
+                self.youtube_prefetch_ready() && catalog::youtube_video_id(&track.id)
             }
     }
 
@@ -4831,8 +5266,12 @@ impl Deck {
             return Task::none();
         }
         let nearby = if self.phase == Phase::Playing && self.loop_range.is_none() && self.queue.repeat() != Repeat::One {
-            self.nearby_tracks().map(|track| track.filter(|track| self.can_prefetch_stream(track)
-                && !self.prefetched_targets.contains(&track.id)))
+            let nearby = self.nearby_tracks();
+            let remaining = self.remaining_playback();
+            std::array::from_fn(|index| nearby[index].filter(|track| {
+                (!yandex_collection::is_yandex_id(&track.id) || yandex_prefetch_due(index, remaining))
+                    && self.can_prefetch_stream(track) && !self.prefetched_targets.contains(&track.id)
+            }))
         } else {
             [None; 3]
         };
@@ -4844,6 +5283,7 @@ impl Deck {
         let track = track.into_owned();
         if !self.remote_resolves.start_prefetch() { return Task::none(); }
         let target = track.id.clone();
+        let guest = self.user.is_none();
         if kind == Hover {
             if let Some(hover) = &mut self.stream_hover { hover.started = true; }
         } else {
@@ -4865,10 +5305,10 @@ impl Deck {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    if sc_likes::is_track_id(&target) {
-                        catalog::resolve_with_options(track, false, &call)
+                    if sc_likes::is_track_id(&target) || yandex_collection::is_yandex_id(&target) {
+                        catalog::resolve_with_options(track, false, None, &call)
                     } else {
-                        catalog::prefetch_youtube(target, &call)
+                        catalog::prefetch_youtube(target, guest, &call)
                     }
                 })
                     .await.ok().and_then(Result::ok)
@@ -4895,18 +5335,47 @@ impl Deck {
 
     fn prefetch_session_matches(&self, job: &NextStreamPrefetch) -> bool {
         !job.cancelled && !self.clearing_cache && job.cache_epoch == self.cache_epoch
-            && if sc_likes::is_track_id(&job.target) {
+            && if yandex_collection::is_yandex_id(&job.target) {
+                self.yandex_ready()
+            } else if sc_likes::is_track_id(&job.target) {
                 self.sc_connected && self.prefs.soundcloud_enabled
             } else {
-                !self.yt_auth_pending && self.user.is_some() && job.auth_epoch == self.yt_auth_epoch.load(Ordering::Relaxed)
+                self.youtube_prefetch_ready() && job.auth_epoch == self.yt_auth_epoch.load(Ordering::Relaxed)
             }
+    }
+
+    fn keep_forward_prefetch(&mut self) {
+        let Some(job) = &self.next_stream_prefetch else { return };
+        if job.requested_by.is_some() || job.kind == StreamPrefetchKind::Hover
+            || job.generation.checked_add(1) != Some(self.generation)
+            || self.queue.repeat() == Repeat::One || self.loop_range.is_some()
+            || yandex_collection::is_yandex_id(&job.target) || !self.prefetch_session_matches(job)
+        {
+            return;
+        }
+
+        // При старте из кеша второй трек впереди мог стать ближайшим. Сохраняем
+        // уже начатый запрос только пока он остается первым нужным по ходу очереди.
+        let [next, _, second] = self.nearby_tracks();
+        let wanted = |track: &&Track| self.can_prefetch_stream(track);
+        let Some(kind) = forward_prefetch_kind(
+            &job.target,
+            next.filter(wanted).map(|t| t.id.as_str()),
+            second.filter(wanted).map(|t| t.id.as_str()),
+        ) else { return };
+
+        let job = self.next_stream_prefetch.as_mut().unwrap();
+        job.kind = kind;
+        job.generation = self.generation;
+        self.prefetched_targets.push(job.target.clone());
     }
 
     fn stream_prefetch_is_current(&self, job: &NextStreamPrefetch) -> bool {
         self.prefetch_session_matches(job) && match job.requested_by {
             Some(gen) => self.generation == gen && self.pending_generation == Some(gen)
                 && self.track().is_some_and(|track| track.id == job.target),
-            None => self.generation == job.generation && (job.kind == StreamPrefetchKind::Hover || self.ready()),
+            None => self.generation == job.generation && (job.kind == StreamPrefetchKind::Hover
+                || self.ready() || (self.phase == Phase::Loading && self.pending_generation.is_none())),
         }
     }
 
@@ -4949,7 +5418,7 @@ impl Deck {
             self.fail(tr(self.prefs.appearance.language, "settings.sc_required").into());
             return Task::none();
         }
-        if !yandex && !skip_fast && track.needs_catalog() {
+        if !skip_fast && track.needs_catalog() {
             if let Some(cached) = self.stream_cache.get(&track.id) {
                 self.pending_generation = None;
                 self.load_stream(gen, cached);
@@ -4987,9 +5456,17 @@ impl Deck {
         let cache_epoch = self.cache_epoch;
         let auth_epoch = self.yt_auth_epoch.load(Ordering::Relaxed);
         let sc_epoch = self.sc_likes.account_epoch;
+        let failed = if skip_fast { self.active_origin.take() } else { None };
+        let primer = (cfg!(windows) && remote && !yandex && !soundcloud && !skip_fast
+            && !self.clearing_cache && !self.yt_auth_pending && self.position == 0.0 && !self.retry_paused)
+            .then(|| self.transport.selection_primer(gen));
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || catalog::resolve_with_options(track, skip_fast, &call))
+                tokio::task::spawn_blocking(move || {
+                    let stream = catalog::resolve_with_options(track, skip_fast, failed.as_deref(), &call)?;
+                    if let Some(prime) = primer { prime(&stream); }
+                    Ok(stream)
+                })
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|r| r)
@@ -5006,7 +5483,7 @@ impl Deck {
             self.cancel_stream_prefetch();
         }
         if self.stream_retried == Some(gen) { return None; }
-        // Повтор всегда обходит оба кеша, включая отказ нового HLS до первого звука.
+        // Отказавший адрес больше не используем. Предзагрузка могла уже сохранить новый.
         self.stream_retried = Some(gen);
         let skip_fast = true;
         if self.phase != Phase::Loading { self.retry_paused = self.phase == Phase::Paused; }
@@ -5066,10 +5543,14 @@ impl Deck {
             self.discovery.history_rows_changed();
         }
 
-        if self.qa.is_none() && source == Some("youtube") {
+        if self.qa.is_none() && source == Some("youtube") && !self.yt_disconnected && !self.yt_auth_pending {
             let vid = track.id;
+            let epoch = Arc::clone(&self.yt_auth_epoch);
+            let generation = epoch.load(Ordering::Relaxed);
             std::thread::spawn(move || {
-                let _ = catalog::add_history_item(vid, CatalogCall::new());
+                if epoch.load(Ordering::Relaxed) == generation {
+                    let _ = catalog::add_history_item(vid, CatalogCall::new());
+                }
             });
         }
         true
@@ -5103,8 +5584,18 @@ impl Deck {
     fn play_discovery_rows(
         &mut self, rows: Option<Vec<EntityTrack>>, selected: Option<usize>, source: Option<&str>,
     ) -> Task<Message> {
-        let items = rows.as_deref().unwrap_or(&self.discovery.library_songs);
-        let Some((filtered, start)) = playable_rows(items, selected, |track| self.playable_source(track)) else {
+        let playable = |track: &Track| self.playable_source(track);
+        let plan = if let Some(items) = rows.as_deref() {
+            playable_rows(items, selected, playable)
+        } else {
+            let indices = 0..self.discovery.library_songs.len();
+            playable_rows(
+                indices.map(|i| &self.discovery.library_songs[self.discovery.library_index(i)]),
+                selected,
+                playable,
+            )
+        };
+        let Some((filtered, start)) = plan else {
             return Task::none();
         };
         if selected.is_some() && self.collection_matches_queue(filtered.iter().map(|row| &row.track), source) {
@@ -5482,6 +5973,9 @@ impl Deck {
     }
 
     fn load_entity(&mut self, request: entity_state::Request) -> Task<Message> {
+        if let Some(response) = disconnected_liked_response(self.yt_disconnected, &request) {
+            return Task::done(Message::EntityLoaded(response));
+        }
         let identity = request.identity();
         if let entity_state::Request::LikedSongs { continuation: None, refresh, .. } = &request {
             if let Some((_, snapshot, authoritative)) = self.liked_hydration.cached() {
@@ -5595,7 +6089,9 @@ impl Deck {
                 liked_mirror::append(&files.partial, delta)
             });
         } else {
-            let progress = liked_mirror::Progress { cursor: cursor.to_owned(), pages: state.counts.pages,
+            let progress = liked_mirror::Progress {
+                native_browse: state.call.as_ref().is_some_and(CatalogCall::native_liked_cursor),
+                cursor: cursor.to_owned(), pages: state.counts.pages,
                 targets: Vec::new(), rpc_rows: state.counts.rpc_rows };
             let stamp = liked_mirror::Stamp { head: head.clone(), checked: now_secs(), count };
             let saved = liked_mirror::Saved { authoritative: false, page: page.clone(), stamp: Some(stamp),
@@ -5624,6 +6120,7 @@ impl Deck {
     }
 
     fn refresh_liked_library(&mut self) -> Task<Message> {
+        if let Some(call) = self.liked_hydration.supplement.take() { call.cancel(); }
         self.liked_hydration.head = None;
         self.liked_hydration.resumed = false;
         self.liked_hydration.page = None;
@@ -5655,7 +6152,10 @@ impl Deck {
         if generation != self.yt_auth_epoch.load(Ordering::Relaxed) || self.liked_hydration.call.is_none() {
             return Task::none();
         }
-        if result.is_err() && self.liked_hydration.resumed {
+        // Только неверный сохраненный курсор требует нового обхода. Сетевой сбой оставляет прогресс.
+        if std::mem::take(&mut self.liked_hydration.resumed)
+            && result.as_ref().is_err_and(|reason| reason == catalog::INVALID_LIKED_CURSOR)
+        {
             self.forget_youtube_progress();
             return self.refresh_liked_library();
         }
@@ -5774,12 +6274,16 @@ impl Deck {
                 self.liked_hydration.counts.unique_targets + self.liked_hydration.counts.unavailable < total)
             {
                 let base = Arc::downgrade(&merged);
-                let mut known = Vec::with_capacity(merged.tracks.len() + self.liked_hydration.aliases.len());
-                known.extend(merged.tracks.iter().map(|t| t.track.id.clone()));
-                known.extend(self.liked_hydration.aliases.iter().map(|(_, target)| target.clone()));
+                let snapshot = Arc::clone(&merged);
+                let mut known: Vec<_> = self.liked_hydration.aliases.iter().map(|(_, target)| target.clone()).collect();
+                let call = CatalogCall::new();
+                self.liked_hydration.supplement = Some(call.clone());
                 Task::perform(async move {
-                    tokio::task::spawn_blocking(move || catalog::library_confirmed_likes(known))
-                        .await.ok().and_then(Result::ok).unwrap_or_default()
+                    tokio::task::spawn_blocking(move || {
+                        known.extend(snapshot.tracks.iter().map(|t| t.track.id.clone()));
+                        drop(snapshot);
+                        catalog::library_confirmed_likes(known, &call)
+                    }).await.ok().and_then(Result::ok).unwrap_or_default()
                 }, move |rows| Message::LibraryLikesChecked(generation, base.clone(), rows))
             } else { Task::none() };
             return Task::batch([self.reply_recovered_likes(merged), supplement]);
@@ -5984,7 +6488,7 @@ impl Deck {
             RightPanel::Queue => self.recommendations_loading || (self.focused && self.motion
                 && (self.liked_index.has_pending_ratings() || self.sc_likes.has_pending_ratings())),
             RightPanel::Lyrics if self.track().is_none() => false,
-            RightPanel::Lyrics if self.lyrics_mode == lyrics_view::LyricsMode::Comments => self.comments_loading,
+            RightPanel::Lyrics if self.lyrics_mode == lyrics_view::LyricsMode::Comments => self.comments_call.is_some(),
             RightPanel::Lyrics => self.lyrics_loading,
         };
         let loading_any = self.phase == Phase::Loading || self.seeking
@@ -6126,6 +6630,8 @@ impl Deck {
                 Phase::Failed => "failed", _ => "idle",
             },
             "generation": self.generation,
+            "gapless_repeats": self.qa.as_ref().map(|qa| qa.gapless_repeats),
+            "repeat_one": self.repeat_one_enabled(),
             "position": self.position,
             "probe": self.qa.as_ref().and_then(|qa| qa.playback_probe.as_ref()).map(|p| serde_json::json!({
                 "generation": p.generation, "first_audio_ms": p.first_audio_ms, "loopback": p.loopback,
@@ -6456,6 +6962,7 @@ impl Deck {
 
     fn shutdown_cleanup(&mut self) {
         if let Some(job) = self.update_job.take() { job.cancel(); }
+        self.cancel_lyrics_request();
         #[cfg(windows)]
         if self.handoff_window_registered {
             if let Some(root) = queue_root() {
@@ -6803,16 +7310,9 @@ impl Deck {
         self.discovery.creating_playlist = false;
         self.discovery.new_playlist_title.clear();
         let display_title = trimmed.clone();
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    catalog::create_playlist(trimmed, CatalogCall::new())
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r)
-            },
-            move |result| Message::PlaylistCreated(display_title.clone(), result),
+        self.youtube_write(
+            move |call| catalog::create_playlist(trimmed, call),
+            move |result| Message::PlaylistCreated(display_title, result),
         )
     }
 
@@ -6914,6 +7414,7 @@ impl Deck {
                 let track = Track::from_saved_catalog(id, "QA".into(), "YouTube".into());
                 self.qa_play_track(Some(Message::PlaySingle(track)))
             }
+            QaCommand::CycleRepeat => self.update(Message::CycleRepeat),
             QaCommand::PlayLocal(index) => {
                 let action = self.discovery.local_tracks.get(index).map(|track|
                     Message::Discovery(discovery_view::Message::PlayLocal(index, track.id.clone())));
@@ -7142,6 +7643,11 @@ impl Deck {
         CenterPage { page: self.page, instance: self.page_instance, entity: self.entity.route() }
     }
 
+    fn repeat_one_enabled(&self) -> bool {
+        self.queue.repeat() == Repeat::One && self.loop_range.is_none()
+            && self.wave_start.is_none() && !self.discovery.wave_curate_building
+    }
+
     fn update(&mut self, msg: Message) -> Task<Message> {
         if matches!(&msg, Message::Tab(_) | Message::EscapeOverlay { .. }
             | Message::Entity(entity_view::Message::SheetFromKeyboard(_)))
@@ -7162,7 +7668,17 @@ impl Deck {
         if back && self.route_slide.is_some_and(RouteSlide::closing_artist_sheet) {
             return Task::none();
         }
+        let lyrics_were_open = self.lyrics_panel_is_open();
+        let repeat_one = self.repeat_one_enabled();
         let mut task = self.handle_message(msg);
+        if repeat_one != self.repeat_one_enabled() {
+            self.transport.send(Command::RepeatOne(self.repeat_one_enabled()));
+        }
+        match (lyrics_were_open, self.lyrics_panel_is_open()) {
+            (true, false) => self.cancel_lyrics_request(),
+            (false, true) => task = Task::batch([task, self.fetch_lyrics(false)]),
+            _ => {}
+        }
         if self.next_stream_prefetch.as_ref().is_some_and(|job| !job.cancelled && !self.stream_prefetch_is_current(job)) {
             self.cancel_stream_prefetch();
         }
@@ -7213,6 +7729,11 @@ impl Deck {
 
     fn handle_message(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::YouTubeWriteDone(generation, result) => {
+                if generation == self.yt_auth_epoch.load(Ordering::Relaxed) {
+                    return self.handle_message(*result);
+                }
+            }
             Message::CheckHandoffLink => {
                 #[cfg(windows)]
                 if self.handoff_window_registered && windows::handoff_link_signaled(self.native_hwnd) {
@@ -7279,9 +7800,12 @@ impl Deck {
                         }
                     }
                     Page::Library => {
-                        if self.discovery.library_items.is_empty() && !self.discovery.library_loading
+                        if self.discovery.library_items.is_empty() && self.discovery.library_songs.is_empty()
+                            && !self.discovery.library_loading
                         {
-                            tasks.push(self.fetch_library(self.discovery.library_tab));
+                            tasks.push(self.fetch_library(self.discovery.library_view_tab));
+                        } else {
+                            tasks.push(self.more_library(false));
                         }
                     }
                     Page::LikedSongs => {
@@ -7396,10 +7920,12 @@ impl Deck {
                     return Task::none();
                 }
                 self.clearing_cache = true;
+                self.transport.send(Command::CancelSelection);
                 self.cache_epoch = self.cache_epoch.wrapping_add(1);
                 self.discard_prepared();
                 self.prefetched_targets.clear();
                 self.stream_cache.clear();
+                progressive::clear();
                 self.search.clear_response_cache();
                 self.close_context_menu();
                 self.show_toast(ui::ToastKind::Info, match self.prefs.appearance.language {
@@ -7448,7 +7974,7 @@ impl Deck {
                         self.discovery.update_materialized_history(|| project_history(&self.history_store));
                         self.fetch_pictures()
                     }
-                    Page::Library => self.fetch_library(self.discovery.library_tab),
+                    Page::Library => self.fetch_library(self.discovery.library_view_tab),
                     Page::Local => {
                         let folder = self.discovery.local_folder.clone();
                         self.start_local_scan(folder)
@@ -7623,16 +8149,9 @@ impl Deck {
                     .unwrap_or_default();
                 let pid = playlist_id.clone();
                 let tid = track_id.clone();
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            catalog::add_playlist_items(pid, tid, CatalogCall::new())
-                        })
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r)
-                    },
-                    move |res| Message::PlaylistItemAdded(pl_title.clone(), res),
+                return self.youtube_write(
+                    move |call| catalog::add_playlist_items(pid, tid, call),
+                    move |res| Message::PlaylistItemAdded(pl_title, res),
                 );
             }
             Message::PlaylistItemAdded(title, res) => match res {
@@ -7676,16 +8195,9 @@ impl Deck {
                     && self.playlists.iter().any(|p| p.id == id && p.owned);
                 if is_owned {
                     let id_call = id.clone();
-                    return Task::perform(
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                catalog::delete_playlist(id_call, CatalogCall::new())
-                            })
-                            .await
-                            .map_err(|e| e.to_string())
-                            .and_then(|r| r)
-                        },
-                        move |res| Message::PlaylistDeleted(id.clone(), res),
+                    return self.youtube_write(
+                        move |call| catalog::delete_playlist(id_call, call),
+                        move |res| Message::PlaylistDeleted(id, res),
                     );
                 }
             }
@@ -7752,18 +8264,6 @@ impl Deck {
                     self.show_toast(ui::ToastKind::Error, err);
                 }
             },
-            Message::LibrarySongsLoaded(seq, res) => {
-                if seq != self.library_seq { return Task::none(); }
-                self.discovery.library_loading = false;
-                match res {
-                    Ok(page) => {
-                        self.discovery.library_error = None;
-                        self.discovery.library_songs = page.tracks;
-                        return self.fetch_pictures();
-                    }
-                    Err(err) => self.discovery.library_error = Some(err),
-                }
-            }
             Message::TitleSearchArrow { down, captured } => {
                 if self.browser_picker.is_some() { return self.focus_browser(down, false); }
                 if !self.background_shortcuts_enabled() {
@@ -8073,16 +8573,9 @@ impl Deck {
                     return Task::none();
                 }
                 let cid = channel_id.clone();
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            catalog::subscribe_artist(cid, subscribe, CatalogCall::new())
-                        })
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r)
-                    },
-                    move |res| Message::SubscribeDone(channel_id.clone(), subscribe, res),
+                return self.youtube_write(
+                    move |call| catalog::subscribe_artist(cid, subscribe, call),
+                    move |res| Message::SubscribeDone(channel_id, subscribe, res),
                 );
             }
             Message::Entity(entity_view::Message::ToggleLikedReverse) => {
@@ -8121,16 +8614,9 @@ impl Deck {
                         self.entity.set_album_like_status(&album_id, next_str);
                         self.revision += 1;
                         let aid_msg = album_id;
-                        return Task::perform(
-                            async move {
-                                tokio::task::spawn_blocking(move || {
-                                    catalog::rate_playlist(playlist_id, next, CatalogCall::new())
-                                })
-                                .await
-                                .map_err(|e| e.to_string())
-                                .and_then(|r| r)
-                            },
-                            move |res| Message::AlbumRated(aid_msg.clone(), prev_status.clone(), res),
+                        return self.youtube_write(
+                            move |call| catalog::rate_playlist(playlist_id, next, call),
+                            move |res| Message::AlbumRated(aid_msg, prev_status, res),
                         );
                     }
                 }
@@ -8427,16 +8913,9 @@ impl Deck {
                     if pl.owned && catalog::renamable_playlist_id(&pl.id) {
                         let id = pl.id.clone();
                         let id_call = id.clone();
-                        return Task::perform(
-                            async move {
-                                tokio::task::spawn_blocking(move || {
-                                    catalog::delete_playlist(id_call, CatalogCall::new())
-                                })
-                                .await
-                                .map_err(|e| e.to_string())
-                                .and_then(|r| r)
-                            },
-                            move |res| Message::PlaylistDeleted(id.clone(), res),
+                        return self.youtube_write(
+                            move |call| catalog::delete_playlist(id_call, call),
+                            move |res| Message::PlaylistDeleted(id, res),
                         );
                     }
                 }
@@ -9181,86 +9660,38 @@ impl Deck {
                     let req = self.entity.open_artist(id);
                     return self.open_entity_page(req, Page::Entity);
                 }
-                discovery_view::Message::SelectLibraryTab(tab) => {
-                    if self.discovery.library_tab != tab {
+                discovery_view::Message::SelectLibraryViewTab(tab) => {
+                    if tab != self.discovery.library_view_tab || !self.discovery.library_loading {
                         return self.fetch_library(tab);
                     }
                 }
-                discovery_view::Message::SelectLibraryViewTab(vtab) => {
-                    self.discovery.library_view_tab = vtab;
-                    match vtab {
-                        discovery_view::LibraryViewTab::Playlists => {
-                            return self.fetch_library(LibraryTab::Playlists);
-                        }
-                        discovery_view::LibraryViewTab::Albums => {
-                            return self.fetch_library(LibraryTab::Albums);
-                        }
-                        discovery_view::LibraryViewTab::Artists => {
-                            return self.fetch_library(LibraryTab::Artists);
-                        }
-                        discovery_view::LibraryViewTab::Subscriptions => {
-                            self.discovery.library_tab = LibraryTab::Artists;
-                            self.discovery.library_loading = true;
-                            self.discovery.library_error = None;
-                            let seq = self.library_seq.wrapping_add(1).max(1);
-                            self.library_seq = seq;
-                            return Task::perform(
-                                async move {
-                                    tokio::task::spawn_blocking(|| {
-                                        catalog::get_library_subscriptions(Some(100), CatalogCall::new())
-                                    })
-                                    .await
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|r| r)
-                                },
-                                move |res| Message::LibraryLoaded(seq, LibraryTab::Artists, res),
-                            );
-                        }
-                        discovery_view::LibraryViewTab::Songs => {
-                            self.discovery.library_loading = true;
-                            self.discovery.library_error = None;
-                            let seq = self.library_seq.wrapping_add(1).max(1);
-                            self.library_seq = seq;
-                            return Task::perform(
-                                async move {
-                                    tokio::task::spawn_blocking(|| {
-                                        let tracks = catalog::get_library_songs(Some(100), CatalogCall::new())?;
-                                        Ok::<_, String>(catalog::PlaylistPage {
-                                            id: String::new(),
-                                            title: String::new(),
-                                            description: None,
-                                            author: None,
-                                            thumb_url: None,
-                                            owned: false,
-                                            is_pinned: None, feedback: Default::default(),
-                                            track_count: Some(tracks.len()),
-                                            unavailable_count: 0,
-                                            tracks,
-                                            continuation: None,
-                                            year: None,
-                                            duration: None,
-                                            privacy: None,
-                                        })
-                                    })
-                                    .await
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|r| r)
-                                },
-                                move |res| Message::LibrarySongsLoaded(seq, res),
-                            );
-                        }
+                discovery_view::Message::LibraryViewport(revision, viewport) => {
+                    if self.page != Page::Library || revision != self.discovery.library_revision {
+                        return Task::none();
                     }
+                    let before = self.discovery.library_range(self.width, self.height);
+                    self.discovery.library_viewport = viewport;
+                    let pictures =
+                        if self.discovery.library_range(self.width, self.height) != before {
+                            self.fetch_pictures()
+                        } else {
+                            Task::none()
+                        };
+                    return Task::batch([pictures, self.more_library(false)]);
                 }
                 discovery_view::Message::SetLibrarySort(sort) => {
                     self.discovery.library_sort = sort;
+                    self.discovery.reset_library_window();
+                    self.discovery.refresh_library_order();
+                    return Task::batch([self.fetch_pictures(), self.more_library(false)]);
                 }
                 discovery_view::Message::ShuffleLibrarySongs => {
                     return self.load_collection("MLCT".into(), "MLCT".into(), true);
                 }
                 discovery_view::Message::PlayLibrarySong(index, id) => {
-                    if self.discovery.library_songs.get(index).is_none_or(|row| row.track.id != id) {
+                    let Some(index) = self.discovery.library_song_position(index, &id) else {
                         return Task::none();
-                    }
+                    };
                     if self.track().is_some_and(|track| track.id == id) { return self.update(Message::Toggle); }
                     return self.play_discovery_rows(None, Some(index), Some("library-songs"));
                 }
@@ -9278,7 +9709,10 @@ impl Deck {
                     return self.trigger_create_playlist(title);
                 }
                 discovery_view::Message::RetryLibrary => {
-                    return self.fetch_library(self.discovery.library_tab);
+                    if self.library_more.is_some() {
+                        return self.more_library(true);
+                    }
+                    return self.fetch_library(self.discovery.library_view_tab);
                 }
                 discovery_view::Message::ChooseLocalFolder => {
                     return self.update(Message::ChooseLocalFolder);
@@ -9331,6 +9765,45 @@ impl Deck {
                     });
                 }
             },
+            Message::DiscoveryPage { seq, mixed, first, epoch, generation, result } => {
+                let current = if mixed { self.wave_seq } else { self.releases_seq };
+                if seq != current { return Task::none(); }
+                let profile_changed = self.yt_auth_epoch.load(Ordering::Relaxed) != epoch;
+                let stale = profile_changed || stream_disk::session_generation() != generation;
+                if stale && !first { return Task::none(); }
+                if stale && profile_changed && !self.yt_auth_pending {
+                    if mixed && self.page == Page::MyWave { return self.fetch_wave(); }
+                    if !mixed && self.page == Page::NewReleases { return self.fetch_releases(); }
+                }
+                if stale && !mixed {
+                    self.discovery.releases_loading = false;
+                    return Task::none();
+                }
+                let (render, more) = if first {
+                    let mut result = result;
+                    let more = result.as_mut().ok().and_then(|page| page.more.take());
+                    let render = if mixed {
+                        let stations = if stale { Ok(Vec::new()) } else { result.map(|page| page.stations) };
+                        self.update(Message::WaveLoaded(seq, "youtube", stations))
+                    } else {
+                        self.update(Message::ReleasesLoaded(seq, result.map(|page| page.releases)))
+                    };
+                    (render, more)
+                } else if let Ok(mut page) = result {
+                    let changed = if mixed {
+                        page.append_stations(&mut self.discovery.wave_stations)
+                    } else {
+                        page.append_releases(&mut self.discovery.releases_sections)
+                    };
+                    let visible = if mixed { self.page == Page::MyWave } else { self.page == Page::NewReleases };
+                    let render = if changed && visible { self.fetch_pictures() } else { Task::none() };
+                    (render, page.more)
+                } else { return Task::none(); };
+                if let Some(next) = more.filter(|_| !stale) {
+                    return Task::batch([render, self.fetch_discovery_page(seq, epoch, *next)]);
+                }
+                return render;
+            }
             Message::ReleasesLoaded(seq, res) => {
                 if seq != self.releases_seq {
                     return Task::none();
@@ -9460,18 +9933,66 @@ impl Deck {
                 }
                 return Task::batch([play, operation::focus(discovery_view::curate_launcher_id())]);
             }
-            Message::LibraryLoaded(seq, tab, res) => {
-                if seq != self.library_seq || tab != self.discovery.library_tab {
+            Message::LibraryLoaded {
+                seq,
+                epoch,
+                append,
+                result,
+            } => {
+                if seq != self.library_seq {
                     return Task::none();
                 }
+                self.library_call = None;
                 self.discovery.library_loading = false;
-                match res {
-                    Ok(items) => {
-                        self.discovery.library_error = None;
-                        self.discovery.library_items = items;
-                        return self.fetch_pictures();
+                if epoch != self.yt_auth_epoch.load(Ordering::Relaxed) {
+                    self.library_more = None;
+                    self.discovery.library_songs.clear();
+                    self.discovery.library_items.clear();
+                    self.discovery.refresh_library_order();
+                    self.playlist_changes.library.clear();
+                    return Task::none();
+                }
+                let page = match result {
+                    Ok(page) => *page,
+                    Err(error) => {
+                        self.discovery.library_error = Some(error);
+                        if !append {
+                            self.playlist_changes.library.clear();
+                        }
+                        return Task::none();
                     }
-                    Err(err) => self.discovery.library_error = Some(err),
+                };
+                if !append {
+                    self.discovery.library_items.clear();
+                    self.discovery.library_songs.clear();
+                }
+                let before = self.discovery.library_count();
+                if self.discovery.library_view_tab == discovery_view::LibraryViewTab::Songs {
+                    append_library_rows(&mut self.discovery.library_songs, page.songs, |row| {
+                        &row.track.id
+                    });
+                } else {
+                    append_library_rows(&mut self.discovery.library_items, page.items, |row| {
+                        &row.id
+                    });
+                    for change in &self.playlist_changes.library {
+                        change.library(&mut self.discovery.library_items);
+                    }
+                }
+                self.library_stalled = if self.discovery.library_count() == before {
+                    self.library_stalled.saturating_add(1)
+                } else {
+                    0
+                };
+                self.library_more = page.next.filter(|_| {
+                    self.library_stalled < 4 && self.discovery.library_count() < 50_000
+                });
+                if self.library_more.is_none() {
+                    self.playlist_changes.library.clear();
+                }
+                self.discovery.refresh_library_order();
+                if self.page == Page::Library {
+                    return Task::batch([self.fetch_pictures(), self.more_library(false)]);
                 }
             }
             Message::LocalFolderPicked(folder) => {
@@ -9589,7 +10110,8 @@ impl Deck {
                     }
                 }
                 lyrics_view::Message::RetryComments => {
-                    return self.fetch_comments(None, true);
+                    let cursor = self.comments.as_ref().and_then(|p| p.continuation.clone());
+                    return self.fetch_comments(cursor, true);
                 }
                 lyrics_view::Message::Close => {
                     self.right_panel_visible = false;
@@ -9604,14 +10126,20 @@ impl Deck {
                 {
                     return Task::none();
                 }
-                self.comments_loading = false;
+                if self.track().is_none_or(|t| t.id != track_id) {
+                    self.reset_comments();
+                    return Task::none();
+                }
+                self.comments_call = None;
                 match res {
                     Ok(page) => {
                         self.comments_error = None;
                         if append {
                             if let Some(existing) = self.comments.as_mut() {
                                 existing.comments.extend(page.comments);
-                                existing.continuation = page.continuation;
+                                existing.continuation = entity_state::next_unseen_continuation(
+                                    existing.continuation.take(), page.continuation, &mut self.comments_cursors,
+                                );
                             } else {
                                 self.comments = Some(page);
                             }
@@ -9712,6 +10240,8 @@ impl Deck {
             }
             Message::LyricsLoaded(seq, track_id, res) => {
                 if seq != self.lyrics_seq || self.lyrics_for_id.as_deref() != Some(track_id.as_str())
+                    || self.track().map(|track| track.id.as_str()) != Some(track_id.as_str())
+                    || self.lyrics_call.take().is_none()
                 {
                     return Task::none();
                 }
@@ -9747,19 +10277,18 @@ impl Deck {
                                 Ok((user, full, pending))
                             }, Message::UserLoaded,
                         );
-                        let playlists_task = Self::startup_catalog_task(
-                            &self.yt_auth_epoch, catalog::get_playlists, Message::PlaylistsLoaded,
-                        );
+                        let playlists_task = self.read_sidebar_playlists();
                         let home_task = self.fetch_home(self.home.source, None);
                         return Task::batch([user_task, playlists_task, home_task]);
                     }
                     Ok(false) => {
                         self.yt_auth_pending = false;
+                        self.yt_disconnected = true;
                         self.sidebar_playlists_loading = false;
                         self.user = None;
                         self.playlists.clear();
                         if self.liked_hydration.call.is_none() {
-                            return self.reply_liked_hydration(Err("YouTube Music is not connected".into()));
+                            return self.reply_liked_hydration(Err(YOUTUBE_LIKES_DISCONNECTED.into()));
                         }
                     }
                     Err(err) => {
@@ -9817,32 +10346,59 @@ impl Deck {
                         let liked = self.refresh_liked_library();
                         return Task::batch([liked, self.fetch_pictures()]);
                     }
+                    Err(err) if err == catalog::YOUTUBE_SESSION_EXPIRED => {
+                        // Устаревший ответ другого входа отсекается по yt_auth_epoch выше.
+                        let next = self.yt_auth_epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                        stream_disk::reset_session();
+                        self.invalidate_youtube_home();
+                        self.notice = Some(err);
+                        return self.update(Message::AuthChecked(next, Ok(false)));
+                    }
+                    Err(err) if err == "rate_limited" || err == "YouTube Music: HTTP 403" => {
+                        self.notice = Some(err.clone());
+                        return self.reply_liked_hydration(Err(err));
+                    }
                     Err(err) => {
                         self.notice = Some(err);
                         return self.start_liked_hydration();
                     }
                 }
             }
-            Message::PlaylistsLoaded(generation, res) => {
-                if generation != self.yt_auth_epoch.load(Ordering::Relaxed) {
+            Message::PlaylistsLoaded(generation, seq, res) => {
+                if generation != self.yt_auth_epoch.load(Ordering::Relaxed) || seq != self.sidebar_seq {
                     return Task::none();
                 }
                 self.sidebar_playlists_loading = false;
-                if let Ok(playlists) = res {
+                let changes = self.playlist_changes.sidebar.take().unwrap_or_default();
+                if let Ok(mut playlists) = res {
+                    for change in changes { change.sidebar(&mut playlists); }
                     self.playlists = playlists;
                     return self.fetch_pictures();
                 }
             }
             Message::LibraryLikesChecked(generation, base, extra) => {
                 let state = &mut self.liked_hydration;
-                if extra.is_empty() || generation != self.yt_auth_epoch.load(Ordering::Relaxed)
-                    || state.call.is_some() || state.changed_during_read || self.skip_likes_import
-                    || self.liked_index.has_pending_ratings() { return Task::none(); }
+                if generation != self.yt_auth_epoch.load(Ordering::Relaxed) || state.call.is_some() { return Task::none(); }
                 let Some(current) = &state.canonical else { return Task::none(); };
                 if !base.ptr_eq(&Arc::downgrade(current)) { return Task::none(); }
+                state.supplement = None;
+                if extra.is_empty() || state.changed_during_read || self.skip_likes_import
+                    || self.liked_index.has_pending_ratings() { return Task::none(); }
                 let mut known = current.tracks.iter().map(|row| row.track.id.as_str()).collect::<HashSet<_>>();
-                let additions: Vec<_> = extra.iter().filter(|row| known.insert(row.track.id.as_str())).cloned().collect();
+                known.extend(state.aliases.iter().map(|(_, target)| target.as_str()));
+                let mut additions = Vec::new();
+                let mut aliases = Vec::new();
+                let mut seen_targets = HashSet::new();
+                let mut seen_displays = HashSet::new();
+                for item in &extra {
+                    let id = item.row.track.id.as_str();
+                    let target = item.target.as_deref().unwrap_or(id);
+                    if known.contains(id) || known.contains(target) || !seen_targets.insert(target) { continue; }
+                    if id != target { aliases.push((id.to_owned(), target.to_owned())); }
+                    if seen_displays.insert(id) { additions.push(item.row.clone()); }
+                }
                 if additions.is_empty() { return Task::none(); }
+                state.aliases.extend(aliases);
                 let mut page = (**current).clone();
                 page.tracks.extend(additions);
                 if let Some(stamp) = state.stamp.as_mut() { stamp.count = page.tracks.len(); }
@@ -9880,37 +10436,27 @@ impl Deck {
                         return Task::none();
                     }
                     let (request_id, request_title) = (id.clone(), title.clone());
-                    return Task::perform(
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                catalog::rename_playlist(request_id, request_title, CatalogCall::new())
-                            })
-                            .await
-                            .map_err(|error| error.to_string())
-                            .and_then(|result| result)
-                        },
-                        move |result| Message::PlaylistRenamed(id.clone(), title.clone(), result),
+                    return self.youtube_write(
+                        move |call| catalog::rename_playlist(request_id, request_title, call),
+                        move |result| Message::PlaylistRenamed(id, title, result),
                     );
                 }
                 let name = self.new_playlist_name.clone();
                 return self.trigger_create_playlist(name);
             }
             Message::PlaylistCreated(title, res) => match res {
-                Ok(_id) => {
+                Ok(created) => {
+                    self.apply_playlist_change(playlist_changes::Change::Create(created.id, title.clone()));
+                    if !created.add_to_top {
+                        self.notice = Some(match self.prefs.appearance.language {
+                            Language::En => "Playlist created. Adding to the top was not confirmed.",
+                            Language::Ru => "Плейлист создан. Добавление в начало не подтверждено.",
+                        }.into());
+                    }
                     self.show_toast(ui::ToastKind::Success, match self.prefs.appearance.language {
                         Language::En => format!("Playlist \"{title}\" created"),
                         Language::Ru => format!("Плейлист «{title}» создан"),
                     });
-                    let generation = self.yt_auth_epoch.load(Ordering::Relaxed);
-                    return Task::perform(
-                        async move {
-                            tokio::task::spawn_blocking(|| catalog::get_playlists(CatalogCall::new()))
-                                .await
-                                .map_err(|e| e.to_string())
-                                .and_then(|r| r)
-                        },
-                        move |res| Message::PlaylistsLoaded(generation, res),
-                    );
                 }
                 Err(err) => {
                     self.show_toast(ui::ToastKind::Error, match self.prefs.appearance.language {
@@ -9921,17 +10467,10 @@ impl Deck {
                 }
             },
             Message::PlaylistRenamed(id, title, result) => {
-                self.playlist_renames_pending.remove(&id);
+                if !self.playlist_renames_pending.remove(&id) { return Task::none(); }
                 match result {
                     Ok(()) => {
-                        for playlist in self.playlists.iter_mut().filter(|playlist| playlist.id == id) {
-                            playlist.title.clone_from(&title);
-                        }
-                        for item in self.discovery.library_items.iter_mut().filter(|item| {
-                            item.item_type == "playlist" && (item.id == id || item.playlist_id.as_deref() == Some(id.as_str()))
-                        }) {
-                            item.title.clone_from(&title);
-                        }
+                        self.apply_playlist_change(playlist_changes::Change::Rename(id.clone(), title.clone()));
                         self.entity.rename_playlist(&id, &title);
                         self.revision += 1;
                         self.show_toast(ui::ToastKind::Success, match self.prefs.appearance.language {
@@ -9950,7 +10489,8 @@ impl Deck {
             }
             Message::PlaylistDeleted(id, res) => match res {
                 Ok(()) => {
-                    self.playlists.retain(|p| p.id != id);
+                    self.playlist_renames_pending.remove(&id);
+                    self.apply_playlist_change(playlist_changes::Change::Delete(id.clone()));
                     let current = self.entity.playlist_id() == Some(id.as_str());
                     let removed = self.entity.forget_playlist(&id);
                     self.nav_history.retain(|entry| !removed.contains(&entry.instance));
@@ -10005,10 +10545,17 @@ impl Deck {
             Message::RefreshAuth => {
                 self.user_menu_open = false;
                 if !self.yt_auth_pending {
+                    if self.notice.as_deref().is_some_and(|text| [Language::En, Language::Ru]
+                        .into_iter().any(|lang| text == Self::signed_out_notice(lang)))
+                    {
+                        self.notice = None;
+                    }
                     self.reset_curated_mix_account();
+                    self.transport.send(Command::CancelSelection);
                     self.yt_auth_epoch.fetch_add(1, Ordering::Relaxed);
                     self.invalidate_youtube_home();
                     self.yt_auth_pending = true;
+                    self.yt_disconnected = false;
                     let waiting = self.liked_hydration.waiting;
                     self.liked_hydration.cancel();
                     self.liked_hydration.waiting = waiting;
@@ -10017,11 +10564,17 @@ impl Deck {
                     self.entity.set_youtube_liked_fallback(Vec::new());
                     self.entity.reset_youtube_liked_session();
                     self.sync_sc_likes_visibility();
-                    return self.check_auth_task();
+                    return Self::startup_catalog_task(
+                        &self.yt_auth_epoch, catalog::reconnect_youtube, Message::AuthChecked,
+                    );
                 }
             }
             Message::Logout => {
+                if let Some(attempt) = self.yt_browser_attempt.take() {
+                    attempt.cancel();
+                }
                 self.reset_curated_mix_account();
+                self.transport.send(Command::CancelSelection);
                 self.yt_auth_epoch.fetch_add(1, Ordering::Relaxed);
                 self.invalidate_youtube_home();
                 self.yt_auth_pending = false;
@@ -10041,6 +10594,7 @@ impl Deck {
                 self.entity.set_youtube_liked_fallback(Vec::new());
                 self.entity.reset_youtube_liked_session();
                 self.yt_auth_pending = true;
+                self.yt_disconnected = false;
                 return Self::startup_catalog_task(&self.yt_auth_epoch, catalog::logout, Message::SignedOut);
             }
             Message::SignedOut(generation, result) => {
@@ -10053,17 +10607,9 @@ impl Deck {
                     }.into());
                     return Task::none();
                 }
-                self.notice = Some(
-                    match self.prefs.appearance.language {
-                        Language::En => {
-                            "Signed out locally. Shared Electron auth file was kept untouched."
-                        }
-                        Language::Ru => {
-                            "Локальный выход выполнен. Общий файл авторизации Electron не затронут."
-                        }
-                    }
-                    .to_owned(),
-                );
+                self.yt_disconnected = true;
+                self.notice = Some(Self::signed_out_notice(self.prefs.appearance.language).into());
+                return self.reply_liked_hydration(Err(YOUTUBE_LIKES_DISCONNECTED.into()));
             }
             Message::Rated(LikedRatingResult { id, generation, seq, status, row, result }) => {
                 if generation != self.yt_auth_epoch.load(Ordering::Relaxed) {
@@ -10479,6 +11025,7 @@ impl Deck {
                     if let Some(next) = self.queue.current_id() {
                         return self.begin(next);
                     }
+                    self.cancel_lyrics_request();
                     self.leave_yandex_station(false);
                     self.remote_resolves.cancel_current();
                     self.generation += 1;
@@ -10595,7 +11142,16 @@ impl Deck {
                             || self.nearby_tracks().into_iter().flatten().any(|track| track.id == prefetch.target))
                     {
                         if let Some(source) = result {
-                            self.stream_cache.put(prefetch.target, source);
+                            if yandex_collection::is_yandex_id(&prefetch.target) {
+                                self.stream_cache.put(prefetch.target.clone(), source);
+                                // После паузы или перемотки короткая ссылка может истечь до перехода.
+                                // Успех ограничивает сам кеш, ошибку не повторяем на каждом тике.
+                                if self.stream_cache.contains_fresh(&prefetch.target) {
+                                    self.prefetched_targets.retain(|id| id != &prefetch.target);
+                                }
+                            } else {
+                                self.stream_cache.put(prefetch.target, source);
+                            }
                         }
                     }
                     if self.phase == Phase::Loading && self.pending_generation == Some(self.generation) {
@@ -10618,7 +11174,7 @@ impl Deck {
                             if remote && self.cache_epoch == cache_epoch
                                 && self.yt_auth_epoch.load(Ordering::Relaxed) == auth_epoch
                             {
-                                if let Some(track) = self.track().filter(|t| !yandex_collection::is_yandex_id(&t.id)
+                                if let Some(track) = self.track().filter(|t| (!yandex_collection::is_yandex_id(&t.id) || self.yandex_ready())
                                     && (!sc_likes::is_track_id(&t.id) || (sc_epoch == self.sc_likes.account_epoch
                                         && self.sc_connected && self.prefs.soundcloud_enabled))) {
                                     self.stream_cache.put(track.id.clone(), source.clone());
@@ -10778,6 +11334,22 @@ impl Deck {
                 if playing {
                     return Task::batch([self.start_next_stream_prefetch(), self.fetch_yandex_station(false, false)]);
                 }
+            }
+            Message::Audio(Audio::Looped { generation, seek, seamless })
+                if self.generation == generation && self.seek_nonce == seek && self.phase != Phase::Failed =>
+            {
+                if let Some(qa) = self.qa.as_mut().filter(|_| seamless) {
+                    qa.gapless_repeats += 1;
+                }
+                self.finish_yandex_station_track(true);
+                self.save_listening();
+                self.history_recorded_gen = None;
+                self.history_started_key = None;
+                self.history_clock = Default::default();
+                self.position = 0.0;
+                self.sample_time = Instant::now();
+                self.buffered = None;
+                self.sync_media(false);
             }
             Message::Audio(Audio::End { generation, seek })
                 if self.generation == generation && self.seek_nonce == seek && self.phase != Phase::Failed =>
@@ -11130,13 +11702,68 @@ impl Deck {
                 return Task::batch([wave, self.resync_yandex_suggested(previous), self.refresh_yandex_likes(false)]);
             }
             Message::StartYouTubeAuth => {
+                if self.yt_browser_attempt.is_some() {
+                    return Task::none();
+                }
+                let attempt = browser::LoginAttempt::default();
+                self.yt_browser_attempt = Some(attempt.clone());
+                #[cfg(windows)]
+                let bounds = windows::soundcloud_login_bounds(self.native_hwnd);
+                #[cfg(not(windows))]
+                let bounds = None;
                 self.show_toast(
                     ui::ToastKind::Info,
                     match self.prefs.appearance.language {
-                        Language::En => "Sign in via GoyMusic Electron to share YouTube Music session, then click Refresh.",
-                        Language::Ru => "Войдите в GoyMusic Electron для общей сессии YouTube Music, затем нажмите Обновить.",
+                        Language::En => "Complete YouTube Music sign-in in the opened browser window.",
+                        Language::Ru => "Завершите вход в YouTube Music в открывшемся окне браузера.",
                     },
                 );
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            catalog::yt_browser_login(None, bounds, &attempt.call)
+                        })
+                        .await
+                        .map_err(|_| "YouTube sign-in failed".to_owned())?
+                    },
+                    Message::YouTubeAuthFinished,
+                );
+            }
+            Message::CancelYouTubeAuth => {
+                if let Some(attempt) = self.yt_browser_attempt.take() {
+                    attempt.cancel();
+                }
+            }
+            Message::YouTubeAuthFinished(result) => {
+                let cancelled = self
+                    .yt_browser_attempt
+                    .take()
+                    .is_some_and(|attempt| attempt.cancelled());
+                match result {
+                    Ok(()) if !cancelled => {
+                        self.show_toast(
+                            ui::ToastKind::Info,
+                            match self.prefs.appearance.language {
+                                Language::En => "YouTube Music connected.",
+                                Language::Ru => "YouTube Music подключен.",
+                            },
+                        );
+                        return self.update(Message::RefreshAuth);
+                    }
+                    Err(ref msg) if cancelled || msg == catalog::CANCELLED => {
+                        self.show_toast(
+                            ui::ToastKind::Info,
+                            match self.prefs.appearance.language {
+                                Language::En => "YouTube Music sign-in cancelled.",
+                                Language::Ru => "Вход в YouTube Music отменен.",
+                            },
+                        );
+                    }
+                    Err(msg) => {
+                        self.show_toast(ui::ToastKind::Error, msg);
+                    }
+                    Ok(()) => {}
+                }
             }
             Message::CheckSoundCloudSession(force) => {
                 if self.sc_sign_in.busy() || self.sc_refreshing { return Task::none(); }
@@ -11515,7 +12142,7 @@ impl Deck {
                             } else { Task::none() }
                         } else { Task::none() };
                         let previous = self.yandex_suggested_state();
-                        let verify = if data.auth.yandex && !self.yandex_connected && !self.yandex_updating && !startup {
+                        let verify = if data.yandex_source && !self.yandex_connected && !self.yandex_updating && !startup {
                             self.yandex_auth_status_task()
                         } else { Task::none() };
                         if h_added > 0 || l_added > 0 {
@@ -11711,20 +12338,31 @@ impl Deck {
                 self.shutdown_cleanup();
                 return iced::exit();
             }
-            Message::CheckRelease | Message::InstallRelease => {
+            Message::CheckRelease => {
+                use release_check::State;
+                if self.update_job.is_some() || self.release == State::Checking || !release_check::supported() {
+                    return Task::none();
+                }
+                self.release = State::Checking;
+                return Task::perform(async {
+                    tokio::task::spawn_blocking(release_check::check).await.unwrap_or(Err(()))
+                }, Message::ManualReleaseChecked);
+            }
+            Message::ManualReleaseChecked(result) => {
+                use release_check::State;
+                if self.release != State::Checking || self.update_job.is_some() { return Task::none(); }
+                self.release = match result {
+                    Ok(Some(version)) => State::Available(version),
+                    Ok(None) => State::Current,
+                    Err(()) => State::Failed,
+                };
+            }
+            Message::InstallRelease => {
                 use release_check::{Job, State};
-                if self.update_job.is_some() || !electron_handoff::available() { return Task::none(); }
-                let target = match (&self.release, msg) {
-                    (State::Available(v), Message::InstallRelease) => Some(v.as_str()),
-                    (_, Message::CheckRelease) => None,
-                    _ => return Task::none(),
-                };
-                self.update_job = queue_root().and_then(|root| Job::start(&root, target).ok());
-                self.release = match (self.update_job.is_some(), target.is_some()) {
-                    (false, _) => State::Failed,
-                    (true, false) => State::Checking,
-                    (true, true) => State::Downloading(0),
-                };
+                if self.update_job.is_some() || !release_check::supported() { return Task::none(); }
+                let State::Available(target) = &self.release else { return Task::none(); };
+                self.update_job = queue_root().and_then(|root| Job::start_install(&root, target).ok());
+                self.release = if self.update_job.is_some() { State::Downloading(0) } else { State::Failed };
             }
             Message::UpdateProgress => {
                 use release_check::State;
@@ -11965,6 +12603,7 @@ impl Deck {
             Message::Resize(id, size) => {
                 self.width = size.width;
                 self.height = size.height;
+                self.discovery.library_resized();
                 #[cfg(windows)]
                 self.capture_window();
                 #[cfg(not(windows))]
@@ -11977,6 +12616,7 @@ impl Deck {
                 }
                 return Task::batch([
                     self.fetch_pictures(),
+                    self.more_library(false),
                     minimized(id),
                     window::is_maximized(id).map(Message::Maximized),
                 ]);
@@ -12097,11 +12737,13 @@ impl Deck {
                 windows::initialize(hwnd, self.prefs.appearance.window_material, self.prefs.window,
                     qa_window_position().is_some(), qa);
                 windows::apply_app_icons(hwnd);
-                if std::env::args_os().any(|arg| arg == "--from-electron") {
+                if release_check::restarted() || std::env::args_os().any(|arg| arg == "--from-electron") {
                     if let Some(root) = queue_root() {
                         self.handoff_window_registered = windows::register_handoff_window(hwnd, &root);
                     }
                 }
+                #[cfg(feature = "standalone")]
+                release_check::window_ready();
                 electron_handoff::notify_ready();
                 let geometry = self.window_id.map_or_else(Task::none, |id| {
                     // После размещения через Win32 обновляем и флаг VISIBLE у winit.
@@ -12109,7 +12751,7 @@ impl Deck {
                     window::set_mode(id, window::Mode::Windowed)
                         .chain(window::size(id).map(move |size| Message::Resize(id, size)))
                 });
-                let geometry = if electron_handoff::available() && self.qa.is_none()
+                let geometry = if release_check::supported() && self.qa.is_none()
                     && std::env::var_os("GOYMUSIC_ISOLATED_CHECK").is_none()
                 {
                     let check = Task::perform(async {

@@ -8,27 +8,47 @@ publish = false
 name = "goymusic-native"
 path = "src/main.rs"
 
+[features]
+standalone = ["dep:zip"]
+
 [dependencies]
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"], optional = true }
+getrandom = "0.3.4"
 unicode-segmentation = "1.13"
 iced = { version = "0.14", default-features = false, features = ["wgpu", "web-colors", "tiny-skia", "crisp", "advanced", "canvas", "image-without-codecs", "lazy", "tokio", "x11"] }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 rfd = "0.15"
 cpal = "0.15.3"
 ringbuf = "0.4.8"
+ring = "0.17.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.23"
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 tempfile = "3"
+snap = "1.1"
+indexmap = "2"
 url = "2.5"
+regex = "1.13"
 percent-encoding = "2.3"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 tokio = { version = "1", features = ["rt", "sync"] }
 rusqlite = { version = "0.37.0", features = ["bundled"] }
+md5 = "0.8"
+httpdate = "1.0.3"
+html5gum = { version = "0.8", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 souvlaki = "0.7"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+socket2 = "0.6.5"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_StationsAndDesktops"] }
+
+[dev-dependencies]
+# Для побитового сравнения gainDb из V8 с десятичным JSON прежнего импортера.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [build-dependencies]
 embed-resource = "3.0.11"

@@ -54,6 +54,8 @@ impl Stamp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Progress {
+    #[serde(default)]
+    pub native_browse: bool,
     pub cursor: String,
     pub pages: usize,
     pub targets: Vec<String>,
@@ -367,7 +369,7 @@ mod tests {
         write(&path, Saved {
             authoritative: false, page: first.page,
             stamp: Some(Stamp { head, checked: 1, count: 1 }),
-            progress: Some(Progress { cursor: "second".into(), pages: 1, targets: vec![], rpc_rows: 1 }),
+            progress: Some(Progress { native_browse: false, cursor: "second".into(), pages: 1, targets: vec![], rpc_rows: 1 }),
             aliases: vec![("testaudioA0".into(),"testaudioA0".into())],
             dates: [("testaudioA0".into(), 500)].into(),
         }).unwrap();

@@ -1158,13 +1158,13 @@ fn make_track(
 }
 
 pub(crate) fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(20)))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    crate::direct_network::agent(
+        ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(20)))
+            .http_status_as_error(false),
+    )
 }
 
 pub(crate) fn authorization(token: &str) -> Result<String, String> {
@@ -1224,25 +1224,41 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|_| "Invalid SoundCloud response".into())
 }
 
-fn collect_snapshot(
-    results: impl IntoIterator<Item = Result<LikedTrack, String>>,
-    mut complete: bool,
-) -> Result<Snapshot, String> {
-    let mut invalid = false;
-    let mut seen = HashSet::new();
-    let mut tracks = Vec::new();
-    for result in results {
+#[derive(Default)]
+struct SnapshotBuilder {
+    seen: HashSet<String>,
+    tracks: Vec<LikedTrack>,
+    invalid: bool,
+}
+
+impl SnapshotBuilder {
+    fn push(&mut self, result: Result<LikedTrack, String>) {
         match result {
-            Ok(track) if seen.insert(track.urn.clone()) => tracks.push(track),
+            Ok(track) if self.seen.insert(track.urn.clone()) => self.tracks.push(track),
             Ok(_) => {}
-            Err(_) => invalid = true,
+            Err(_) => self.invalid = true,
         }
     }
-    if (invalid || !complete) && tracks.is_empty() {
-        return Err("SoundCloud returned no valid likes".into());
+
+    fn finish(self, complete: bool) -> Result<Snapshot, String> {
+        let complete = complete && !self.invalid;
+        if !complete && self.tracks.is_empty() {
+            return Err("SoundCloud returned no valid likes".into());
+        }
+        Ok(Snapshot { tracks: self.tracks, complete, virtual_count: None })
     }
-    complete &= !invalid;
-    Ok(Snapshot { tracks, complete, virtual_count: None })
+}
+
+#[cfg(test)]
+fn collect_snapshot(
+    results: impl IntoIterator<Item = Result<LikedTrack, String>>,
+    complete: bool,
+) -> Result<Snapshot, String> {
+    let mut snapshot = SnapshotBuilder::default();
+    for row in results {
+        snapshot.push(row);
+    }
+    snapshot.finish(complete)
 }
 
 fn fetch_public(token: &str) -> Result<Snapshot, String> {
@@ -1252,7 +1268,7 @@ fn fetch_public(token: &str) -> Result<Snapshot, String> {
         "{API_ORIGIN}/me/likes/tracks?linked_partitioning=true&limit=200"
     ))?;
     let mut links = HashSet::new();
-    let mut entries = Vec::new();
+    let mut entries = SnapshotBuilder::default();
     while links.len() < 100 && links.insert(url.clone()) {
         let response = get(&agent, &url, &auth)?;
         let page: LikesPage = read_json(response)?;
@@ -1264,7 +1280,7 @@ fn fetch_public(token: &str) -> Result<Snapshot, String> {
             );
         }
         let Some(next) = page.next_href.filter(|next| !next.is_empty()) else {
-            return collect_snapshot(entries, true);
+            return entries.finish(true);
         };
         url = checked_api_url(&next)?;
     }
@@ -1273,9 +1289,9 @@ fn fetch_public(token: &str) -> Result<Snapshot, String> {
 
 pub fn fetch(token: &str, cached: Option<LikesFingerprint>) -> Result<Option<Snapshot>, String> {
     crate::sc_auth::with_session(token, |token| {
-        refresh_likes(cached.as_ref(), catalog::sc_liked_meta(token.to_owned(), CatalogCall::new()), || {
+        refresh_likes(cached.as_ref(), catalog::sc_liked_meta(token, CatalogCall::new()), || {
             fetch_with_fallback(
-                catalog::sc_liked_tracks(token.to_owned(), CatalogCall::new()),
+                |emit| catalog::sc_liked_tracks(token, CatalogCall::new(), emit),
                 || fetch_public(token),
             )
         })
@@ -1287,35 +1303,42 @@ fn refresh_likes(
     remote: Result<(usize, Vec<String>), String>,
     full_fetch: impl FnOnce() -> Result<Snapshot, String>,
 ) -> Result<Option<Snapshot>, String> {
-    let count = match remote {
+    let (count, expect_tracks) = match remote {
         Ok((count, head)) => {
             if cached.is_some_and(|cached| cached.matches(count, &head)) {
                 return Ok(None);
             }
-            Some(count)
+            (Some(count), count > 0 || !head.is_empty())
         }
-        Err(error) if error == LEGACY_ACCESS_DENIED => None,
+        Err(error) if error == LEGACY_ACCESS_DENIED => (None, false),
         Err(error) => return Err(error),
     };
     let mut snapshot = full_fetch()?;
+    // Пустая страница вопреки сводке не должна очищать сохраненную библиотеку.
+    if expect_tracks && snapshot.tracks.is_empty() {
+        return Err("SoundCloud returned no valid likes".into());
+    }
     snapshot.virtual_count = count.filter(|&count| count > 0);
     Ok(Some(snapshot))
 }
 
 fn fetch_with_fallback(
-    legacy: Result<(Vec<serde_json::Value>, bool), String>,
+    read: impl FnOnce(&mut dyn FnMut(serde_json::Value)) -> Result<bool, String>,
     public: impl FnOnce() -> Result<Snapshot, String>,
 ) -> Result<Snapshot, String> {
-    match legacy {
-        Ok((rows, complete)) => collect_snapshot(
-            rows.into_iter().map(|value| {
-                serde_json::from_value(value)
-                    .map_err(|_| "Invalid SoundCloud track".to_owned())
-                    .and_then(legacy_entity)
-            }),
-            complete,
-        ),
-        Err(error) if error == LEGACY_ACCESS_DENIED => public(),
+    // Собираем только готовые записи. При ошибке не публикуем недочитанный список.
+    let mut snapshot = SnapshotBuilder::default();
+    let result = read(&mut |value| {
+        snapshot.push(serde_json::from_value(value)
+            .map_err(|_| "Invalid SoundCloud track".to_owned())
+            .and_then(legacy_entity));
+    });
+    match result {
+        Ok(complete) => snapshot.finish(complete),
+        Err(error) if error == LEGACY_ACCESS_DENIED => {
+            drop(snapshot);
+            public()
+        }
         Err(error) => Err(error),
     }
 }
@@ -1367,18 +1390,28 @@ pub(crate) fn checked_stream_url(raw: &str) -> Result<String, String> {
             return Ok(raw.into());
         }
     }
-    Url::parse(raw).ok().filter(|url| {
-        url.scheme() == "https"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.port().is_none()
-            && url.host_str().is_some_and(|host| {
-                host.ends_with(".sndcdn.com") || host.ends_with(".soundcloud.cloud")
-            })
-            && !url.query_pairs().any(|(key, _)| {
-                matches!(key.to_ascii_lowercase().as_str(), "oauth_token" | "access_token" | "track_authorization")
-            })
-    }).map(String::from).ok_or_else(|| "Invalid SoundCloud stream location".into())
+    if !crate::progressive::soundcloud_url(raw) {
+        return Err("Invalid SoundCloud stream location".into());
+    }
+    Ok(raw.into())
+}
+
+pub(crate) fn is_preview(value: &str) -> bool {
+    value.split(|c: char| !c.is_ascii_alphabetic()).any(|part| {
+        part.eq_ignore_ascii_case("preview") || part.eq_ignore_ascii_case("snip") || part.eq_ignore_ascii_case("snipped")
+    })
+}
+
+pub(crate) fn soundcloud_cdn(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty() && url.password().is_none()
+        && url.port().is_none() && url.fragment().is_none() && url.as_str().len() <= 16_384
+        && url.host_str().is_some_and(|host| !is_preview(host)
+            && (host.ends_with(".sndcdn.com") || host.ends_with(".soundcloud.cloud")))
+        && !is_preview(&percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy())
+        && !url.query_pairs().any(|(key, _)| {
+            matches!(key.to_ascii_lowercase().as_str(), "oauth_token" | "access_token" | "track_authorization")
+        })
 }
 
 pub fn rate(token: &str, id: &str, liked: bool) -> Result<LikedTrack, String> {
@@ -1496,10 +1529,10 @@ mod tests {
         let mut state = State::default();
         state.confirmed(track.clone(), true);
         assert_eq!(state.rows[0].row.track.duration.as_deref(), Some("1:02"));
-        let timeout = fetch_with_fallback(Err("timeout".into()), || {
+        let timeout = fetch_with_fallback(|_| Err("timeout".into()), || {
             panic!("Сбой сети не переключает чтение на запасной API")
         });
-        let unauthorized = fetch_with_fallback(Err(crate::sc_auth::UNAUTHORIZED.into()), || {
+        let unauthorized = fetch_with_fallback(|_| Err(crate::sc_auth::UNAUTHORIZED.into()), || {
             panic!("401 обрабатывает текущая сессия")
         });
         for result in [timeout, unauthorized] {
@@ -1525,12 +1558,13 @@ mod tests {
         let mut state = State::default();
         state.confirmed(previous, true);
 
-        let snapshot = fetch_with_fallback(Ok((vec![
-            serde_json::json!({
+        let snapshot = fetch_with_fallback(|emit| {
+            emit(serde_json::json!({
                 "scId": "456", "title": "New", "url": "https://soundcloud.com/artist/new", "duration": 62
-            }),
-            serde_json::json!({"scId": 123}),
-        ], true)), || panic!("Успешное чтение использует данные за один запрос")).unwrap();
+            }));
+            emit(serde_json::json!({"scId": 123}));
+            Ok(true)
+        }, || panic!("Успешное чтение использует данные за один запрос")).unwrap();
         assert!(!snapshot.complete);
         state.apply_snapshot(snapshot);
 
@@ -1541,7 +1575,10 @@ mod tests {
         assert_eq!(index.len(), 2);
 
         let invalid =
-            fetch_with_fallback(Ok((vec![serde_json::json!({"scId": 123})], true)), || {
+            fetch_with_fallback(|emit| {
+                emit(serde_json::json!({"scId": 123}));
+                Ok(true)
+            }, || {
                 panic!("Ошибки строк не меняют источник списка")
             });
         assert!(invalid.is_err());
@@ -1553,6 +1590,16 @@ mod tests {
             "id": id, "title": "Test", "permalink_url": format!("https://soundcloud.com/artist/song-{id}"),
             "artwork_url": "https://i1.sndcdn.com/art.jpg?private=value", "duration": 62_000
         })).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn likes_reject_an_empty_result_that_contradicts_the_summary() {
+        for summary in [(2, vec![]), (0, vec!["7".into()])] {
+            assert!(refresh_likes(None, Ok(summary), || collect_snapshot([], true)).is_err());
+        }
+        let empty = refresh_likes(None, Ok((0, vec![])), || collect_snapshot([], true))
+            .unwrap().unwrap();
+        assert!(empty.complete && empty.tracks.is_empty());
     }
 
     #[test]
@@ -1942,7 +1989,7 @@ mod tests {
     fn only_explicit_legacy_denial_uses_public_fallback() {
         assert_eq!(check_status(401).unwrap_err(), crate::sc_auth::UNAUTHORIZED);
         assert_ne!(check_status(403).unwrap_err(), crate::sc_auth::UNAUTHORIZED);
-        let snapshot = fetch_with_fallback(Err(LEGACY_ACCESS_DENIED.into()), || {
+        let snapshot = fetch_with_fallback(|_| Err(LEGACY_ACCESS_DENIED.into()), || {
             collect_snapshot([Ok(fixture(1))], true)
         })
         .unwrap();

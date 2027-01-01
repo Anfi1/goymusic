@@ -203,6 +203,22 @@ class NativeYandex(unittest.TestCase):
                 self.assertEqual(reply['message'], 'not authenticated')
         client.tracks_download_info.assert_not_called()
 
+    def test_live_worker_observes_native_account_change_and_logout(self):
+        with tempfile.TemporaryDirectory() as root:
+            profile = Path(root) / 'yandex_token.txt'
+            first = SimpleNamespace(token='fixture-a')
+            second = SimpleNamespace(token='fixture-b')
+            with patch.dict(os.environ, GOYMUSIC_NATIVE_YANDEX_FILE=str(profile)), \
+                 patch.object(api, '_yandex_client', first), \
+                 patch.object(api, '_new_yandex_client', return_value=second) as new:
+                profile.write_text(first.token, encoding='utf-8')
+                self.assertIs(api.get_yandex_client(), first)
+                profile.write_text(second.token, encoding='utf-8')
+                self.assertIs(api.get_yandex_client(), second)
+                profile.write_text('', encoding='utf-8')
+                self.assertIsNone(api.get_yandex_client())
+                new.assert_called_once_with(second.token)
+
     def test_imports_yandex_only_electron_profile_and_respects_local_logout(self):
         account = SimpleNamespace(me=SimpleNamespace(account=object()))
         with tempfile.TemporaryDirectory() as root:
@@ -263,12 +279,14 @@ class NativeYandex(unittest.TestCase):
                  patch.object(api, '_yandex_client', None), \
                  patch.object(api, '_new_yandex_client', return_value=account) as new:
                 self.assertIs(api.get_yandex_client(), account)
+                updated = SimpleNamespace(token='new', me=account.me)
+                new.return_value = updated
                 api.yandex_native_reload(dict(token='new'), ctx)
                 emit.assert_called_with(dict(status='ok', connected=True))
                 new.side_effect = ValueError()
                 api.yandex_native_reload(dict(token='bad'), ctx)
                 self.assertEqual(emit.call_args.args[0]['status'], 'error')
-                self.assertIs(api.get_yandex_client(), account)
+                self.assertIs(api.get_yandex_client(), updated)
                 self.assertEqual(profile.read_text(), 'new')
                 api.yandex_native_reload(dict(token=''), ctx)
                 emit.assert_called_with(dict(status='ok', connected=False))

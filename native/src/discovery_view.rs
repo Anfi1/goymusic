@@ -17,7 +17,7 @@ use iced::{
 
 use crate::anim;
 use crate::appearance::{DeckPalette, Language};
-use crate::catalog::{EntityTrack, HomeItem, HomeSection, LibraryTab, LikeStatus, Track, WaveStation};
+use crate::catalog::{EntityTrack, HomeItem, HomeSection, LikeStatus, Track, WaveStation};
 use crate::home_view::{HomeSource, ShelfViewport};
 use crate::i18n::tr;
 use crate::liked_index::LikedIndex;
@@ -780,11 +780,13 @@ pub struct DiscoveryState {
     pub history_chart_selected: Option<usize>,
     pub history_confirm_clear: bool,
     // Library
-    pub library_tab: LibraryTab,
     pub library_view_tab: LibraryViewTab,
     pub library_sort: LibrarySort,
     pub library_items: Vec<HomeItem>,
     pub library_songs: Vec<EntityTrack>,
+    library_order: Vec<usize>,
+    pub library_viewport: LibraryViewport,
+    pub library_revision: u64,
     pub library_loading: bool,
     pub library_error: Option<String>,
     pub new_playlist_title: String,
@@ -851,11 +853,13 @@ impl Default for DiscoveryState {
             history_chart_metric: HistoryChartMetric::Artists,
             history_chart_selected: None,
             history_confirm_clear: false,
-            library_tab: LibraryTab::Playlists,
             library_view_tab: LibraryViewTab::Playlists,
             library_sort: LibrarySort::RecentlyAdded,
             library_items: Vec::new(),
             library_songs: Vec::new(),
+            library_order: Vec::new(),
+            library_viewport: LibraryViewport::default(),
+            library_revision: 0,
             library_loading: false,
             library_error: None,
             new_playlist_title: String::new(),
@@ -932,8 +936,8 @@ pub enum Message {
     ClearHistory,
     RefreshHistory,
     // Library
-    SelectLibraryTab(LibraryTab),
     SelectLibraryViewTab(LibraryViewTab),
+    LibraryViewport(u64, LibraryViewport),
     SetLibrarySort(LibrarySort),
     ShuffleLibrarySongs,
     OpenLibraryItem(HomeItem),
@@ -3257,6 +3261,220 @@ fn history_skeleton<'a>(palette: DeckPalette, phase: f32) -> Element<'a, Message
 
 // --- 4. Library (07_library.png) ---
 
+const LIBRARY_NEAR_END: f32 = 700.0;
+const LIBRARY_Y_GAP: f32 = 14.0;
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct LibraryViewport {
+    pub y: f32,
+    columns: usize,
+    step: f32,
+    height: f32,
+}
+
+impl LibraryViewport {
+    fn layout(cards: bool, width: f32, height: f32, gutter: f32, card: f32, y: f32) -> Self {
+        let (columns, step) = if cards {
+            let count = ((width - 2.0 * gutter + 12.0) / (card + 12.0))
+                .floor()
+                .max(1.0) as usize;
+            (count, card + 6.0 + 15.0 * 1.3 + 2.0 + 34.0 + LIBRARY_Y_GAP)
+        } else {
+            (1, LOCAL_ROW_STRIDE)
+        };
+        Self {
+            y,
+            columns,
+            step,
+            height,
+        }
+    }
+
+    fn visible(&self, len: usize) -> std::ops::Range<usize> {
+        if len == 0 {
+            return 0..0;
+        }
+        let cols = self.columns.max(1);
+        let step = self.step.max(1.0);
+        let height = self.height.max(0.0);
+        let rows = len.div_ceil(cols);
+        // До первого события после расширения окна смещение еще относится к старой сетке.
+        let y = self.y.clamp(0.0, (rows as f32 * step - height).max(0.0));
+        let start = (y / step).floor() as usize;
+        let end = ((y + height) / step).ceil() as usize;
+        let extra = if step <= LOCAL_ROW_STRIDE { 9 } else { 3 };
+        let first = start.saturating_sub(extra).min(rows - 1);
+        let last = end.saturating_add(extra).min(rows);
+        first * cols..(last * cols).min(len)
+    }
+}
+
+impl DiscoveryState {
+    pub fn library_count(&self) -> usize {
+        if self.library_view_tab == LibraryViewTab::Songs {
+            self.library_songs.len()
+        } else {
+            self.library_items.len()
+        }
+    }
+
+    pub fn reset_library_window(&mut self) {
+        self.library_revision = self.library_revision.wrapping_add(1);
+        self.library_viewport = LibraryViewport::default();
+    }
+
+    pub fn refresh_library_order(&mut self) {
+        self.library_order.clear();
+        let songs = self.library_view_tab == LibraryViewTab::Songs;
+        let sort = self.library_sort;
+        if sort == LibrarySort::RecentlyAdded || (sort == LibrarySort::MostSongs && songs) {
+            return;
+        }
+        let count = self.library_count();
+        self.library_order.extend(0..count);
+        if sort == LibrarySort::MostSongs {
+            self.library_order.sort_by_cached_key(|&i| {
+                std::cmp::Reverse(parse_leading_num(
+                    self.library_items[i].description.as_deref(),
+                ))
+            });
+        } else {
+            let title = |i: usize| {
+                if songs {
+                    self.library_songs[i].track.title.to_lowercase()
+                } else {
+                    self.library_items[i].title.to_lowercase()
+                }
+            };
+            if sort == LibrarySort::TitleDesc {
+                self.library_order
+                    .sort_by_cached_key(|&i| std::cmp::Reverse(title(i)));
+            } else {
+                self.library_order.sort_by_cached_key(|&i| title(i));
+            }
+        }
+    }
+
+    pub fn library_index(&self, i: usize) -> usize {
+        self.library_order.get(i).copied().unwrap_or(i)
+    }
+
+    pub fn library_song_position(&self, index: usize, id: &str) -> Option<usize> {
+        let matches = |i: usize| {
+            self.library_songs
+                .get(self.library_index(i))
+                .is_some_and(|row| row.track.id == id)
+        };
+        if matches(index) {
+            Some(index)
+        } else {
+            (0..self.library_songs.len()).find(|&i| matches(i))
+        }
+    }
+
+    fn library_layout(&self, width: f32, height: f32) -> LibraryViewport {
+        if self.library_viewport.columns > 0 {
+            return self.library_viewport;
+        }
+        let gutter = (width * 0.03).clamp(18.0, 44.0);
+        let card = responsive_card_width(width, gutter, 12.0, 140.0);
+        LibraryViewport::layout(
+            self.library_view_tab != LibraryViewTab::Songs,
+            width - ASSUMED_SIDEBAR_W,
+            height,
+            gutter,
+            card,
+            self.library_viewport.y,
+        )
+    }
+
+    pub fn library_resized(&mut self) {
+        self.library_viewport.columns = 0;
+    }
+
+    pub fn library_range(&self, width: f32, height: f32) -> std::ops::Range<usize> {
+        self.library_layout(width, height)
+            .visible(self.library_count())
+    }
+
+    pub fn library_near_end(&self, width: f32, height: f32) -> bool {
+        let window = self.library_layout(width, height);
+        let rows = self.library_count().div_ceil(window.columns);
+        rows as f32 * window.step - window.y - window.height <= LIBRARY_NEAR_END
+    }
+}
+
+#[cfg(test)]
+mod library_window_tests {
+    use super::*;
+    #[test]
+    fn library_mounted_window_is_bounded_at_both_ends_and_after_resize() {
+        for cards in [false, true] {
+            for width in [390.0, 720.0, 1440.0] {
+                let mut viewport = LibraryViewport::layout(cards, width, 600., 28., 160., 0.);
+                let first = viewport.visible(5000);
+                assert_eq!(first.start, 0);
+                assert!(first.len() < 100);
+                viewport.y = 5000usize.div_ceil(viewport.columns) as f32 * viewport.step - 500.;
+                let last = viewport.visible(5000);
+                assert!(last.contains(&4999));
+                assert!(last.len() < 100);
+                assert_eq!(last.start % viewport.columns, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_offset_after_resize_keeps_the_last_grid_row_visible() {
+        let narrow = LibraryViewport::layout(true, 390., 500., 18., 140., 0.);
+        let y = narrow.step * 65usize.div_ceil(narrow.columns) as f32;
+        let wide = LibraryViewport::layout(true, 1440., 600., 44., 160., y);
+        let visible = wide.visible(65);
+        assert!(visible.contains(&64));
+        assert_eq!(visible.start % wide.columns, 0);
+        let tall = LibraryViewport::layout(true, 1440., 1400., 44., 160., y);
+        assert_eq!(tall.visible(25), 0..25);
+        assert!(tall.visible(0).is_empty());
+    }
+
+    #[test]
+    fn near_end_observes_the_same_700_pixel_margin_for_songs() {
+        let mut state = DiscoveryState::default();
+        state.library_viewport = LibraryViewport::layout(false, 600., 600., 20., 150., 0.);
+        let window = state.library_viewport;
+        assert!(window.step == LOCAL_ROW_STRIDE);
+        assert!(state.library_near_end(600., 600.));
+        state.library_items = (0..26)
+            .map(|i| HomeItem {
+                id: format!("id{i}"),
+                item_type: "album".into(),
+                display_type: None,
+                title: format!("row{i:02}"),
+                artists: vec![],
+                artist_ids: vec![],
+                thumb_url: None,
+                album_id: None,
+                playlist_id: None,
+                year: None,
+                description: None,
+                is_pinned: false,
+                duration: None,
+                views: None,
+                source: None,
+            })
+            .collect();
+        assert!(!state.library_near_end(600., 600.));
+        state.library_viewport.y = 52.;
+        assert!(state.library_near_end(600., 600.));
+        state.library_sort = LibrarySort::TitleDesc;
+        state.refresh_library_order();
+        assert_eq!(state.library_index(0), 25);
+        state.library_sort = LibrarySort::RecentlyAdded;
+        state.refresh_library_order();
+        assert_eq!(state.library_index(0), 0);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn library_view<'a>(
     state: &'a DiscoveryState,
@@ -3270,8 +3488,51 @@ pub fn library_view<'a>(
     smooth_wheel: bool,
     pictures: impl Fn(&str) -> Option<&'a Picture> + 'a,
 ) -> Element<'a, Message> {
+    iced::widget::responsive(move |size| {
+        library_at_size(
+            state,
+            palette,
+            lang,
+            viewport_w,
+            size,
+            current_track_id,
+            is_playing,
+            is_loading,
+            anim_phase,
+            smooth_wheel,
+            &pictures,
+        )
+    })
+    .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn library_at_size<'a>(
+    state: &'a DiscoveryState,
+    palette: DeckPalette,
+    lang: Language,
+    viewport_w: f32,
+    size: Size,
+    current_track_id: Option<&'a str>,
+    is_playing: bool,
+    is_loading: bool,
+    anim_phase: f32,
+    smooth_wheel: bool,
+    pictures: &impl Fn(&str) -> Option<&'a Picture>,
+) -> Element<'a, Message> {
     let gutter = (viewport_w * 0.03).clamp(18.0, 44.0);
     let card_w = responsive_card_width(viewport_w, gutter, 12.0, 140.0);
+    let revision = state.library_revision;
+    let window = LibraryViewport::layout(
+        state.library_view_tab != LibraryViewTab::Songs,
+        size.width,
+        size.height,
+        gutter,
+        card_w,
+        state.library_viewport.y,
+    );
+    let count = state.library_count();
+    let visible = window.visible(count);
     let title_size = (viewport_w * 0.041).clamp(30.0, 62.0) as u32;
     let lib_padding = iced::Padding {
         top: 16.0,
@@ -3282,7 +3543,10 @@ pub fn library_view<'a>(
 
     let sort_options: Vec<LocOpt<LibrarySort>> = LibrarySort::ALL
         .into_iter()
-        .map(|value| LocOpt { value, label: value.label(lang) })
+        .map(|value| LocOpt {
+            value,
+            label: value.label(lang),
+        })
         .collect();
     let selected_sort = LocOpt {
         value: state.library_sort,
@@ -3341,7 +3605,11 @@ pub fn library_view<'a>(
                 row![
                     d_icon(
                         icon,
-                        if selected { palette.accent } else { palette.text_sub },
+                        if selected {
+                            palette.accent
+                        } else {
+                            palette.text_sub
+                        },
                         14.0,
                     ),
                     text(tab.label(lang))
@@ -3360,15 +3628,26 @@ pub fn library_view<'a>(
     let body: Element<'a, Message> = if state.library_view_tab == LibraryViewTab::Songs {
         if state.library_loading && state.library_songs.is_empty() {
             list_skeleton(true, palette, anim_phase)
-        } else if let Some(err) = state.library_error.as_deref().filter(|_| state.library_songs.is_empty()) {
+        } else if let Some(err) = state
+            .library_error
+            .as_deref()
+            .filter(|_| state.library_songs.is_empty())
+        {
             error_panel(err, Message::RetryLibrary, palette, lang)
         } else if state.library_songs.is_empty() {
-            empty_panel(tr(lang, "home.empty"), Some(Message::RetryLibrary), palette, lang)
+            empty_panel(
+                tr(lang, "home.empty"),
+                Some(Message::RetryLibrary),
+                palette,
+                lang,
+            )
         } else {
-            let mut rows = Column::new().spacing(2.0).width(FillLen);
-            for (idx, entry) in state.library_songs.iter().enumerate() {
+            let (top, bottom) = local_row_spacers(count, &visible);
+            let mut rows = Column::new().width(FillLen).push(Space::new().height(top));
+            for idx in visible {
+                let entry = &state.library_songs[state.library_index(idx)];
                 let active = current_track_id.is_some_and(|id| id == entry.track.id);
-                rows = rows.push(library_song_row(
+                let song = library_song_row(
                     idx + 1,
                     entry,
                     active,
@@ -3376,14 +3655,20 @@ pub fn library_view<'a>(
                     is_loading,
                     palette,
                     anim_phase,
-                    &pictures,
-                ));
+                    pictures,
+                );
+                let gap = if idx + 1 < count { LOCAL_ROW_GAP } else { 0.0 };
+                rows = rows.push(container(song).padding(iced::Padding::default().bottom(gap)));
             }
-            rows.into()
+            rows.push(Space::new().height(bottom)).into()
         }
     } else if state.library_loading && state.library_items.is_empty() {
         card_grid_skeleton(12, card_w, 12.0, 14.0, palette, anim_phase)
-    } else if let Some(err) = state.library_error.as_deref().filter(|_| state.library_items.is_empty()) {
+    } else if let Some(err) = state
+        .library_error
+        .as_deref()
+        .filter(|_| state.library_items.is_empty())
+    {
         error_panel(err, Message::RetryLibrary, palette, lang)
     } else if state.library_items.is_empty() {
         let empty_msg = match state.library_view_tab {
@@ -3392,35 +3677,68 @@ pub fn library_view<'a>(
         };
         empty_panel(empty_msg, Some(Message::RetryLibrary), palette, lang)
     } else {
-        let mut sorted: Vec<&HomeItem> = state.library_items.iter().collect();
-        match state.library_sort {
-            LibrarySort::RecentlyAdded => {}
-            LibrarySort::TitleAsc => sorted.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
-            LibrarySort::TitleDesc => sorted.sort_by(|a, b| b.title.to_lowercase().cmp(&a.title.to_lowercase())),
-            LibrarySort::MostSongs => sorted.sort_by(|a, b| {
-                parse_leading_num(b.description.as_deref()).cmp(&parse_leading_num(a.description.as_deref()))
-            }),
+        let cols = window.columns;
+        let skip = visible.start / cols;
+        let remaining = count.div_ceil(cols) - visible.end.div_ceil(cols);
+        let mut grid = Column::new()
+            .width(FillLen)
+            .push(Space::new().height(skip as f32 * window.step));
+        for start in visible.step_by(cols) {
+            let mut row = Row::new().spacing(12.0);
+            for idx in start..(start + cols).min(count) {
+                let item = &state.library_items[state.library_index(idx)];
+                row = row.push(media_card(
+                    item,
+                    card_w,
+                    palette,
+                    pictures,
+                    Message::OpenLibraryItem,
+                    Message::PlayLibraryItem,
+                ));
+            }
+            let gap = if start + cols >= count {
+                LIBRARY_Y_GAP
+            } else {
+                0.0
+            };
+            grid = grid.push(container(row).height(window.step - gap));
         }
-        let mut grid = Row::new().spacing(12.0);
-        for item in sorted {
-            grid = grid.push(media_card(
-                item,
-                card_w,
-                palette,
-                &pictures,
-                Message::OpenLibraryItem,
-                Message::PlayLibraryItem,
-            ));
-        }
-        grid.wrap().vertical_spacing(14.0).into()
+        let tail = (remaining as f32 * window.step - LIBRARY_Y_GAP).max(0.0);
+        grid.push(Space::new().height(tail)).into()
     };
 
-    crate::wheel_scroll::smooth(scrollable(column![header, tabs, body].spacing(12.0).padding(lib_padding))
+    let body = if let Some(error) = state.library_error.as_deref().filter(|_| count > 0) {
+        column![
+            body,
+            error_panel(error, Message::RetryLibrary, palette, lang)
+        ]
+        .into()
+    } else {
+        body
+    };
+    let scroll = crate::wheel_scroll::smooth(
+        scrollable(
+            column![header, tabs, body]
+                .spacing(12.0)
+                .padding(lib_padding),
+        )
         .id(iced::widget::Id::new("discovery-library"))
         .direction(thin_vertical_direction())
+        .on_scroll(move |viewport| {
+            Message::LibraryViewport(
+                revision,
+                LibraryViewport {
+                    y: viewport.absolute_offset().y,
+                    ..window
+                },
+            )
+        })
         .width(FillLen)
         .height(FillLen)
-        .style(move |theme, status| deck_scroll_style(theme, status, palette)), smooth_wheel)
+        .style(move |theme, status| deck_scroll_style(theme, status, palette)),
+        smooth_wheel,
+    );
+    crate::keyed::reset_on(revision, scroll)
 }
 
 #[allow(clippy::too_many_arguments)]

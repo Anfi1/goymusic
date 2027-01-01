@@ -9,7 +9,9 @@ const COMPACT_HEIGHT: f32 = 64.0;
 const COMPACT_ART: f32 = 42.0;
 
 pub(super) fn hero_transform(offset: f32, motion: bool) -> (f32, f32) {
-    let scroll = if motion { offset.clamp(0.0, HERO_SCROLL_LIMIT) } else { 0.0 };
+    // Scrollable в Iced округляет перенос списка до целого пикселя.
+    // Дробный остаток иначе двигает обложку в обратную сторону между шагами списка.
+    let scroll = if motion { offset.round().clamp(0.0, HERO_SCROLL_LIMIT) } else { 0.0 };
     (scroll * 0.5, 1.0 - scroll / HERO_SCROLL_LIMIT)
 }
 
@@ -29,7 +31,7 @@ pub(super) fn fade_palette(mut palette: DeckPalette, opacity: f32) -> DeckPalett
 pub(super) fn shift_hero<'a>(
     content: Element<'a, Message>, shift: f32, opacity: f32, height: Rc<Cell<f32>>, revealing: bool,
 ) -> Element<'a, Message> {
-    Element::new(HeroShift { content, shift, interactive: opacity > 0.0, height, revealing })
+    Element::new(HeroShift { content, shift: shift.round(), interactive: opacity > 0.0, height, revealing })
 }
 
 struct HeroShift<'a> {
@@ -41,6 +43,10 @@ struct HeroShift<'a> {
 }
 
 struct HeroShiftTag;
+
+fn hero_cursor(cursor: mouse::Cursor, clip: Rectangle, interactive: bool) -> mouse::Cursor {
+    if interactive && cursor.is_over(clip) { cursor } else { mouse::Cursor::Unavailable }
+}
 
 impl Widget<Message, Theme, Renderer> for HeroShift<'_> {
     fn size(&self) -> Size<Length> { self.content.as_widget().size() }
@@ -69,7 +75,7 @@ impl Widget<Message, Theme, Renderer> for HeroShift<'_> {
         renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle,
     ) {
         let clip = layout.bounds().intersection(viewport).unwrap_or_default();
-        let cursor = if self.interactive && cursor.is_over(clip) { cursor } else { mouse::Cursor::Unavailable };
+        let cursor = hero_cursor(cursor, clip, self.interactive);
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout.children().next().unwrap(),
             cursor, renderer, clipboard, shell, &clip);
     }
@@ -77,19 +83,15 @@ impl Widget<Message, Theme, Renderer> for HeroShift<'_> {
     fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style,
         layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle,
     ) {
-        if self.interactive && self.revealing {
-            use iced::advanced::Renderer as _;
-            if let Some(clip) = layout.bounds().intersection(viewport) {
-                renderer.with_layer(clip, |renderer| {
-                    self.content.as_widget().draw(&tree.children[0], renderer, theme, style,
-                        layout.children().next().unwrap(), cursor, &clip);
-                });
-            }
-        } else if self.interactive {
-            // Сдвинутый hero может уходить под строки. Его обрезает скроллер, а не место в колонке.
+        if !self.interactive { return; }
+        let Some(clip) = layout.bounds().intersection(viewport) else { return; };
+        // Рисование и обработка указателя должны обрезаться по одной границе над первой строкой.
+        use iced::advanced::Renderer as _;
+        let cursor = hero_cursor(cursor, clip, self.interactive);
+        renderer.with_layer(clip, |renderer| {
             self.content.as_widget().draw(&tree.children[0], renderer, theme, style,
-                layout.children().next().unwrap(), cursor, viewport);
-        }
+                layout.children().next().unwrap(), cursor, &clip);
+        });
     }
 
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor,
@@ -155,8 +157,8 @@ struct CompactHeader<'a> {
 impl<'a> CompactHeader<'a> {
     fn visible(&self) -> bool {
         match self.art {
-            CompactArt::Album(_) => show_compact(self.offset, self.height.get()),
-            CompactArt::Liked => self.offset > 160.0,
+            CompactArt::Album(_) => show_compact(self.offset.round(), self.height.get()),
+            CompactArt::Liked => self.offset.round() > 160.0,
         }
     }
 
@@ -251,6 +253,33 @@ mod tests {
         assert_eq!(hero_transform(400.0, true), (130.0, 0.0));
         assert_eq!(hero_transform(1.0, true).0, 0.5);
         assert_eq!(hero_transform(150.0, false), (0.0, 1.0));
+    }
+
+    #[test]
+    fn parallax_stays_still_between_scroll_pixels_and_never_reverses() {
+        let mut previous = (0.0, 0.0, 1.0);
+        for tick in 0..=27000 {
+            let raw = tick as f32 / 100.0;
+            let (shift, alpha) = hero_transform(raw, true);
+            let list = raw.round();
+            let top = shift.round() - list;
+            assert!(top <= previous.1 && alpha <= previous.2);
+            if list == previous.0 {
+                assert_eq!((top, alpha), (previous.1, previous.2));
+            }
+            previous = (list, top, alpha);
+        }
+        assert_eq!(hero_transform(59.61, true), hero_transform(60.23, true));
+    }
+
+    #[test]
+    fn hidden_part_of_header_cannot_hover_over_first_track() {
+        let clip = Rectangle { x: 176.0, y: 32.0, width: 600.0, height: 150.0 };
+        let above = mouse::Cursor::Available(Point::new(401.0, 181.0));
+        let below = mouse::Cursor::Available(Point::new(401.0, 183.0));
+        assert_eq!(hero_cursor(above, clip, true).position(), above.position());
+        assert_eq!(hero_cursor(below, clip, true).position(), None);
+        assert_eq!(hero_cursor(above, clip, false).position(), None);
     }
 
     #[test]

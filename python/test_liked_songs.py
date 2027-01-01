@@ -10,6 +10,23 @@ from ytmusicapi.parsers.songs import parse_song_menu_data
 
 
 class LikedSongsIPC(unittest.TestCase):
+    def test_playlist_ownership_uses_the_client_that_loaded_the_page(self):
+        first, second = Mock(), Mock()
+        active = [first]
+        first.get_account_info.return_value = {'channelId': 'account-a'}
+        second.get_account_info.return_value = {'channelId': 'account-b'}
+
+        def load(limit):
+            active[0] = second
+            return [{'playlistId': 'PL-fixture', 'title': 'Fixture', 'author': {'id': 'account-a'}}]
+
+        first.get_library_playlists.side_effect = load
+        with patch.object(api, 'get_api', side_effect=lambda: active[0]), patch.object(api, 'safe_print') as output:
+            api.handle_request({'command': 'get_playlists'})
+        output.assert_called_once()
+        self.assertTrue(output.call_args.args[0]['playlists'][0]['owned'])
+        second.get_account_info.assert_not_called()
+
     def request(self, client, command, **params):
         with patch.object(api, 'get_api', return_value=client), patch.object(api, 'safe_print') as output:
             api.handle_request({'command': command, **params})

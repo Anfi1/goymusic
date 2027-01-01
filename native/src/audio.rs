@@ -77,7 +77,24 @@ pub(crate) struct PcmBuffer {
     pub filling: bool,
 }
 
+struct RepeatInput {
+    current: Arc<Status>,
+    decoder: Decoder,
+    feed: Feed,
+    switched: bool,
+}
+
+impl RepeatInput {
+    fn ready(&self, needed: usize, channels: usize) -> bool {
+        let available = self.feed.available();
+        !self.switched && !self.decoder.status.failed.load(Ordering::Acquire)
+            && (available >= needed.min(self.feed.pcm.capacity().get())
+                || (available >= channels && self.decoder.status.eof.load(Ordering::Acquire)))
+    }
+}
+
 struct Mixer {
+    repeat: Option<RepeatInput>,
     feed: Option<Feed>,
     channels: usize,
     rate: u32,
@@ -94,7 +111,7 @@ struct Mixer {
 impl Mixer {
     fn new(channels: u16, rate: u32) -> Self {
         Self {
-            feed: None, channels: usize::from(channels), rate, frames: 0,
+            repeat: None, feed: None, channels: usize::from(channels), rate, frames: 0,
             offset: 0.0, playing: false, volume: 1.0, pending_until: None,
             filters: dsp::FilterChain::new(rate, usize::from(channels), &[]).unwrap(),
             normalization: dsp::GainRamp::new(rate), spectrum: None,
@@ -146,6 +163,27 @@ impl Mixer {
     // Only whole frames of decoded audio advance the clock. An underrun, pause
     // or a concurrent transport change outputs silence, never stale samples.
     fn render<T: Sample + FromSample<f32>>(&mut self, out: &mut [T], time: Option<cpal::OutputStreamTimestamp>) -> usize {
+        let count = self.render_part(out, time, 0);
+        if !self.playing || out.len() - count < self.channels { return count; }
+        let (Some(next), Some(feed)) = (&mut self.repeat, &mut self.feed) else { return count };
+        // Пустой буфер при загрузке не означает конец трека. Меняем вход только после успешного EOF.
+        if !next.current.eof.load(Ordering::Acquire) || feed.available() != 0
+            || !next.ready(out.len() - count, self.channels) { return count; }
+
+        // Старый вход и процесс заберет transport. В аудиопотоке не запускаем и не освобождаем FFmpeg.
+        feed.history.clear();
+        std::mem::swap(&mut feed.history, &mut next.feed.history);
+        next.feed.history_limit = feed.history_limit;
+        std::mem::swap(feed, &mut next.feed);
+        next.switched = true;
+        self.offset = 0.0;
+        self.frames = 0;
+        self.pending_until = None;
+        count + self.render_part(&mut out[count..], time, count / self.channels)
+    }
+
+    fn render_part<T: Sample + FromSample<f32>>(&mut self, out: &mut [T], time: Option<cpal::OutputStreamTimestamp>,
+                                               prior_frames: usize) -> usize {
         let Some(feed) = self.feed.as_mut().filter(|_| self.playing) else { return 0 };
         let frames = out.len().min(feed.available()) / self.channels;
         let count = frames * self.channels;
@@ -178,7 +216,7 @@ impl Mixer {
             // A drained ring is not necessarily a drained endpoint. Don't let
             // the UI stop WASAPI before its final submitted frames are audible.
             if let Some(time) = time.filter(|_| feed.available() == 0) {
-                self.pending_until = time.playback.add(Duration::from_secs_f64(frames as f64 / f64::from(self.rate)));
+                self.pending_until = time.playback.add(Duration::from_secs_f64((prior_frames + frames) as f64 / f64::from(self.rate)));
             }
             // A paused player may stay full indefinitely without polling.
             if feed.pcm.vacant_len() >= feed.pcm.capacity().get() / 2 {
@@ -214,6 +252,7 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
 struct Status {
     cancel: AtomicBool,
     eof: AtomicBool,
+    failed: AtomicBool,
     duration_bits: AtomicU64,
     measured: Mutex<Option<f64>>,
     retry_stream: AtomicBool,
@@ -380,6 +419,20 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
+fn ffmpeg_command(exe: &Path, loopback: bool) -> Command {
+    let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    if loopback {
+        // FFmpeg читает локальный буфер, его адрес не должен попадать на внешний прокси.
+        cmd.env("no_proxy", "127.0.0.1").env("NO_PROXY", "127.0.0.1");
+    }
+    cmd
+}
+
 pub fn is_loopback_proxy_url(source: &str) -> bool {
     if source.chars().any(char::is_control) {
         return false;
@@ -450,20 +503,19 @@ impl Decoder {
             DecoderStart::Playback(prefix) => (false, prefix),
             DecoderStart::Prepare => (true, None),
         };
-        let mut cmd = Command::new(exe);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
+        let loopback = is_loopback_proxy_url(source);
+        let mut cmd = ffmpeg_command(exe, loopback);
         cmd.args(["-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-xerror",
                   "-threads", "1", "-filter_threads", "1"]);
         if offset > 0.0 { cmd.arg("-ss").arg(offset.to_string()); }
-        let loopback = is_loopback_proxy_url(source);
         let https = source.starts_with("https://");
         if loopback {
             if preparing {
-                cmd.args(["-headers", "X-GoyMusic-Preload: 1\r\n"]);
+                if crate::progressive::owns(source) {
+                    cmd.arg("-headers").arg(format!("X-GoyMusic-Preload: 1\r\nX-GoyMusic-Revision: {}\r\n", activation_revision()));
+                } else {
+                    cmd.args(["-headers", "X-GoyMusic-Preload: 1\r\n"]);
+                }
             } else {
                 cmd.arg("-headers").arg(format!("X-GoyMusic-Revision: {}\r\n", activation_revision()));
             }
@@ -549,6 +601,7 @@ impl Decoder {
                 (Ok(samples), Ok(s)) => ffmpeg_exit_failure(s, remote, samples, status.retry_stream.load(Ordering::Relaxed)),
             };
             *status.error.lock().unwrap() = Some(error);
+            status.failed.store(true, Ordering::Release);
         }).map_err(|e| e.to_string())?;
         let producer = worker.thread().clone();
         decoder.producer = Some(producer.clone());
@@ -597,10 +650,14 @@ pub(crate) fn notify_proxy(source: &str, action: ProxyAction) {
     let url = source.to_owned();
     let revision = activation_revision();
     let _ = thread::Builder::new().name("activate-stream".into()).spawn(move || {
-        let _ = activate_stream(&url, revision, action);
+        if !crate::progressive::control(&url, revision, action) {
+            #[cfg(not(feature = "standalone"))]
+            let _ = activate_stream(&url, revision, action);
+        }
     });
 }
 
+#[cfg(not(feature = "standalone"))]
 fn activate_stream(source: &str, revision: u64, action: ProxyAction) -> Option<()> {
     use std::{io::Write, net::{Ipv4Addr, SocketAddr, TcpStream}};
     let url = url::Url::parse(source).ok()?;
@@ -638,6 +695,11 @@ impl PreparedDecoder {
     pub(crate) fn compact(&self) -> Option<PreparedHead> {
         let samples = self.decoder.seek_capture.as_ref()?.take_complete()?;
         Some(PreparedHead { source: self.source.clone(), format: self.format, meter: self.meter, samples })
+    }
+
+    pub(crate) fn stream_failure(&self) -> Option<PlaybackError> {
+        self.decoder.status.error.lock().unwrap().as_ref()
+            .filter(|err| err.retry_stream || err.message == "rate_limited").cloned()
     }
 
     pub(crate) fn expired(&self) -> bool {
@@ -683,6 +745,7 @@ fn find_in_path_all(name: &str, path_env: Option<&std::ffi::OsStr>) -> Vec<PathB
         .collect()
 }
 
+#[cfg(not(feature = "standalone"))]
 fn resolve_ca_bundle_with(
     ffmpeg_exe: &Path,
     ca_env: Option<&Path>,
@@ -753,6 +816,12 @@ fn default_runtime_root() -> Option<PathBuf> {
     base.map(|dir| dir.join("GoyMusic-Native").join("runtime"))
 }
 
+#[cfg(feature = "standalone")]
+pub fn resolve_ca_bundle(_ffmpeg_exe: &Path) -> Option<PathBuf> {
+    crate::runtime_deps::find_ca_bundle()
+}
+
+#[cfg(not(feature = "standalone"))]
 pub fn resolve_ca_bundle(ffmpeg_exe: &Path) -> Option<PathBuf> {
     let ca_env = std::env::var_os("GOYMUSIC_CA_BUNDLE").map(PathBuf::from);
     let runtime_root = default_runtime_root();
@@ -883,6 +952,7 @@ impl Player {
 
     // Держим только открытый выход между треками. Без feed callback отдает тишину.
     pub(crate) fn park_output(mut self) -> Option<Self> {
+        self.take_repeat(true);
         {
             let mut mixer = self.mixer.lock().unwrap();
             if !mixer.playing || self.stream.is_none() { return None; }
@@ -922,8 +992,48 @@ impl Player {
         Some(PreparedDecoder { source, loudness, format: (channels, rate), meter, started, decoder, feed })
     }
 
+    pub(crate) fn prepare_repeat(&self, position: f64) -> bool {
+        let (Some(source), Some(active)) = (&self.source, &self.decoder) else { return false };
+        if !active.status.eof.load(Ordering::Acquire)
+            && !self.duration().is_some_and(|end| end - position <= 1.25) { return false; }
+        let (channels, rate) = {
+            let m = self.mixer.lock().unwrap();
+            if m.repeat.is_some() || !m.playing { return false; }
+            (m.channels as u16, m.rate)
+        };
+        let meter = matches!(self.meter, loudness::TrackMeter::Live);
+        let Ok((decoder, feed)) = Decoder::start(&self.exe, source, 0.0, self.duration(),
+            channels, rate, meter, DecoderStart::Prepare) else { return false };
+        self.mixer.lock().unwrap().repeat = Some(RepeatInput {
+            current: Arc::clone(&active.status), decoder, feed, switched: false,
+        });
+        true
+    }
+
+    pub(crate) fn take_repeat(&mut self, cancel: bool) -> bool {
+        self.transport_progress(cancel).2
+    }
+
+    pub(crate) fn transport_progress(&mut self, cancel: bool) -> (f64, bool, bool) {
+        // Позиция и смена источника должны принадлежать одному проходу.
+        let (position, presented, pending) = {
+            let mut mixer = self.mixer.lock().unwrap();
+            let pending = if cancel || mixer.repeat.as_ref().is_some_and(|next| next.switched) {
+                mixer.repeat.take()
+            } else { None };
+            (mixer.position(), mixer.frames != 0, pending)
+        };
+        let Some(next) = pending.filter(|next| next.switched) else { return (position, presented, false) };
+        self.decoder = Some(next.decoder);
+        if !cancel {
+            if let Some(source) = &self.source { notify_proxy(source, ProxyAction::Activate); }
+        }
+        (position, presented, true)
+    }
+
     fn replace(&mut self, source: String, offset: f64, playing: bool, duration: Option<f64>,
                prepared: Option<PreparedDecoder>) -> Result<(), String> {
+        self.take_repeat(true);
         // На паузе WASAPI сохраняет старые кадры вплоть до resume. При перемотке
         // играющего трека выход продолжает опустошаться, пока готовится декодер.
         let reuse_output = playing && self.stream.is_some() && self.source.as_ref().is_none_or(|url| url == &source)
@@ -1043,6 +1153,7 @@ impl Player {
 
     pub fn seek(&mut self, seconds: f64) {
         if !seconds.is_finite() { return }
+        self.take_repeat(true);
         let Some(source) = self.source.as_ref() else { return };
         let duration = self.duration();
         let offset = seconds.clamp(0.0, duration.unwrap_or(f64::MAX));
@@ -1160,6 +1271,16 @@ impl Player {
         (mixer.position(), mixer.frames != 0)
     }
 
+    pub(crate) fn startup_buffered(&self) -> Option<bool> {
+        {
+            let mixer = self.mixer.lock().unwrap();
+            if mixer.channels > 0 && mixer.feed.as_ref().is_some_and(|feed| feed.available() >= mixer.channels) {
+                return Some(true);
+            }
+        }
+        self.source.as_deref().map_or(Some(false), crate::progressive::fully_cached)
+    }
+
     pub(crate) fn is_remote(&self) -> bool {
         self.decoder.as_ref().is_some_and(|decoder| decoder.remote)
     }
@@ -1182,6 +1303,8 @@ impl Player {
         if !self.decoder.as_ref().is_some_and(|d| d.status.eof.load(Ordering::Acquire)) { return false }
         let m = self.mixer.lock().unwrap();
         m.pending_until.is_none() && m.feed.as_ref().is_some_and(|f| f.available() == 0)
+            && !m.repeat.as_ref().is_some_and(|next| next.switched
+                || !next.decoder.status.failed.load(Ordering::Acquire))
     }
 
     pub(crate) fn error(&self) -> Option<PlaybackError> {
@@ -1192,7 +1315,7 @@ impl Player {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::io::Write;
@@ -1399,7 +1522,7 @@ mod tests {
 
     struct Fixture(PathBuf);
 
-    fn wav_fixture(frames: u32, sample: impl Fn(u32) -> i16) -> Vec<u8> {
+    pub(crate) fn wav_fixture(frames: u32, sample: impl Fn(u32) -> i16) -> Vec<u8> {
         let rate = 48000u32;
         let size = frames * 4;
         let mut wav = Vec::with_capacity(44 + size as usize);
@@ -1507,6 +1630,61 @@ mod tests {
         assert!((db(&p) + 6.0).abs() < 0.05);
         p.set_equalizer(&crate::equalizer::flat_preset().bands).unwrap();
         assert!(db(&p).abs() < 0.05);
+    }
+
+    pub(crate) fn check_cached_repeat(source: String) {
+        let mut p = headless_player(test_ffmpeg());
+        p.load_at(source, 0.0, true, Some(0.25)).unwrap();
+        until(&p, || p.decoder.as_ref().unwrap().status.eof.load(Ordering::Acquire));
+        assert!(p.prepare_repeat(p.position()));
+        until(&p, || p.mixer.lock().unwrap().repeat.as_ref().unwrap().feed.available() >= 4096);
+        let mut out = vec![0.0f32; (12000 + 137) * 2];
+        render(&p.mixer, &mut out, None);
+        assert!(out[..12000].iter().all(|v| *v == 0.25));
+        assert!(out[12000..24000].iter().all(|v| *v == -0.25));
+        assert!(out[24000..].iter().all(|v| *v == 0.25));
+        assert_eq!(p.transport_progress(false), (137.0 / 48000.0, true, true));
+        assert!(!p.take_repeat(false));
+        assert_eq!(p.error(), None);
+    }
+
+    #[test]
+    fn repeat_one_fills_the_same_output_block_without_silence_or_skipped_samples() {
+        let source = Fixture::make("repeat-boundary", false);
+        let mut p = headless_player(test_ffmpeg());
+        p.load_at(source.source(), 0.75, true, Some(1.0)).unwrap();
+        until(&p, || p.decoder.as_ref().unwrap().status.eof.load(Ordering::Acquire));
+        assert!(p.prepare_repeat(p.position()));
+        until(&p, || p.mixer.lock().unwrap().repeat.as_ref().unwrap().feed.available() >= 4096);
+        let mut out = vec![0.0f32; (12000 + 137) * 2];
+        render(&p.mixer, &mut out, None);
+        assert!(out[..24000].iter().all(|v| *v == -0.25));
+        assert!(out[24000..].iter().all(|v| *v == 0.25));
+        assert_eq!(p.progress(), (137.0 / 48000.0, true));
+        assert!(!p.finished());
+        assert!(p.take_repeat(false));
+        assert!(!p.take_repeat(false));
+        assert_eq!(p.error(), None);
+    }
+
+    #[test]
+    fn repeat_one_keeps_a_pause_and_cancels_the_standby_on_seek_or_disable() {
+        let source = Fixture::make("repeat-cancel", false);
+        let mut p = headless_player(test_ffmpeg());
+        p.load_at(source.source(), 0.75, true, Some(1.0)).unwrap();
+        until(&p, || p.decoder.as_ref().unwrap().status.eof.load(Ordering::Acquire));
+        assert!(p.prepare_repeat(p.position()));
+        p.pause();
+        let mut out = [1.0f32; 32];
+        render(&p.mixer, &mut out, None);
+        assert_eq!(out, [0.0; 32]);
+        assert!(!p.take_repeat(true));
+        p.play();
+        assert!(p.prepare_repeat(p.position()));
+        p.seek(0.9);
+        assert!(p.mixer.lock().unwrap().repeat.is_none());
+        assert!(!p.take_repeat(false));
+        assert!(p.position() >= 0.899);
     }
 
     #[test]
@@ -1770,6 +1948,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "standalone"))]
     fn resolve_ca_bundle_honors_priority_order() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();

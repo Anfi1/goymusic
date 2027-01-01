@@ -16,14 +16,14 @@ pub fn renew(access: &str, refresh: &str) -> Result<(String, Option<String>), Er
     let cookie = cookie_header(access, refresh)?;
     let mut cookie = ureq::http::HeaderValue::from_str(&cookie).map_err(|_| Error::Unauthorized)?;
     cookie.set_sensitive(true);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(3)))
-        .timeout_global(Some(Duration::from_secs(8)))
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::direct_network::agent(
+        ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_global(Some(Duration::from_secs(8))),
+    );
     let response = agent
         .post(SC_REFRESH_PROXY_URL)
         .header("Accept", "application/json")

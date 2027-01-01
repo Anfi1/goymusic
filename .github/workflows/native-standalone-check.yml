@@ -1,0 +1,43 @@
+name: Check standalone Windows player
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Test version (X.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup override set 1.100.1
+      - name: Build, test and update a temporary installation
+        shell: pwsh
+        env:
+          CHECK_VERSION: ${{ inputs.version }}
+        run: |
+          ./native/packaging/verify-standalone.ps1 -Version $env:CHECK_VERSION -OutputDirectory (Join-Path $env:RUNNER_TEMP 'standalone-check')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-check
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/standalone-check/GoyMusic-Standalone-*.zip
+            ${{ runner.temp }}/standalone-check/latest-native.yml
+            ${{ runner.temp }}/standalone-check/SHA256SUMS
+            ${{ runner.temp }}/standalone-check/settings.png

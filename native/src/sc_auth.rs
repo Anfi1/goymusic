@@ -172,6 +172,8 @@ pub struct Session {
     pub refresh: Option<String>,
     #[serde(default)]
     pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) oauth: Option<crate::sc_oauth::Grant>,
 }
 
 impl Session {
@@ -183,6 +185,7 @@ impl Session {
             access,
             refresh,
             account_id: None,
+            oauth: None,
         })
     }
 
@@ -190,6 +193,10 @@ impl Session {
         if value.starts_with('{') {
             let pair: Self = serde_json::from_str(&value).ok()?;
             let mut session = Self::new(pair.access, pair.refresh).ok()?;
+            if pair.oauth.as_ref().is_some_and(|grant| !grant.valid() || session.refresh.is_none()) {
+                return None;
+            }
+            session.oauth = pair.oauth;
             session.account_id = pair.account_id;
             Some(session)
         } else {
@@ -200,7 +207,8 @@ impl Session {
 
     fn due(&self, now: u64) -> bool {
         self.refresh.is_some()
-            && expires_at(&self.access).is_some_and(|exp| exp <= now.saturating_add(EARLY_REFRESH))
+            && self.oauth.as_ref().map(|g| g.expires_at).or_else(|| expires_at(&self.access))
+                .is_some_and(|exp| exp <= now.saturating_add(EARLY_REFRESH))
     }
 }
 
@@ -221,7 +229,7 @@ fn expires_at(access: &str) -> Option<u64> {
         .as_u64()
 }
 
-fn unix_time() -> u64 {
+pub(crate) fn unix_time() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -340,13 +348,11 @@ impl Broker {
             }
             (state.generation, session.clone(), state.pending.clone())
         };
-        let response = match pending {
-            Some(next) => Ok(next),
-            None => renew(
-                &current.access,
-                current.refresh.as_deref().ok_or(UNAUTHORIZED)?,
-            )
-            .and_then(|(access, refresh)| {
+        let refresh = current.refresh.as_deref().ok_or(UNAUTHORIZED)?;
+        let response = match (pending, &current.oauth) {
+            (Some(next), _) => Ok(next),
+            (None, Some(grant)) => crate::sc_oauth::refresh(grant, refresh),
+            (None, None) => renew(&current.access, refresh).and_then(|(access, refresh)| {
                 Session::new(access, refresh.or(current.refresh))
                     .map_err(|_| sc_refresh::Error::Temporary)
             }),
@@ -636,15 +642,7 @@ mod storage {
         env, fs,
         io::{self, Read, Write},
         path::{Path, PathBuf},
-        ptr,
     };
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::Cryptography::{
-            CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-        },
-    };
-
     const MAX_PROTECTED_BYTES: u64 = 32 * 1024;
 
     fn path() -> Option<PathBuf> {
@@ -709,46 +707,7 @@ mod storage {
     }
 
     fn dpapi(bytes: &[u8], protect: bool) -> Option<Vec<u8>> {
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: bytes.len().try_into().ok()?,
-            pbData: bytes.as_ptr().cast_mut(),
-        };
-        let mut output = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: ptr::null_mut(),
-        };
-        let ok = unsafe {
-            if protect {
-                CryptProtectData(
-                    &input,
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    CRYPTPROTECT_UI_FORBIDDEN,
-                    &mut output,
-                )
-            } else {
-                CryptUnprotectData(
-                    &input,
-                    ptr::null_mut(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    CRYPTPROTECT_UI_FORBIDDEN,
-                    &mut output,
-                )
-            }
-        };
-        if ok == 0 || output.pbData.is_null() {
-            return None;
-        }
-        let result = unsafe {
-            let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-            LocalFree(output.pbData.cast());
-            bytes
-        };
-        Some(result)
+        crate::protected_data::apply(bytes,None,protect)
     }
 
     #[cfg(test)]
@@ -1008,6 +967,21 @@ mod tests {
         assert!(wrote && broker.state().retry_save_at.is_none());
         assert!(attempt().is_ok());
         assert_eq!(broker.state().rotations, 1);
+    }
+
+    #[test]
+    fn oauth_record_keeps_its_own_expiry_and_reads_old_sessions() {
+        let raw=r#"{"access":"one","refresh":"sample","account_id":"fixture","oauth":{"client_id":"test-app","expires_at":1000}}"#;
+        let pair=Session::from_record(raw.to_owned()).unwrap();
+        assert!(!pair.due(819));
+        assert!(pair.due(820));
+        let saved=serde_json::to_string(&pair).unwrap();
+        assert!(Session::from_record(saved).unwrap().oauth.is_some());
+        assert!(Session::from_record(raw.replace("test-app", "")).is_none());
+        assert!(Session::from_record(raw.replace("\"sample\"", "null")).is_none());
+        let before=Session::from_record(r#"{"access":"one","refresh":"sample"}"#.into()).unwrap();
+        assert!(before.oauth.is_none() && !before.due(900));
+        assert!(Session::from_record("old".into()).unwrap().oauth.is_none());
     }
 
     #[test]

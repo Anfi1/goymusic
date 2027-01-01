@@ -1,44 +1,61 @@
 """Account metadata and account-aware playlist formatting."""
 import sys
 import threading
+import weakref
 
 
-# Кеш данных аккаунта и блокировка для предотвращения двойных запросов
-_ACCOUNT_CACHE = None
+_account_cache = {}
 _account_lock = threading.Lock()
 
-def fetch_account_info(get_api):
-    global _ACCOUNT_CACHE, OWNER_ID
-    with _account_lock:
-        if _ACCOUNT_CACHE:
-            return _ACCOUNT_CACHE
-        
-        try:
-            api = get_api()
-            # Наш форк возвращает channelId, accountName, accountPhotoUrl, channelHandle
-            info = api.get_account_info()
-            _ACCOUNT_CACHE = info
-            
-            # Сразу обновляем глобальный OWNER_ID, если он пришел
-            if info.get('channelId'):
-                OWNER_ID = info['channelId']
-                
-            return info
-        except Exception as e:
-            print(f"Error fetching account info: {e}", file=sys.stderr)
-            return {}
 
-# Глобальный кеш ID владельца для проверки владения плейлистами
-OWNER_ID = None
+class _AccountEntry:
+    def __init__(self, client, forget):
+        self.client = weakref.ref(client, forget)
+        self.lock = threading.Lock()
+        self.info = None
+
+
+def _account_entry(api):
+    identity = id(api)
+
+    def forget(client_ref):
+        with _account_lock:
+            cached = _account_cache.get(identity)
+            if cached is not None and cached.client is client_ref:
+                del _account_cache[identity]
+
+    with _account_lock:
+        entry = _account_cache.get(identity)
+        if entry is not None and entry.client() is api:
+            return entry
+        try:
+            entry = _AccountEntry(api, forget)
+        except TypeError:
+            return None
+        _account_cache[identity] = entry
+        return entry
+
+
+def fetch_account_info(get_api):
+    try:
+        api = get_api()
+        entry = _account_entry(api)
+        if entry is None:
+            info = api.get_account_info()
+            return info if isinstance(info, dict) else {}
+        with entry.lock:
+            if not entry.info:
+                info = api.get_account_info()
+                entry.info = info if isinstance(info, dict) else {}
+            return entry.info
+    except Exception as error:
+        print(f"Error fetching account info: {type(error).__name__}", file=sys.stderr)
+        return {}
+
 
 def get_owner_id(get_api):
-    global OWNER_ID
-    if OWNER_ID:
-        return OWNER_ID
-    
-    # fetch_account_info автоматически обновит OWNER_ID если channelId там есть
-    fetch_account_info(get_api)
-    return OWNER_ID
+    return fetch_account_info(get_api).get('channelId')
+
 
 def playlist_to_dict(get_api, p, skip_owner_check=False):
     try:
@@ -82,16 +99,15 @@ def playlist_to_dict(get_api, p, skip_owner_check=False):
             can_add = False # Рекапы нельзя редактировать
 
         if not skip_owner_check and not is_owned:
-            # Проверяем по ID автора (использует кеш после первого вызова)
-            my_id = get_owner_id(get_api)
+            account = fetch_account_info(get_api)
+            my_id = account.get('channelId')
             if my_id:
                 if isinstance(author, list):
                     is_owned = any(a.get('id') == my_id for a in author)
                 elif isinstance(author, dict):
                     is_owned = author.get('id') == my_id
-            # Фолбек по имени — только если кеш уже есть (не делаем новый HTTP запрос)
-            if not is_owned and _ACCOUNT_CACHE:
-                my_name = _ACCOUNT_CACHE.get('accountName')
+            if not is_owned:
+                my_name = account.get('accountName')
                 if my_name:
                     if isinstance(author, list):
                         is_owned = any(a.get('name') == my_name for a in author)

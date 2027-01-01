@@ -3945,16 +3945,22 @@ pub fn format_compact_views(raw: &str) -> String {
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '\u{00a0}')
         .collect();
-    let clean_num = compact_digits.replace(',', ".");
+    let mut groups = compact_digits.split([',', '.']);
+    let lead = groups.next().unwrap_or_default();
+    let grouped = (compact_digits.contains(',') || compact_digits.matches('.').count() > 1)
+        && (1..=3).contains(&lead.len()) && groups.all(|part| part.len() == 3)
+        && (rest.is_empty() || rest.starts_with("play") || rest.starts_with("view") || rest.starts_with("subscriber"));
+    let clean_num = if grouped { compact_digits.replace([',', '.'], "") } else { compact_digits.replace(',', ".") };
     let clean_num = clean_num.trim_end_matches('.');
     if clean_num.is_empty() {
         return trimmed.to_owned();
     }
-    let suffix = if rest.starts_with("млрд") || rest.starts_with("billion") || rest == "b" {
+    let unit = rest.split_whitespace().next().unwrap_or_default();
+    let suffix = if rest.starts_with("млрд") || rest.starts_with("billion") || unit == "b" {
         Some("B")
-    } else if rest.starts_with("млн") || rest.starts_with("million") || rest == "m" {
+    } else if rest.starts_with("млн") || rest.starts_with("million") || unit == "m" {
         Some("M")
-    } else if rest.starts_with("тыс") || rest.starts_with("thousand") || rest == "k" {
+    } else if rest.starts_with("тыс") || rest.starts_with("thousand") || unit == "k" {
         Some("K")
     } else {
         None
@@ -4569,6 +4575,12 @@ mod tests {
         assert_eq!(format_compact_views("6,2 млн прослушиваний"), "6.2M");
         assert_eq!(format_compact_views("1,2 млрд просмотров"), "1.2B");
         assert_eq!(format_compact_views("460K"), "460K");
+        assert_eq!(format_compact_views("1.2M plays"), "1.2M");
+        assert_eq!(format_compact_views("462K views"), "462K");
+        assert_eq!(format_compact_views("1.7B plays"), "1.7B");
+        assert_eq!(format_compact_views("128,321"), "128.3K");
+        assert_eq!(format_compact_views("1,234,567 views"), "1.2M");
+        assert_eq!(format_compact_views("1,234 млн"), "1.234M");
         assert_eq!(format_compact_views("6.2M"), "6.2M");
         assert_eq!(format_compact_views("54 прослушивания"), "54");
         assert_eq!(format_compact_views("2"), "2");

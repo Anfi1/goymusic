@@ -278,6 +278,7 @@ impl Deck {
     pub(super) fn finish_yandex_station_track(&mut self, ended: bool) {
         if let Some(station) = self.yandex_station.as_mut() {
             if let Some(played) = station.playing.take() {
+                if ended { station.started_generation = None; }
                 let event = if ended { YandexFeedbackKind::TrackFinished } else { YandexFeedbackKind::Skip };
                 station.feedback(event, Some(&played.id), None, Some(played.seconds));
             }

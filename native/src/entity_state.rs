@@ -1109,9 +1109,11 @@ impl EntityState {
 
     fn restore_liked_projection(&mut self) -> bool {
         let (snapshot, online) = self.liked_projection();
-        if let Some(Data::LikedSongs { page, network_loaded, filter, sort, reversed, sources, order }) =
-            self.views.last_mut().map(|view| &mut view.data)
-        {
+        let Some(view) = self.views.last_mut() else { return false; };
+        if let Data::LikedSongs { page, network_loaded, filter, sort, reversed, sources, order } = &mut view.data {
+            if online && view.error.as_deref() == Some(crate::YOUTUBE_LIKES_DISCONNECTED) {
+                view.error = None;
+            }
             let unchanged = match (page.as_ref(), snapshot.as_ref()) {
                 (Some(current), Some(latest)) => Arc::ptr_eq(current, latest),
                 (None, None) => true,
@@ -1449,39 +1451,47 @@ impl EntityState {
     }
 
     fn open_videos(&mut self) -> Option<Request> {
-        let (title, id, preview, list) = match &self.views.last()?.data {
+        let (title, id, preview, list, cached) = match &self.views.last()?.data {
             Data::Artist { profile: Some(ArtistProfile::Artist(detail)), .. } => (
                 detail.name.clone(),
                 clean(detail.videos_id.clone()),
                 &detail.videos_preview,
                 TrackList::ArtistVideos,
+                None,
             ),
             Data::Artist { profile: Some(ArtistProfile::Channel(detail)), .. } => (
                 detail.name.clone(),
                 clean(detail.videos_id.clone()),
                 &detail.videos_preview,
                 TrackList::ChannelVideos,
+                detail.video_tail.as_deref(),
             ),
             _ => return None,
         };
         if id.is_none() && preview.len() <= PREVIEW_ITEMS {
             return None;
         }
-        let items = if id.is_none() {
-            preview.iter().cloned().map(ArtistSongsItem::Track).collect()
-        } else {
-            Vec::new()
-        };
+        let mut source = Browse::remote(id, None);
+        let mut items = Vec::new();
+        if source.id.is_none() || cached.is_some() {
+            items.extend(preview.iter().cloned().map(ArtistSongsItem::Track));
+        }
+        if let Some(tail) = cached {
+            source.loaded = true;
+            source.continuation.clone_from(&tail.continuation);
+            items.extend_from_slice(&tail.items);
+        }
+        let needs_fetch = items.is_empty();
         self.push_loaded(Data::List(ListData {
             title,
             subtitle: "All videos",
             kind: PageKind::Videos,
             list,
             items,
-            source: Browse::remote(id, None),
+            source,
             artist_songs: ArtistSongFilter::default(),
         }));
-        self.begin_list()
+        if needs_fetch { self.begin_list() } else { None }
     }
 
     fn open_discography(&mut self) -> Option<Request> {
@@ -1937,7 +1947,7 @@ impl EntityState {
                             }
                         }
                         list.items.extend(next.items);
-                        if list.list == TrackList::AllSongs {
+                        if matches!(list.list, TrackList::AllSongs | TrackList::ChannelVideos) {
                             list.source.continuation = next_unseen_continuation(
                                 list.source.continuation.take(), next.continuation, &mut view.used_continuations,
                             );
@@ -1966,6 +1976,8 @@ impl EntityState {
                     }
                     (Target::MorePlaylist, Data::Playlist { page: Some(existing), .. }, ResponseData::Playlist(next)) => {
                         merge_paginated_page(existing, next, &mut view.used_continuations);
+                        // MPLA сообщает размер страницы вместо общего числа треков.
+                        existing.track_count = Some(existing.track_count.unwrap_or_default().max(existing.tracks.len()));
                         view.error = None;
                         true
                     }
@@ -2483,7 +2495,7 @@ fn merge_paginated_page(existing: &mut PlaylistPage, next: PlaylistPage, used: &
     existing.continuation = next_unseen_continuation(previous, existing.continuation.take(), used);
 }
 
-fn next_unseen_continuation(previous: Option<String>, next: Option<String>, used: &mut HashSet<String>) -> Option<String> {
+pub(crate) fn next_unseen_continuation(previous: Option<String>, next: Option<String>, used: &mut HashSet<String>) -> Option<String> {
     if let Some(previous) = previous {
         used.insert(previous);
     }
@@ -3597,6 +3609,21 @@ mod tests {
     }
 
     #[test]
+    fn playlist_header_grows_with_loaded_rows_but_preserves_a_known_total() {
+        for (total, expected) in [(1, 2), (25, 25)] {
+            let mut state = EntityState::default();
+            let req = state.open_playlist("MPLAUCtest".into(), "Saved".into()).unwrap();
+            let mut first = playlist_page("MPLAUCtest", "Saved", vec![entity_track("a", "One", "A", None)], Some("more"), 0);
+            first.track_count = Some(total);
+            assert!(state.finish(Response { identity: req.identity(), result: Ok(ResponseData::Playlist(first)) }));
+            let more = state.handle(crate::entity_view::Message::Page(PageAction::LoadMore)).unwrap();
+            let next = playlist_page("MPLAUCtest", "", vec![entity_track("b", "Two", "B", None)], None, 0);
+            assert!(state.finish(Response { identity: more.identity(), result: Ok(ResponseData::Playlist(next)) }));
+            assert_eq!(state.current_playlist().unwrap().track_count, Some(expected));
+        }
+    }
+
+    #[test]
     fn playlist_loads_initial_and_merges_continuation() {
         let mut state = EntityState::default();
         let req = state.open_playlist("PL123".into(), "Mix".into()).unwrap();
@@ -4158,6 +4185,25 @@ mod tests {
         state.set_liked_source_availability(false, false);
         state.set_soundcloud_likes(None);
         assert_eq!(state.track(TrackList::LikedSongs, 0).unwrap().id, "yt1");
+    }
+
+    #[test]
+    fn reconnecting_youtube_clears_only_the_offline_error_on_open_likes() {
+        let mut state = EntityState::default();
+        let request = state.open_liked_songs().unwrap();
+        let offline = crate::YOUTUBE_LIKES_DISCONNECTED;
+        assert!(state.finish(Response::liked(request.identity(), Err(offline.into()))));
+        assert_eq!(state.views[0].error.as_deref(), Some(offline));
+        let tracks = vec![entity_track("yt1", "YT Track", "Artist", None)];
+        let snapshot = Arc::new(playlist_page("LM", "Liked", tracks, None, 0));
+        state.remember_youtube_liked_snapshot(Arc::clone(&snapshot), false);
+        assert_eq!(state.views[0].error.as_deref(), Some(offline));
+        state.remember_youtube_liked_snapshot(Arc::clone(&snapshot), true);
+        assert!(state.views[0].error.is_none());
+        assert_eq!(state.track(TrackList::LikedSongs, 0).unwrap().id, "yt1");
+        state.views[0].error = Some("Other error".into());
+        state.remember_youtube_liked_snapshot(snapshot, true);
+        assert_eq!(state.views[0].error.as_deref(), Some("Other error"));
     }
 
     #[test]

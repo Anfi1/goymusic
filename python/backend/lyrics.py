@@ -1,6 +1,7 @@
 """Lyrics lookup, provider matching and text normalization."""
 import concurrent.futures
 import html as html_lib
+import os
 import re
 import sys
 import time
@@ -271,6 +272,9 @@ def get_lyrics(request, ctx):
     title = _normalize_lyric_title(request.get('title'))
     duration = request.get('duration')
     video_id = request.get('videoId')
+    native_sources = bool(os.environ.get('GOYMUSIC_NATIVE_CLIENT')) and request.get('nativeLyricsSources') is True
+    native_has_plain = native_sources and request.get('nativeHasPlain') is True
+    native_yandex_only = native_sources and request.get('nativeYandexOnly') is True
 
     def _lrclib_exact():
         if _cancelled() or not (artist and title):
@@ -379,25 +383,27 @@ def get_lyrics(request, ctx):
                             'source': 'yandex',
                         })
                         return
-        except Exception as e:
-            print(f"[lyrics] yandex source failed: {e}", file=sys.stderr)
+        except Exception:
+            print("[lyrics] yandex source failed", file=sys.stderr)
         if _cancelled():
             _emit_cancelled()
             return
 
-    # LRCLIB (точный + поиск), NetEase и YT Music -- параллельно.
+    if native_yandex_only:
+        ctx.emit({'status': 'error', 'message': 'Lyrics not found'})
+        return
+
+    # Доступные источники LRCLIB, NetEase и YT Music запрашиваются параллельно.
     # Не используем context manager, чтобы shutdown(wait=False) не ждал зависшие источники
     # после отмены запроса или получения synced-текста.
     result = None
     cancelled = False
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    providers = [_netease, _ytmusic]
+    if not native_sources:
+        providers = [_lrclib_exact, _lrclib_search, *providers]
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(providers))
     try:
-        pending = {
-            pool.submit(_lrclib_exact),
-            pool.submit(_lrclib_search),
-            pool.submit(_netease),
-            pool.submit(_ytmusic),
-        }
+        pending = {pool.submit(provider) for provider in providers}
         deadline = time.monotonic() + 15.0
         while pending:
             if _cancelled():
@@ -447,7 +453,7 @@ def get_lyrics(request, ctx):
         return
 
     # Фолбэк: Genius (plain only).
-    genius = fetch_genius_lyrics(artist, title, is_cancelled=_cancelled)
+    genius = None if native_has_plain else fetch_genius_lyrics(artist, title, is_cancelled=_cancelled)
     if _cancelled():
         _emit_cancelled()
         return
@@ -461,7 +467,7 @@ def get_lyrics(request, ctx):
         return
 
     # Фолбэк: lyrics.ovh (plain only).
-    if artist:
+    if artist and not native_sources:
         if _cancelled():
             _emit_cancelled()
             return

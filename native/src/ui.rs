@@ -3041,7 +3041,7 @@ impl Deck {
         let browsers = picker.entries.as_deref().unwrap_or(&[]);
         for (index, browser) in browsers.iter().enumerate() {
             let selected = self.prefs.sc_browser.as_ref().map_or(browser.default, |path| path == &browser.path);
-            let mode = if crate::browser::external(&browser.path) { "settings.sc_website" } else { "settings.sc_automatic" };
+            let mode = if !crate::sc_oauth::enabled() && crate::browser::external(&browser.path) { "settings.sc_website" } else { "settings.sc_automatic" };
             let title = if browser.default {
                 format!("{} ({})", browser.name, tr(lang, "settings.sc_default"))
             } else {
@@ -3878,7 +3878,6 @@ impl Deck {
             names.push(match dep {
                 crate::runtime_deps::Dependency::Ffmpeg => "FFmpeg",
                 crate::runtime_deps::Dependency::CaBundle => "CA bundle",
-                crate::runtime_deps::Dependency::Python => "Python",
             });
         }
         let msg = match lang {
@@ -5850,7 +5849,6 @@ impl Deck {
         let rt_desc = row![
             dep_chip("FFmpeg", self.runtime_status.ffmpeg.is_some()),
             dep_chip("CA bundle", self.runtime_status.ca_bundle.is_some()),
-            dep_chip("Python", self.runtime_status.python.is_some()),
         ]
         .spacing(6);
         let rt_btn_label = if self.runtime_downloading {
@@ -5880,7 +5878,7 @@ impl Deck {
         let runtime = column![text(rt_title).size(14).color(p.text_main), rt_desc].spacing(5).width(Fill);
         let version_value = text(crate::release_check::VERSION).size(14).color(p.text_sub);
         let (release_status, version_control): (String, Element<'_, Message>) =
-            if crate::electron_handoff::available() {
+            if crate::release_check::supported() {
                 use crate::release_check::State;
 
                 let localized = |en: &'static str, ru: &'static str| match lang {
@@ -5989,6 +5987,16 @@ impl Deck {
                 button(text(tr(lang, "action.sign_out")).size(12).color(p.danger))
                     .padding([5, 10])
                     .on_press(Message::Logout)
+                    .style(move |_, s| action_style(p, false, false, s)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        } else if self.yt_browser_attempt.is_some() {
+            row![
+                text(tr(lang, "settings.sc_busy")).size(12).color(p.text_dim),
+                button(text(tr(lang, "action.cancel")).size(12))
+                    .padding([5, 10])
+                    .on_press(Message::CancelYouTubeAuth)
                     .style(move |_, s| action_style(p, false, false, s)),
             ]
             .spacing(8)
@@ -6482,7 +6490,7 @@ impl Deck {
                     position_ms: (self.position.max(0.0) * 1000.0) as u64,
                     mode: self.lyrics_mode,
                     comments: self.comments.as_ref(),
-                    comments_loading: self.comments_loading,
+                    comments_loading: self.comments_call.is_some(),
                     comments_error: self.comments_error.as_deref(),
                     expanded: self.lyrics_expanded,
                     desc_expanded: self.lyrics_desc_expanded,

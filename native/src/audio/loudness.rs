@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,12 +49,7 @@ pub(super) struct Analysis {
 
 impl Analysis {
     fn start(exe: &Path, source: &str) -> Option<Self> {
-        let mut cmd = Command::new(exe);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
+        let mut cmd = super::ffmpeg_command(exe, true);
         let mut child = cmd.args(["-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
             "-xerror", "-protocol_whitelist", "http,tcp", "-rw_timeout", "15000000",
             "-threads", "1", "-i", source, "-map", "0:a:0", "-vn", "-sn", "-dn",

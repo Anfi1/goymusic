@@ -85,6 +85,7 @@ pub enum QaCommand {
     PlaySongIndex(usize),
     PlayYoutube(String),
     PlayLocal(usize),
+    CycleRepeat,
     SeekPercent(f32),
     OpenFirstAlbum,
     OpenFirstPlaylist,
@@ -143,6 +144,7 @@ pub struct QaRunner {
     pub playback_probe: Option<PlaybackProbe>,
     pub seek_started: Option<Instant>,
     pub last_seek_ms: Option<u128>,
+    pub gapless_repeats: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +202,7 @@ impl QaRunner {
             playback_probe: None,
             seek_started: None,
             last_seek_ms: None,
+            gapless_repeats: 0,
         }
     }
 
@@ -456,6 +459,10 @@ pub fn parse_line(raw: &str) -> Result<Option<QaCommand>, String> {
                 return Err("Invalid YouTube video ID".into());
             }
             QaCommand::PlayYoutube(id.to_owned())
+        }
+        "cycle_repeat" => {
+            reject_arg(key, value)?;
+            QaCommand::CycleRepeat
         }
         "play_local" => {
             let index = require_arg(key, value)?.parse::<usize>().map_err(|_| "Invalid local track index")?;
@@ -1020,6 +1027,8 @@ quit
     fn explicit_tracks_reject_paths_and_stale_audio() {
         assert_eq!(parse_line("play_youtube:Ab-9C_DEf01").unwrap(), Some(QaCommand::PlayYoutube("Ab-9C_DEf01".into())));
         assert_eq!(parse_line("play_local:0").unwrap(), Some(QaCommand::PlayLocal(0)));
+        assert_eq!(parse_line("cycle_repeat").unwrap(), Some(QaCommand::CycleRepeat));
+        assert!(parse_line("cycle_repeat:1").is_err());
         for command in ["play_youtube:invalid", "play_youtube:1234567890/", "play_local:../track", "play_local:-1"] {
             assert!(parse_line(command).is_err());
         }

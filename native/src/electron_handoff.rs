@@ -101,7 +101,7 @@ fn packaged_install_dir(native_exe: &Path) -> Option<&Path> {
     (regular_file(native_exe) && regular_file(&install.join(ELECTRON_EXE))).then_some(install)
 }
 
-fn install_dir() -> io::Result<PathBuf> {
+pub(crate) fn install_dir() -> io::Result<PathBuf> {
     if !cfg!(windows) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "Electron handoff requires Windows"));
     }
@@ -111,6 +111,7 @@ fn install_dir() -> io::Result<PathBuf> {
 }
 
 pub fn available() -> bool {
+    if cfg!(feature = "standalone") { return false; }
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| install_dir().is_ok())
 }
