@@ -618,6 +618,47 @@ fn main() -> iced::Result {
             status.ca_bundle.is_some(),
         ),
     );
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let current = std::thread::current();
+        let thread = current.name().unwrap_or("unnamed");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_owned()
+        };
+        diag_log::error(
+            "panic",
+            &format!("thread={thread} loc={loc} msg={payload}"),
+        );
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let compact = bt
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .skip_while(|line| {
+                line.contains("backtrace")
+                    || line.contains("core::panicking")
+                    || line.contains("std::panicking")
+                    || line.contains("rust_begin_unwind")
+            })
+            .take(18)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let frames = if compact.is_empty() {
+            bt.lines().map(str::trim).take(12).collect::<Vec<_>>().join(" | ")
+        } else {
+            compact
+        };
+        diag_log::error("panic_bt", &frames);
+        prev_hook(info);
+    }));
     if std::env::var_os("GOYMUSIC_FFMPEG").is_none() {
         if let Some(ff) = status.ffmpeg {
             std::env::set_var("GOYMUSIC_FFMPEG", ff);
@@ -684,6 +725,10 @@ fn main() -> iced::Result {
         .theme(|state: &Deck| state.theme.clone())
         .subscription(Deck::subscription)
         .run();
+    match &result {
+        Ok(()) => diag_log::info("shutdown", "iced exited normally"),
+        Err(err) => diag_log::error("shutdown", &format!("iced exited with error: {err:?}")),
+    }
     catalog::shutdown();
     result
 }
@@ -6999,6 +7044,7 @@ impl Deck {
     }
 
     fn shutdown_cleanup(&mut self) {
+        diag_log::info("shutdown", "shutdown_cleanup");
         if let Some(job) = self.update_job.take() { job.cancel(); }
         self.cancel_lyrics_request();
         #[cfg(windows)]
@@ -9886,16 +9932,21 @@ impl Deck {
                 let tracks = match res {
                     Ok(tracks) if !tracks.is_empty() => tracks,
                     result => {
+                        let reason = result.err().unwrap_or_else(|| "empty station response".to_owned());
+                        diag_log::warn("radio", &format!("sc_station failed seq={seq} err={reason}"));
                         self.discovery.wave_active = false;
-                        self.discovery.wave_error = Some(result.err().unwrap_or_else(|| {
+                        self.discovery.wave_error = Some(if reason == "empty station response" {
                             match self.prefs.appearance.language {
                                 Language::En => "Could not load station, try another one",
                                 Language::Ru => "Не удалось загрузить станцию. Выберите другую",
                             }.to_owned()
-                        }));
+                        } else {
+                            reason
+                        });
                         return Task::none();
                     }
                 };
+                diag_log::info("radio", &format!("sc_station loaded seq={seq} tracks={}", tracks.len()));
                 self.finish_yandex_station_track(false);
                 self.leave_yandex_station(false);
                 self.discovery.wave_active = true;
@@ -10825,9 +10876,12 @@ impl Deck {
                     (request.replace, request.capacity, request.provider_limit, request.pending.is_empty());
                 let mut protected = 0;
                 let mut changed = false;
+                let mut added = 0usize;
                 let mut station_seed = None;
                 let limit = if replace { capacity } else { capacity.saturating_sub(self.recommendations.len()) };
                 let limit = limit.min(provider_limit);
+                let raw_count = res.as_ref().ok().map(|items| items.youtube.len() + items.soundcloud.len() + items.yandex.len());
+                let res_err = res.as_ref().err().cloned();
                 if let Some(items) = res.ok().filter(|items| limit > 0 && !items.is_empty()
                     && (source != sc_radio::Source::Yandex || (self.yandex_connected && self.prefs.yandex_enabled))) {
                     let prior = self.recommendations.iter().filter(|_| !replace);
@@ -10845,6 +10899,7 @@ impl Deck {
                             }
                         }
                         changed = true;
+                        added += 1;
                         if self.wave_autoplay_pending && station_seed.is_none() && self.playable_source(&entry.track) {
                             station_seed = Some(entry.track.clone());
                         }
@@ -10852,6 +10907,18 @@ impl Deck {
                         self.record_album_id(&entry.track.id, entry.album_id.as_deref());
                         self.recommendations.push(entry.into_track());
                     }
+                }
+                if let Some(err) = res_err {
+                    diag_log::warn("radio", &format!("recs failed source={source:?} seq={seq} err={err}"));
+                } else {
+                    diag_log::info(
+                        "radio",
+                        &format!(
+                            "recs source={source:?} seq={seq} raw={} added={added} total={} completed={completed}",
+                            raw_count.unwrap_or(0),
+                            self.recommendations.len(),
+                        ),
+                    );
                 }
                 if changed {
                     let overrides = &self.overrides;

@@ -175,33 +175,77 @@ fn soundcloud_radio(
     token: Option<String>,
     call: &CatalogCall,
 ) -> Result<Vec<EntityTrack>, String> {
-    let mut url = seed.and_then(|track| catalog::soundcloud_track_url(&track.id));
+    let mut url = seed.and_then(|track| {
+        catalog::soundcloud_track_url(&track.id).or_else(|| crate::sc_likes::track_urn(&track.id))
+    });
     if let Some(seed) = seed.filter(|_| url.is_none() && !query.is_empty()) {
-        if let Ok(candidates) =
-            catalog::radio_soundcloud_search(query.to_owned(), 3, call.clone())
-        {
-            url = best_match(seed, candidates.iter().map(|candidate| &candidate.track))
-                .map(|track| track.id.clone());
+        match catalog::radio_soundcloud_search(query.to_owned(), 3, call.clone()) {
+            Ok(candidates) => {
+                url = best_soundcloud_seed_match(seed, &candidates).map(|track| track.id.clone());
+            }
+            Err(err) => {
+                crate::diag_log::warn("radio", &format!("sc_seed_search failed: {err}"));
+            }
         }
     }
     let related = url.map_or_else(
         || Ok(Vec::new()),
-        |url| catalog::radio_soundcloud_related(url, token, call.clone()),
+        |url| {
+            let res = catalog::radio_soundcloud_related(url, token, call.clone());
+            if let Err(ref err) = res {
+                crate::diag_log::warn("radio", &format!("sc_related failed: {err}"));
+            }
+            res
+        },
     );
     if related.as_ref().is_ok_and(|tracks| tracks.len() >= 10) || query.is_empty() {
         return related;
     }
-    match (
+    let mut combined = match (
         related,
         catalog::radio_soundcloud_search(query.to_owned(), 25, call.clone()),
     ) {
         (Ok(mut related), Ok(extra)) => {
-            related.extend(extra);
+            extend_unique_by_id(&mut related, extra);
             Ok(related)
         }
-        (Ok(related), Err(_)) if !related.is_empty() => Ok(related),
+        (Ok(related), Err(err)) if !related.is_empty() => {
+            crate::diag_log::warn("radio", &format!("sc_search fallback failed: {err}"));
+            Ok(related)
+        }
         (Err(_), Ok(extra)) => Ok(extra),
-        (_, Err(error)) => Err(error),
+        (_, Err(error)) => {
+            crate::diag_log::warn("radio", &format!("sc_search fallback failed: {error}"));
+            Err(error)
+        }
+    };
+    if let Some(artist) = seed
+        .and_then(|track| track.artist.split(',').next())
+        .map(str::trim)
+        .filter(|artist| artist.chars().count() >= 2 && !artist.eq_ignore_ascii_case(query))
+    {
+        if combined.as_ref().is_ok_and(|tracks| tracks.len() < 10) {
+            match catalog::radio_soundcloud_search(artist.to_owned(), 25, call.clone()) {
+                Ok(extra) => {
+                    if let Ok(ref mut tracks) = combined {
+                        extend_unique_by_id(tracks, extra);
+                    }
+                }
+                Err(err) => {
+                    crate::diag_log::warn("radio", &format!("sc_artist_search fallback failed: {err}"));
+                }
+            }
+        }
+    }
+    combined
+}
+
+fn extend_unique_by_id(target: &mut Vec<EntityTrack>, extra: Vec<EntityTrack>) {
+    let mut seen: HashSet<String> = target.iter().map(|entry| entry.track.id.clone()).collect();
+    for entry in extra {
+        if seen.insert(entry.track.id.clone()) {
+            target.push(entry);
+        }
     }
 }
 
@@ -354,20 +398,36 @@ fn match_title(title: &str) -> String {
     }
 }
 
-fn matches_seed(seed: &Track, candidate: &Track) -> bool {
-    let title = match_title(&seed.title);
-    if title.is_empty() {
+fn normalized_title_matches(seed_title: &str, candidate_title: &str) -> bool {
+    let roman_seed = transliterate(seed_title);
+    let roman_candidate = transliterate(candidate_title);
+    seed_title == candidate_title
+        || (seed_title.chars().count() >= 4 && roman_candidate.contains(&roman_seed))
+        || (candidate_title.chars().count() >= 4 && roman_seed.contains(&roman_candidate))
+}
+
+fn title_matches(seed_title: &str, candidate_title: &str) -> bool {
+    let bare_seed = match_title(seed_title);
+    if bare_seed.is_empty() {
         return true;
     }
-    let candidate_title = match_title(&candidate.title);
-    let roman_title = transliterate(&title);
-    let roman_candidate = transliterate(&candidate_title);
-    let title_matches = title == candidate_title
-        || (title.chars().count() >= 4 && roman_candidate.contains(&roman_title))
-        || (candidate_title.chars().count() >= 4 && roman_title.contains(&roman_candidate));
-    if !title_matches {
+    let bare_candidate = match_title(candidate_title);
+    if normalized_title_matches(&bare_seed, &bare_candidate) {
+        return true;
+    }
+    let full_seed = normalize(seed_title);
+    let full_candidate = normalize(candidate_title);
+    !full_seed.is_empty() && normalized_title_matches(&full_seed, &full_candidate)
+}
+
+fn matches_seed(seed: &Track, candidate: &Track) -> bool {
+    if !title_matches(&seed.title, &candidate.title) {
         return false;
     }
+    let title = match_title(&seed.title);
+    let roman_title = transliterate(&title);
+    let candidate_title = match_title(&candidate.title);
+    let roman_candidate = transliterate(&candidate_title);
     let artists = artist_tokens(&seed.artist);
     let candidates = artist_tokens(&candidate.artist);
     artists.is_empty()
@@ -394,6 +454,52 @@ fn best_match<'a>(seed: &Track, candidates: impl Iterator<Item = &'a Track>) -> 
         .filter(|(distance, _)| *distance <= 15)
         .min_by_key(|(distance, _)| *distance)
         .map(|(_, track)| track)
+}
+
+fn best_soundcloud_seed_match<'a>(seed: &Track, candidates: &'a [EntityTrack]) -> Option<&'a Track> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(strict) = best_match(seed, candidates.iter().map(|c| &c.track)) {
+        return Some(strict);
+    }
+    let target = duration_seconds(seed);
+    let distance = |track: &Track| {
+        if target == 0 {
+            0
+        } else {
+            target.abs_diff(duration_seconds(track))
+        }
+    };
+    if let Some(title_dur) = candidates
+        .iter()
+        .map(|c| &c.track)
+        .filter(|c| title_matches(&seed.title, &c.title))
+        .map(|c| (distance(c), c))
+        .filter(|(d, _)| *d <= 15)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, c)| c)
+    {
+        return Some(title_dur);
+    }
+    if target == 0 {
+        return candidates.first().map(|c| &c.track);
+    }
+    if let Some(dur_only) = candidates
+        .iter()
+        .map(|c| &c.track)
+        .map(|c| (distance(c), c))
+        .filter(|(d, _)| *d <= 15)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, c)| c)
+    {
+        return Some(dur_only);
+    }
+    candidates
+        .iter()
+        .map(|c| &c.track)
+        .filter(|c| title_matches(&seed.title, &c.title))
+        .min_by_key(|c| distance(c))
 }
 
 struct Prepared {
@@ -752,6 +858,80 @@ mod tests {
         assert_eq!(
             visible.iter().map(|track| track.id.as_str()).collect::<Vec<_>>(),
             ["yt-a", "yandex:3", "yandex:1", "yandex:2"],
+        );
+    }
+
+    #[test]
+    fn matches_seed_handles_bracketed_subtitle_on_soundcloud_reupload() {
+        let seed = track(
+            "m2fH3GnsxCk",
+            "Kys (Keep Yourself Safe)",
+            "BRN1NG BRAIN SOUND INDUSTRIES",
+            "3:13",
+        );
+        let candidate = track(
+            "https://soundcloud.com/panicparadiseraveinc/chu-chu-vs-posca-von-gabba-kys-keep-yourself-safe",
+            "CHU CHU VS POSCA VON GABBA - KYS [KEEP YOURSELF SAFE]",
+            "BRN1NG BRA1N SOUND INDUSTRIES ☆",
+            "3:13",
+        );
+        assert!(title_matches(&seed.title, &candidate.title));
+        assert!(matches_seed(&seed, &candidate));
+    }
+
+    #[test]
+    fn best_soundcloud_seed_match_uses_strict_then_title_then_duration_fallbacks() {
+        let seed = track(
+            "m2fH3GnsxCk",
+            "Kys (Keep Yourself Safe)",
+            "BRN1NG BRAIN SOUND INDUSTRIES",
+            "3:13",
+        );
+        let fan_reupload = item(track(
+            "https://soundcloud.com/pepsi-cat-192500539/kys-keep-yourself-safe",
+            "Kys (Keep Yourself Safe)",
+            "swaggot",
+            "3:13",
+        ));
+        let official_like = item(track(
+            "https://soundcloud.com/panicparadiseraveinc/chu-chu-vs-posca-von-gabba-kys-keep-yourself-safe",
+            "CHU CHU VS POSCA VON GABBA - KYS [KEEP YOURSELF SAFE]",
+            "BRN1NG BRA1N SOUND INDUSTRIES ☆",
+            "3:13",
+        ));
+        // Exact artist+title match wins over fan reupload.
+        assert_eq!(
+            best_soundcloud_seed_match(&seed, &[fan_reupload.clone(), official_like.clone()])
+                .unwrap()
+                .id,
+            official_like.track.id
+        );
+        // Fan reupload with matching title & duration works when strict match is absent.
+        assert_eq!(
+            best_soundcloud_seed_match(&seed, &[fan_reupload]).unwrap().id,
+            "https://soundcloud.com/pepsi-cat-192500539/kys-keep-yourself-safe"
+        );
+        // Duration-only fallback within 15s (legacy pickBestScMatch parity).
+        let renamed = item(track(
+            "https://soundcloud.com/someone/completely-different",
+            "Unrelated Name",
+            "Unknown",
+            "3:16",
+        ));
+        assert_eq!(
+            best_soundcloud_seed_match(&seed, &[renamed]).unwrap().id,
+            "https://soundcloud.com/someone/completely-different"
+        );
+        // Slowed upload with matching title works even outside 15s tolerance.
+        let slowed = item(track(
+            "https://soundcloud.com/someone/kys-slowed",
+            "Kys (Keep Yourself Safe) [Slowed]",
+            "Unknown",
+            "4:10",
+        ));
+        assert_eq!(
+            best_soundcloud_seed_match(&seed, &[slowed]).unwrap().id,
+            "https://soundcloud.com/someone/kys-slowed"
         );
     }
 }

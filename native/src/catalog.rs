@@ -3123,7 +3123,8 @@ fn sc_optional_request<T>(
 ) -> Result<T, String> {
     let Some(token) = token else { return request(None); };
     match crate::sc_auth::with_session(&token, |token| request(Some(token))) {
-        Err(error) if error == crate::sc_auth::UNAUTHORIZED => request(None),
+        Err(error) if error == CANCELLED => Err(error),
+        Err(_) => request(None),
         result => result,
     }
 }
@@ -3160,7 +3161,9 @@ pub fn radio_soundcloud_related(
     token: Option<String>,
     call: CatalogCall,
 ) -> Result<Vec<EntityTrack>, String> {
-    let url = soundcloud_track_url(&url).ok_or("Invalid SoundCloud track URL")?;
+    let url = soundcloud_track_url(&url)
+        .or_else(|| crate::sc_likes::track_urn(&url))
+        .ok_or("Invalid SoundCloud track URL")?;
     let reply = sc_optional_request(token, |access| ScQuery::Related(&url, access).run(&call))?;
     radio_soundcloud_rows(reply)
 }
