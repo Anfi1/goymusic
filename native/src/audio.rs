@@ -282,6 +282,7 @@ struct Status {
     duration_bits: AtomicU64,
     measured: Mutex<Option<f64>>,
     retry_stream: AtomicBool,
+    had_decode_error: AtomicBool,
     rate_limited: AtomicBool,
     meter_unavailable: AtomicBool,
     last_stderr_error: Mutex<Option<String>>,
@@ -462,6 +463,7 @@ fn read_header(mut stderr: impl Read, status: &Status) {
                     status.retry_stream.store(true, Ordering::Relaxed);
                 }
                 if is_429 || is_retryable || is_stderr_anomaly_line(&line[..len]) {
+                    status.had_decode_error.store(true, Ordering::Relaxed);
                     if let Ok(text) = std::str::from_utf8(&line[..len]) {
                         *status.last_stderr_error.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(crate::diag_log::sanitize(text));
@@ -716,7 +718,8 @@ impl Decoder {
                 (Ok(samples), Ok(s)) if s.success() => {
                     let dur = f64::from_bits(status.duration_bits.load(Ordering::Relaxed));
                     let decoded_end = offset + (samples as f64 / (channels as f64 * f64::from(rate)));
-                    if dur > 10.0 && decoded_end + 3.0 < dur {
+                    let premature = dur > 10.0 && decoded_end + 3.0 < dur;
+                    if premature {
                         crate::diag_log::warn(
                             "audio",
                             &format!(
@@ -724,8 +727,17 @@ impl Decoder {
                             ),
                         );
                     }
-                    status.eof.store(true, Ordering::Release);
-                    return;
+                    if remote && premature && status.had_decode_error.load(Ordering::Relaxed) {
+                        PlaybackError {
+                            message: format!(
+                                "Stream ended prematurely at {decoded_end:.1}s of {dur:.1}s after decode errors"
+                            ),
+                            retry_stream: true,
+                        }
+                    } else {
+                        status.eof.store(true, Ordering::Release);
+                        return;
+                    }
                 }
                 (Ok(samples), Ok(s)) => {
                     let failure = ffmpeg_exit_failure(s, remote, samples, status.retry_stream.load(Ordering::Relaxed));
@@ -2054,6 +2066,23 @@ pub(crate) mod tests {
             assert!(!ffmpeg_exit_failure(status, true, 0, false).retry_stream);
             assert!(!ffmpeg_exit_failure(status, false, 1, false).retry_stream);
         }
+    }
+
+    #[test]
+    fn read_header_flags_decode_errors_for_premature_eof_guard() {
+        let clean = Status::default();
+        read_header(
+            &b"  Duration: 00:04:20.74, start: 0.000000, bitrate: 160 kb/s\n[Parsed_ebur128_0 @ 0] t: 2.1 I: -14.2 LUFS TPK: -1.1 dBFS\n"[..],
+            &clean,
+        );
+        assert!(!clean.had_decode_error.load(Ordering::Relaxed));
+
+        let broken = Status::default();
+        read_header(
+            &b"[aist#0:0/aac @ 0x1] [dec:aac @ 0x2] Error submitting packet to decoder: Invalid data found when processing input\n"[..],
+            &broken,
+        );
+        assert!(broken.had_decode_error.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -511,33 +511,60 @@ fn serve(track: &Active, req: Request, socket: &mut TcpStream) -> io::Result<()>
             let (total, mime) = buffer.metadata();
             limit = limit.min(total);
             http::head(socket, &mime, pos, limit, total, req.partial)?;
+            // На Windows SO_SNDTIMEO переводит сокет в неопределенное состояние при таймауте.
+            // Переключаемся на non-blocking + WSAPoll, чтобы не дублировать и не портить поток.
+            socket.set_write_timeout(None)?;
+            socket.set_nonblocking(true)?;
             headers = true;
         }
-        // На паузе FFmpeg может долго не читать сокет. Сохраняем точное смещение
-        // после частичной записи и прерываем ожидание при смене трека.
-        let mut rest = &data[..n];
-        while !rest.is_empty() {
-            match socket.write(rest) {
-                Ok(0) => return Ok(()),
-                Ok(count) => rest = &rest[count..],
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    if buffer.parked() {
-                        return Ok(());
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+        // На паузе FFmpeg может долго не читать сокет. Ждем готовности записи без SO_SNDTIMEO
+        // и прерываем ожидание сразу при смене трека.
+        if !write_cancellable(socket, &data[..n], &buffer)? {
+            return Ok(());
         }
         pos += n as u64;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn wait_writable(socket: &TcpStream, timeout_ms: i32) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLWRNORM, WSAPOLLFD};
+    let mut pfd = WSAPOLLFD {
+        fd: socket.as_raw_socket() as usize,
+        events: POLLWRNORM as i16,
+        revents: 0,
+    };
+    let ready = unsafe { WSAPoll(&mut pfd, 1, timeout_ms) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn wait_writable(_socket: &TcpStream, _timeout_ms: i32) -> io::Result<()> {
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    Ok(())
+}
+
+fn write_cancellable(socket: &mut TcpStream, mut rest: &[u8], buffer: &Buffer) -> io::Result<bool> {
+    while !rest.is_empty() {
+        match socket.write(rest) {
+            Ok(0) => return Ok(false),
+            Ok(count) => rest = &rest[count..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if buffer.parked() {
+                    return Ok(false);
+                }
+                wait_writable(socket, 250)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

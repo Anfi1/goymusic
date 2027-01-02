@@ -582,3 +582,102 @@ fn failed_disk_hit_requests_one_fresh_resolution_without_hiding_rate_limits() {
         );
     }
 }
+
+#[test]
+fn stalled_loopback_reader_receives_exact_bytes_and_cancels_on_park() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    const TOTAL: usize = 3 * 512 * 1024;
+    fn fetch(_: &str, range: Range) -> Result<Source, u16> {
+        let start = range.start as usize;
+        let end = range.end.map_or(TOTAL, |e| (e as usize).min(TOTAL));
+        let mut bytes = Vec::with_capacity(end - start);
+        for i in start..end {
+            bytes.push(((i * 31) ^ (i >> 8)) as u8);
+        }
+        Ok(Source {
+            extent: Extent {
+                start: start as u64,
+                end: end as u64,
+                total: TOTAL as u64,
+            },
+            mime: "audio/mp4".into(),
+            validator: Some("\"backpressure-v1\"".into()),
+            body: Box::new(std::io::Cursor::new(bytes)),
+        })
+    }
+
+    let server = Server::start(fetch).unwrap();
+    let local = insert(&server, "large");
+    let path = target(&local);
+    let mut sock = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(
+        sock,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{ACTIVE}\r\n",
+        server.port
+    )
+    .unwrap();
+
+    // Читаем заголовки и первую часть, затем делаем паузу 300 мс (backpressure) и сверяем все байты.
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let body_start = loop {
+        let n = sock.read(&mut chunk).unwrap();
+        assert!(n > 0);
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let mut body = raw.split_off(body_start);
+    while body.len() < TOTAL {
+        let n = sock.read(&mut chunk).unwrap();
+        assert!(n > 0, "unexpected EOF at {}", body.len());
+        body.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(body.len(), TOTAL);
+    for (i, &byte) in body.iter().enumerate() {
+        assert_eq!(byte, ((i * 31) ^ (i >> 8)) as u8, "mismatch at byte {i}");
+    }
+
+    // Проверяем быструю отмену при park() на зависшем чтении.
+    let mut stalled = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    stalled.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write!(
+        stalled,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{ACTIVE}\r\n",
+        server.port
+    )
+    .unwrap();
+    let mut one = [0u8; 64];
+    let _ = stalled.read(&mut one).unwrap();
+    let parked_at = Instant::now();
+    {
+        let mut entries = server.entries.lock().unwrap();
+        if let Some(cur) = &entries.current {
+            cur.buffer.park();
+        }
+        entries.current = None;
+    }
+    let mut closed = false;
+    while parked_at.elapsed() < Duration::from_secs(2) {
+        match stalled.read(&mut chunk) {
+            Ok(0) => {
+                closed = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                closed = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(closed, "stalled socket did not close after park");
+    assert!(parked_at.elapsed() < Duration::from_secs(1), "slow park close: {:?}", parked_at.elapsed());
+}
